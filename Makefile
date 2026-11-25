@@ -109,7 +109,7 @@ endif
         sweep sweep-agent sweep-best \
         dataset-herc dataset-eval dataset-train dataset-tlg dataset-all dataset-dry-run \
         ithaca ithaca-setup ithaca-data ithaca-train ithaca-hpo-nsga2 ithaca-pareto ithaca-pareto-train ithaca-compare ithaca-publish \
-        rag rag-import-selection rag-index rag-compile rag-eval rag-eval-abs rag-audit-dataset rag-eval-dataset rag-eval-dataset-llm rag-predict rag-logs \
+        rag rag-import-selection rag-index rag-compile rag-eval rag-eval-abs rag-audit-dataset rag-eval-dataset rag-eval-dataset-llm rag-plot-dataset rag-predict rag-logs \
         export-ngrams tlg-wordlist
 
 # ---------------------------------------------------------
@@ -782,6 +782,8 @@ RAG_TEST_LLM_OUTPUT_CSV ?= eval/results/rag_test_llm_predictions.csv
 RAG_TEST_CHECKPOINT_DIR ?= eval/results/rag_test_checkpoints
 # 2 slot nella shared_bert_cache per tenere in memoria sia l'embedder denso (gs-GreBerta) sia il modello MLM valutato
 RAG_EVAL_MAX_BERT_MODELS ?= 2
+RAG_PLOT_INPUTS ?= eval/results/rag_test_evaluation.json,eval/results/rag_test_llm_evaluation.json
+RAG_PLOT_DIR ?= eval/results/plots
 RAG_TEXT ?= Ἆρες Ἆρες βροτολοιγὲ μιαιφόνε τειχεσιβ[....]
 RAG_LOG_FILE ?= logs/dspy_conversations.jsonl
 RAG_LOG_LAST ?= 5
@@ -807,6 +809,7 @@ rag:
 	@echo "   make rag-audit-dataset [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_TEST_SUBSET_SIZE=$(RAG_TEST_SUBSET_SIZE)]"
 	@echo "   make rag-eval-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_TEST_GAP_LEN_MODE=$(RAG_TEST_GAP_LEN_MODE)]"
 	@echo "   make rag-eval-dataset-llm [RAG_TEST_LLM_MODELS=$(RAG_TEST_LLM_MODELS)]"
+	@echo "   make rag-plot-dataset [RAG_PLOT_DIR=$(RAG_PLOT_DIR)]"
 	@echo ""
 	@echo "4. Test di inferenza interattiva da terminale:"
 	@echo "   make rag-predict RAG_TEXT=\"$(RAG_TEXT)\" [RAG_LM=$(RAG_LM)]"
@@ -916,6 +919,12 @@ rag-eval-dataset-llm:
 		--output-md "$(RAG_TEST_LLM_OUTPUT_MD)" \
 		--output-csv "$(RAG_TEST_LLM_OUTPUT_CSV)" \
 		--output-json "$(RAG_TEST_LLM_OUTPUT_JSON)"
+
+rag-plot-dataset:
+	@echo "=== Generazione Grafici Publication-Ready (PNG/SVG) in [$(RAG_PLOT_DIR)] ==="
+	uv run --no-sync python -m scripts.plot_rag_evaluation \
+		--inputs "$(RAG_PLOT_INPUTS)" \
+		--output-dir "$(RAG_PLOT_DIR)"
 
 rag-predict:
 	@echo "=== Inferenza Text-Infilling DSPy RAG con [$(RAG_LM)] ==="

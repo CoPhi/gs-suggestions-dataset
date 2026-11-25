@@ -1,0 +1,570 @@
+"""
+Generatore di grafici publication-ready (PNG 300 DPI + SVG vettoriale) per il confronto
+multi-modello No-RAG vs With-RAG (e With-RAG Compiled) sui risultati JSON prodotti da
+`models.rag.evaluation` (`rag_test_evaluation.json`, `rag_test_llm_evaluation.json`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any, Sequence
+
+import matplotlib
+
+# Usa il backend headless Agg per esportare su file senza richiedere un display grafico
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
+import numpy as np
+import seaborn as sns
+
+DEFAULT_PLOT_INPUTS: tuple[str, ...] = (
+    "eval/results/rag_test_evaluation.json",
+    "eval/results/rag_test_llm_evaluation.json",
+)
+DEFAULT_PLOT_DIR = Path("eval/results/plots")
+
+# Palette colorblind-safe per distinguere No-RAG, With-RAG e With-RAG Compiled
+_MODE_COLORS: dict[str, str] = {
+    "no_rag": "#7f8c8d",
+    "with_rag": "#1f77b4",
+    "with_rag_compiled": "#2ca02c",
+}
+_MODE_LABELS: dict[str, str] = {
+    "no_rag": "No-RAG (k=0)",
+    "with_rag": "With-RAG (k=5)",
+    "with_rag_compiled": "With-RAG Compiled",
+}
+
+
+def _short_model_name(checkpoint: str) -> str:
+    """Riduce il nome Hugging Face a un'etichetta compatta leggibile nei grafici."""
+    name = checkpoint.split("/")[-1].strip()
+    return name.replace("-Instruct", "")
+
+
+def _configure_paper_style() -> None:
+    """Imposta uno stile grafico pulito adatto a paper e presentazioni."""
+    sns.set_theme(style="whitegrid", context="paper")
+    plt.rcParams.update(
+        {
+            "font.size": 10,
+            "axes.titlesize": 11,
+            "axes.titleweight": "bold",
+            "axes.labelsize": 10,
+            "xtick.labelsize": 9,
+            "ytick.labelsize": 9,
+            "legend.fontsize": 9,
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "figure.facecolor": "white",
+            "axes.facecolor": "white",
+        }
+    )
+
+
+def load_and_merge_evaluation_reports(
+    input_paths: Sequence[str | Path],
+) -> dict[str, Any]:
+    """
+    Carica uno o più JSON di valutazione e fonde `models` preservando l'ordine di ingresso.
+    I file opzionali non ancora esistenti vengono ignorati; solleva `FileNotFoundError` se
+    nessuno dei file indicati è disponibile.
+    """
+    merged_models: dict[str, dict[str, Any]] = {}
+    loaded_sources: list[str] = []
+    meta_ref: dict[str, Any] = {}
+
+    for raw_p in input_paths:
+        p = Path(raw_p)
+        if not p.is_file():
+            continue
+        payload = json.loads(p.read_text(encoding="utf-8"))
+        loaded_sources.append(str(p))
+        if not meta_ref:
+            meta_ref = {
+                "dataset": payload.get("dataset", "rag-test-dataset.csv"),
+                "top_k_passages": payload.get("top_k_passages", 5),
+                "corpus_size": payload.get("corpus_size", 0),
+                "subset_summary": payload.get("subset_summary", {}),
+            }
+        for ckpt, res in (payload.get("models") or {}).items():
+            merged_models[ckpt] = res
+
+    if not loaded_sources or not merged_models:
+        raise FileNotFoundError(
+            "Nessun file JSON di valutazione valido trovato tra: "
+            + ", ".join(str(p) for p in input_paths)
+        )
+
+    return {
+        **meta_ref,
+        "sources": loaded_sources,
+        "models": merged_models,
+    }
+
+
+def _save_figure(
+    fig: plt.Figure,
+    out_dir: Path,
+    stem: str,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Salva la figura nei formati richiesti chiudendola per liberare memoria."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    for fmt in formats:
+        ext = fmt.strip().lower().lstrip(".")
+        if not ext:
+            continue
+        target = out_dir / f"{stem}.{ext}"
+        fig.savefig(
+            target,
+            format=ext,
+            dpi=dpi if ext == "png" else None,
+            bbox_inches="tight",
+        )
+        saved.append(target)
+    plt.close(fig)
+    return saved
+
+
+def _present_modes(models_map: dict[str, dict[str, Any]]) -> list[str]:
+    """Determina le modalità presenti almeno in un modello nell'ordine canonico."""
+    modes: list[str] = []
+    for candidate in ("no_rag", "with_rag", "with_rag_compiled"):
+        if any(candidate in (res.get("modes") or {}) for res in models_map.values()):
+            modes.append(candidate)
+    return modes
+
+
+def _annotate_bars(ax: plt.Axes, bars: Any, fmt: str = "{:.1f}") -> None:
+    """Aggiunge etichette numeriche compatte sopra ogni barra."""
+    for bar in bars:
+        h = bar.get_height()
+        if np.isnan(h):
+            continue
+        ax.annotate(
+            fmt.format(h),
+            xy=(bar.get_x() + bar.get_width() / 2.0, h),
+            xytext=(0, 3),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=7.5,
+        )
+
+
+def plot_overall_rag_impact(
+    merged: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Figura 1: Confronto globale No-RAG vs With-RAG (e Compiled) su Top-1, Top-5 e MRR."""
+    models_map = merged["models"]
+    model_names = list(models_map.keys())
+    short_labels = [_short_model_name(m) for m in model_names]
+    modes = _present_modes(models_map)
+
+    metrics = [
+        ("top1", "Top-1 Strict EM (%)"),
+        ("top5", "Top-5 Strict EM (%)"),
+        ("mrr", "MRR (%)"),
+    ]
+    fig, axes = plt.subplots(1, 3, figsize=(14.5, 4.4), sharey=False)
+    x = np.arange(len(model_names))
+    width = 0.72 / max(1, len(modes))
+
+    for ax, (metric_key, title) in zip(axes, metrics):
+        for idx, mode_key in enumerate(modes):
+            vals = [
+                float(
+                    (models_map[m].get("modes") or {})
+                    .get(mode_key, {})
+                    .get("overall", {})
+                    .get(metric_key, 0.0)
+                )
+                for m in model_names
+            ]
+            offset = (idx - (len(modes) - 1) / 2.0) * width
+            bars = ax.bar(
+                x + offset,
+                vals,
+                width=width * 0.92,
+                color=_MODE_COLORS.get(mode_key, "#333333"),
+                label=_MODE_LABELS.get(mode_key, mode_key),
+                edgecolor="white",
+                linewidth=0.6,
+            )
+            _annotate_bars(ax, bars)
+
+        ax.set_title(title)
+        ax.set_xticks(x)
+        ax.set_xticklabels(short_labels, rotation=15, ha="right")
+        ax.set_ylim(0, max(100.0, ax.get_ylim()[1] * 1.12))
+        ax.set_ylabel("Score (%)" if ax is axes[0] else "")
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=len(modes), frameon=False, bbox_to_anchor=(0.5, 1.05))
+    n_cases = int((merged.get("subset_summary") or {}).get("actual_size", 250))
+    fig.suptitle(
+        f"Overall RAG Impact Across Models (n={n_cases} cases)",
+        y=1.12,
+        fontsize=12.5,
+        fontweight="bold",
+    )
+    fig.tight_layout()
+    return _save_figure(fig, out_dir, "fig1_overall_rag_impact", formats=formats, dpi=dpi)
+
+
+def plot_topk_curves(
+    merged: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Figura 2: Curve Top-K (@1, @5, @10, @20) No-RAG vs With-RAG per tutti i modelli."""
+    models_map = merged["models"]
+    model_names = list(models_map.keys())
+    palette = sns.color_palette("colorblind", n_colors=max(3, len(model_names)))
+    k_keys = ["top1", "top5", "top10", "top20"]
+    k_labels = ["@1", "@5", "@10", "@20"]
+    x = np.arange(len(k_keys))
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.0, 4.6), sharey=True)
+    panels = [
+        (axes[0], "Strict Gold Exact Match (%)", ["top1", "top5", "top10", "top20"]),
+        (
+            axes[1],
+            "Plausible-Aware Match (%)",
+            ["plausible_top1", "plausible_top5", "plausible_top10", "plausible_top20"],
+        ),
+    ]
+
+    for ax, title, keys in panels:
+        for m_idx, ckpt in enumerate(model_names):
+            color = palette[m_idx]
+            short = _short_model_name(ckpt)
+            modes = models_map[ckpt].get("modes") or {}
+            if "no_rag" in modes:
+                y_no = [float(modes["no_rag"].get("overall", {}).get(k, 0.0)) for k in keys]
+                ax.plot(x, y_no, linestyle="--", marker="o", markersize=5, color=color, alpha=0.65, label=f"{short} (No-RAG)")
+            if "with_rag" in modes:
+                y_with = [float(modes["with_rag"].get("overall", {}).get(k, 0.0)) for k in keys]
+                ax.plot(x, y_with, linestyle="-", marker="s", markersize=5.5, linewidth=2.0, color=color, label=f"{short} (With-RAG)")
+            if "with_rag_compiled" in modes:
+                y_comp = [float(modes["with_rag_compiled"].get("overall", {}).get(k, 0.0)) for k in keys]
+                ax.plot(x, y_comp, linestyle="-.", marker="^", markersize=5.5, linewidth=2.0, color=color, label=f"{short} (Compiled)")
+
+        ax.set_title(title)
+        ax.set_xticks(x)
+        ax.set_xticklabels(k_labels)
+        ax.set_xlabel("Cutoff K")
+        ax.set_ylim(0, 100)
+        if ax is axes[0]:
+            ax.set_ylabel("Accuracy (%)")
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False)
+    fig.suptitle("Top-K Accuracy Curves: No-RAG (dashed) vs With-RAG (solid)", y=1.02, fontsize=12.5, fontweight="bold")
+    fig.tight_layout()
+    return _save_figure(fig, out_dir, "fig2_topk_curves", formats=formats, dpi=dpi)
+
+
+def plot_by_difficulty(
+    merged: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Figura 3: Confronto per Difficoltà (1, 2, 3) su Top-1 e Top-5 Strict EM."""
+    models_map = merged["models"]
+    model_names = list(models_map.keys())
+    diffs = ["1", "2", "3"]
+    modes = _present_modes(models_map)
+
+    fig, axes = plt.subplots(2, len(diffs), figsize=(13.5, 7.2), sharey="row")
+    if len(diffs) == 1:
+        axes = np.array([[axes[0]], [axes[1]]])
+
+    x = np.arange(len(model_names))
+    width = 0.72 / max(1, len(modes))
+    short_labels = [_short_model_name(m) for m in model_names]
+
+    for row_idx, (metric_key, row_label) in enumerate(
+        (("top1", "Top-1 Strict EM (%)"), ("top5", "Top-5 Strict EM (%)"))
+    ):
+        for col_idx, d_key in enumerate(diffs):
+            ax = axes[row_idx, col_idx]
+            for m_idx, mode_key in enumerate(modes):
+                vals = [
+                    float(
+                        (models_map[m].get("modes") or {})
+                        .get(mode_key, {})
+                        .get("by_difficulty", {})
+                        .get(d_key, {})
+                        .get(metric_key, 0.0)
+                    )
+                    for m in model_names
+                ]
+                offset = (m_idx - (len(modes) - 1) / 2.0) * width
+                bars = ax.bar(
+                    x + offset,
+                    vals,
+                    width=width * 0.92,
+                    color=_MODE_COLORS.get(mode_key, "#333333"),
+                    label=_MODE_LABELS.get(mode_key, mode_key),
+                    edgecolor="white",
+                    linewidth=0.6,
+                )
+                _annotate_bars(ax, bars)
+
+            if row_idx == 0:
+                ax.set_title(f"Difficulty {d_key}")
+            ax.set_xticks(x)
+            ax.set_xticklabels(short_labels, rotation=18, ha="right")
+            ax.set_ylim(0, 105)
+            if col_idx == 0:
+                ax.set_ylabel(row_label)
+
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=len(modes), frameon=False, bbox_to_anchor=(0.5, 1.03))
+    fig.suptitle("RAG Impact Stratified by Papyrological Difficulty", y=1.08, fontsize=12.5, fontweight="bold")
+    fig.tight_layout()
+    return _save_figure(fig, out_dir, "fig3_by_difficulty", formats=formats, dpi=dpi)
+
+
+def plot_structure_and_attestation(
+    merged: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Figura 4: Single-Word vs Multi-Word e Copertura Corpus (Attested vs Unattested)."""
+    models_map = merged["models"]
+    model_names = list(models_map.keys())
+    short_labels = [_short_model_name(m) for m in model_names]
+    x = np.arange(len(model_names))
+    width = 0.20
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.8, 4.8), sharey=True)
+
+    # Pannello sinistro: Single-Word vs Multi-Word (Top-1 Strict)
+    ax_l = axes[0]
+    struct_series = [
+        ("single_word", "no_rag", "Single-Word (No-RAG)", "#95a5a6", "//"),
+        ("single_word", "with_rag", "Single-Word (With-RAG)", "#1f77b4", None),
+        ("multi_word", "no_rag", "Multi-Word (No-RAG)", "#bdc3c7", "//"),
+        ("multi_word", "with_rag", "Multi-Word (With-RAG)", "#ff7f0e", None),
+    ]
+    for idx, (sk, mk, lbl, col, hatch) in enumerate(struct_series):
+        vals = [
+            float(
+                (models_map[m].get("modes") or {})
+                .get(mk, {})
+                .get("by_word_structure", {})
+                .get(sk, {})
+                .get("top1", 0.0)
+            )
+            for m in model_names
+        ]
+        offset = (idx - 1.5) * width
+        bars = ax_l.bar(
+            x + offset,
+            vals,
+            width=width * 0.92,
+            color=col,
+            hatch=hatch,
+            edgecolor="white",
+            label=lbl,
+        )
+        _annotate_bars(ax_l, bars)
+    ax_l.set_title("Single-Word vs Multi-Word (Top-1 Strict %)")
+    ax_l.set_xticks(x)
+    ax_l.set_xticklabels(short_labels, rotation=15, ha="right")
+    ax_l.set_ylabel("Top-1 Strict EM (%)")
+    ax_l.set_ylim(0, 100)
+    ax_l.legend(loc="upper right", frameon=True, fontsize=8)
+
+    # Pannello destro: Attested vs Unattested nel Corpus RAG (Top-1 Strict)
+    ax_r = axes[1]
+    att_series = [
+        ("attested", "no_rag", "Corpus-Attested (No-RAG)", "#95a5a6", "//"),
+        ("attested", "with_rag", "Corpus-Attested (With-RAG)", "#2ca02c", None),
+        ("unattested", "no_rag", "Unattested (No-RAG)", "#bdc3c7", "//"),
+        ("unattested", "with_rag", "Unattested (With-RAG)", "#d62728", None),
+    ]
+    for idx, (ak, mk, lbl, col, hatch) in enumerate(att_series):
+        vals = [
+            float(
+                (models_map[m].get("corpus_attestation_analysis") or {})
+                .get(ak, {})
+                .get(mk, {})
+                .get("top1", 0.0)
+            )
+            for m in model_names
+        ]
+        offset = (idx - 1.5) * width
+        bars = ax_r.bar(
+            x + offset,
+            vals,
+            width=width * 0.92,
+            color=col,
+            hatch=hatch,
+            edgecolor="white",
+            label=lbl,
+        )
+        _annotate_bars(ax_r, bars)
+    ax_r.set_title("Corpus Coverage Impact: Attested vs Unattested (Top-1 %)")
+    ax_r.set_xticks(x)
+    ax_r.set_xticklabels(short_labels, rotation=15, ha="right")
+    ax_r.legend(loc="upper right", frameon=True, fontsize=8)
+
+    fig.suptitle("Structural & Retrieval Coverage Breakdown", y=1.03, fontsize=12.5, fontweight="bold")
+    fig.tight_layout()
+    return _save_figure(fig, out_dir, "fig4_structure_and_attestation", formats=formats, dpi=dpi)
+
+
+def plot_by_papyrus(
+    merged: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Figura 5: Confronto per Papiro Ercolanese (No-RAG vs With-RAG Top-1 e Top-5)."""
+    models_map = merged["models"]
+    model_names = list(models_map.keys())
+    papyri = sorted(
+        {
+            pap
+            for res in models_map.values()
+            for pap in ((res.get("modes") or {}).get("with_rag", {}).get("by_papyrus") or {}).keys()
+        }
+    )
+    if not papyri:
+        return []
+
+    palette = sns.color_palette("colorblind", n_colors=max(3, len(model_names)))
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.8), sharey=True)
+    x = np.arange(len(papyri))
+    total_bars = len(model_names) * 2
+    width = 0.78 / max(1, total_bars)
+
+    for ax, metric_key, title in (
+        (axes[0], "top1", "Top-1 Strict EM (%) by Papyrus"),
+        (axes[1], "top5", "Top-5 Strict EM (%) by Papyrus"),
+    ):
+        bar_idx = 0
+        for m_idx, ckpt in enumerate(model_names):
+            col = palette[m_idx]
+            short = _short_model_name(ckpt)
+            modes = models_map[ckpt].get("modes") or {}
+            for mode_key, alpha, hatch, suffix in (
+                ("no_rag", 0.45, "//", "No-RAG"),
+                ("with_rag", 0.95, None, "With-RAG"),
+            ):
+                vals = [
+                    float(
+                        modes.get(mode_key, {})
+                        .get("by_papyrus", {})
+                        .get(pap, {})
+                        .get(metric_key, 0.0)
+                    )
+                    for pap in papyri
+                ]
+                offset = (bar_idx - (total_bars - 1) / 2.0) * width
+                ax.bar(
+                    x + offset,
+                    vals,
+                    width=width * 0.92,
+                    color=col,
+                    alpha=alpha,
+                    hatch=hatch,
+                    edgecolor="white",
+                    label=f"{short} ({suffix})",
+                )
+                bar_idx += 1
+
+        ax.set_title(title)
+        ax.set_xticks(x)
+        ax.set_xticklabels(papyri, rotation=10, ha="right")
+        ax.set_ylim(0, 100)
+        if ax is axes[0]:
+            ax.set_ylabel("Accuracy (%)")
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=min(4, len(labels)), frameon=False, bbox_to_anchor=(0.5, 1.07))
+    fig.suptitle("Performance Across Herculaneum Papyri", y=1.14, fontsize=12.5, fontweight="bold")
+    fig.tight_layout()
+    return _save_figure(fig, out_dir, "fig5_by_papyrus", formats=formats, dpi=dpi)
+
+
+def generate_all_rag_plots(
+    input_paths: Sequence[str | Path] = DEFAULT_PLOT_INPUTS,
+    output_dir: str | Path = DEFAULT_PLOT_DIR,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Genera tutti i grafici publication-ready dai JSON di valutazione."""
+    _configure_paper_style()
+    merged = load_and_merge_evaluation_reports(input_paths)
+    out_dir = Path(output_dir)
+
+    generated: list[Path] = []
+    generated.extend(plot_overall_rag_impact(merged, out_dir, formats=formats, dpi=dpi))
+    generated.extend(plot_topk_curves(merged, out_dir, formats=formats, dpi=dpi))
+    generated.extend(plot_by_difficulty(merged, out_dir, formats=formats, dpi=dpi))
+    generated.extend(plot_structure_and_attestation(merged, out_dir, formats=formats, dpi=dpi))
+    generated.extend(plot_by_papyrus(merged, out_dir, formats=formats, dpi=dpi))
+    return generated
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Genera grafici publication-ready (PNG/SVG) dai JSON di valutazione RAG."
+    )
+    parser.add_argument(
+        "--inputs",
+        type=str,
+        default=",".join(DEFAULT_PLOT_INPUTS),
+        help="Lista separata da virgole di file JSON di valutazione da unire nei grafici",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=str(DEFAULT_PLOT_DIR),
+        help=f"Directory di destinazione per i grafici (default: {DEFAULT_PLOT_DIR})",
+    )
+    parser.add_argument(
+        "--formats",
+        type=str,
+        default="png,svg",
+        help="Formati di esportazione separati da virgole (default: png,svg)",
+    )
+    parser.add_argument(
+        "--dpi",
+        type=int,
+        default=300,
+        help="Risoluzione DPI per l'export PNG (default: 300)",
+    )
+    args = parser.parse_args()
+
+    inputs = [p.strip() for p in args.inputs.split(",") if p.strip()]
+    formats = [f.strip() for f in args.formats.split(",") if f.strip()]
+    saved = generate_all_rag_plots(
+        input_paths=inputs,
+        output_dir=args.output_dir,
+        formats=formats,
+        dpi=args.dpi,
+    )
+    print(f"Generati {len(saved)} file grafici in '{args.output_dir}':")
+    for path in saved:
+        print(f"  - {path}")
+
+
+if __name__ == "__main__":
+    main()
