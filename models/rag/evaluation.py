@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -35,9 +36,17 @@ from models.bert.evaluation.metrics import (
     evaluate_bertscore_topk_text,
     evaluate_topK_text,
 )
-from models.rag.inference import fill_mask_rag
+from models.rag.inference import fill_mask_rag, is_bert_checkpoint
 from models.rag.modules import extract_lacuna_metadata
 from models.rag.optimizer import compute_cer
+from models.rag.rag_test_dataset import (
+    RagTestCase,
+    format_rag_test_audit_markdown,
+    load_rag_test_dataset,
+    load_subset_manifest,
+    sample_balanced_subset,
+    save_subset_manifest,
+)
 from models.rag.retriever import (
     GreekHybridRetriever,
     get_or_build_default_retriever,
@@ -151,6 +160,7 @@ def evaluate_rag_on_cases(
     compiled_program_path: str | Path | None = None,
     K: int = 20,
     compute_bertscore: bool = False,
+    allow_local_fallback: bool | None = None,
 ) -> dict[str, dict[str, float]]:
     """
     Valuta il modulo DSPy RAG su una sequenza di casi di test, aggregando le metriche
@@ -206,6 +216,7 @@ def evaluate_rag_on_cases(
                 "K": K,
                 "exclude_query_overlap": True,
                 "return_details": False,
+                "allow_local_fallback": allow_local_fallback,
             }
             if text_cats:
                 eval_kwargs["text_categories"] = text_cats
@@ -323,6 +334,7 @@ def evaluate_rag_impact_on_test_abs(
     K: int = 20,
     max_cases: int | None = None,
     policy: str = "all",
+    allow_local_fallback: bool | None = None,
 ) -> dict[str, Any]:
     """
     Valuta su `test_abs.csv` l'impatto dell'estensione delle capacità dell'LLM tramite
@@ -416,6 +428,7 @@ def evaluate_rag_impact_on_test_abs(
                 K=K,
                 exclude_query_overlap=True,
                 return_details=False,
+                allow_local_fallback=allow_local_fallback,
             )
         except Exception:
             preds_no_rag = []
@@ -435,6 +448,7 @@ def evaluate_rag_impact_on_test_abs(
                 K=K,
                 exclude_query_overlap=True,
                 return_details=True,
+                allow_local_fallback=allow_local_fallback,
             )
             if isinstance(rag_out, tuple) and len(rag_out) == 2:
                 preds_with_rag, rag_details = rag_out
@@ -915,6 +929,856 @@ def format_rag_compiled_comparison_markdown(
     return "\n".join(lines)
 
 
+def _slugify_model_name(name: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", name.strip()).strip("_").lower()
+
+
+def _parse_compiled_map(raw_map: str | dict[str, str] | None) -> dict[str, str]:
+    """Parsa una mappa `checkpoint=path` separata da virgole o un dict già strutturato."""
+    if not raw_map:
+        return {}
+    if isinstance(raw_map, dict):
+        return {str(k).strip(): str(v).strip() for k, v in raw_map.items() if str(k).strip() and str(v).strip()}
+    out: dict[str, str] = {}
+    for entry in str(raw_map).split(","):
+        item = entry.strip()
+        if not item or "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        if k.strip() and v.strip():
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _checkpoint_file_path(checkpoint_dir: str | Path, model_name: str, mode_name: str) -> Path:
+    return Path(checkpoint_dir) / f"{_slugify_model_name(model_name)}__{mode_name}.jsonl"
+
+
+def _load_checkpoint_records(
+    ckpt_path: Path,
+    expected_signature: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Carica i record già completati senza errori aventi firma di esecuzione compatibile."""
+    loaded: dict[str, dict[str, Any]] = {}
+    if not ckpt_path.is_file():
+        return loaded
+    for line in ckpt_path.read_text(encoding="utf-8").splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if rec.get("error"):
+            continue
+        if rec.get("run_signature") != expected_signature:
+            continue
+        cid = str(rec.get("case_id") or "").strip()
+        if cid:
+            loaded[cid] = rec
+    return loaded
+
+
+def _append_checkpoint_record(ckpt_path: Path, record: dict[str, Any]) -> None:
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    with ckpt_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _compute_rag_test_bucket_metrics(
+    records: Sequence[dict[str, Any]],
+) -> dict[str, float]:
+    """
+    Calcola metriche Strict Gold e Plausible-Aware (Gold ∪ Alternative), CER, Char Acc, MRR,
+    latenza media e tasso di fallback su una lista di record di esecuzione per singolo modo.
+    """
+    total_n = len(records)
+    completed = [r for r in records if not r.get("error")]
+    err_n = total_n - len(completed)
+    if not completed:
+        return {
+            "num_cases": float(total_n),
+            "num_completed": 0.0,
+            "num_errors": float(err_n),
+            "top1": 0.0,
+            "top5": 0.0,
+            "top10": 0.0,
+            "top20": 0.0,
+            "cer": 1.0,
+            "char_accuracy": 0.0,
+            "mrr": 0.0,
+            "plausible_top1": 0.0,
+            "plausible_top5": 0.0,
+            "plausible_top10": 0.0,
+            "plausible_top20": 0.0,
+            "plausible_mrr": 0.0,
+            "mean_latency_ms": 0.0,
+            "fallback_rate": 0.0,
+        }
+
+    strict_hits = {1: 0, 5: 0, 10: 0, 20: 0}
+    plaus_hits = {1: 0, 5: 0, 10: 0, 20: 0}
+    cers: list[float] = []
+    mrrs: list[float] = []
+    plaus_mrrs: list[float] = []
+    latencies: list[float] = []
+    fallbacks = 0
+
+    for rec in completed:
+        preds = [_strict_norm(c) for c in (rec.get("preds") or []) if _strict_norm(c)]
+        gold_norms = [_strict_norm(g) for g in (rec.get("gold_targets") or []) if _strict_norm(g)]
+        alt_norms = [_strict_norm(a) for a in (rec.get("alternatives") or []) if _strict_norm(a)]
+        plaus_norms = list(dict.fromkeys(gold_norms + alt_norms))
+
+        top1 = preds[0] if preds else ""
+        if top1 and gold_norms:
+            cers.append(min(compute_cer(top1, g) for g in gold_norms))
+        else:
+            cers.append(1.0)
+
+        strict_rank = 0
+        for idx, cand in enumerate(preds, 1):
+            if cand in gold_norms:
+                strict_rank = idx
+                break
+        mrrs.append(1.0 / strict_rank if strict_rank > 0 else 0.0)
+
+        plaus_rank = 0
+        for idx, cand in enumerate(preds, 1):
+            if cand in plaus_norms:
+                plaus_rank = idx
+                break
+        plaus_mrrs.append(1.0 / plaus_rank if plaus_rank > 0 else 0.0)
+
+        for k_val in (1, 5, 10, 20):
+            top_slice = preds[:k_val]
+            if any(c in gold_norms for c in top_slice):
+                strict_hits[k_val] += 1
+            if any(c in plaus_norms for c in top_slice):
+                plaus_hits[k_val] += 1
+
+        latencies.append(float(rec.get("latency_ms", 0.0) or 0.0))
+        if rec.get("fallback_triggered"):
+            fallbacks += 1
+
+    n_ok = len(completed)
+    mean_cer = float(np.mean(cers))
+    return {
+        "num_cases": float(total_n),
+        "num_completed": float(n_ok),
+        "num_errors": float(err_n),
+        "top1": round((strict_hits[1] / n_ok) * 100.0, 2),
+        "top5": round((strict_hits[5] / n_ok) * 100.0, 2),
+        "top10": round((strict_hits[10] / n_ok) * 100.0, 2),
+        "top20": round((strict_hits[20] / n_ok) * 100.0, 2),
+        "cer": round(mean_cer, 4),
+        "char_accuracy": round(max(0.0, (1.0 - mean_cer) * 100.0), 2),
+        "mrr": round(float(np.mean(mrrs)) * 100.0, 2),
+        "plausible_top1": round((plaus_hits[1] / n_ok) * 100.0, 2),
+        "plausible_top5": round((plaus_hits[5] / n_ok) * 100.0, 2),
+        "plausible_top10": round((plaus_hits[10] / n_ok) * 100.0, 2),
+        "plausible_top20": round((plaus_hits[20] / n_ok) * 100.0, 2),
+        "plausible_mrr": round(float(np.mean(plaus_mrrs)) * 100.0, 2),
+        "mean_latency_ms": round(float(np.mean(latencies)), 1),
+        "fallback_rate": round((fallbacks / n_ok) * 100.0, 2),
+    }
+
+
+def _compute_extended_delta(base_m: dict[str, float], target_m: dict[str, float]) -> dict[str, float]:
+    """Calcola la differenza `(target_m - base_m)` sulle metriche principali."""
+    delta: dict[str, float] = {"num_cases": float(target_m.get("num_cases", 0.0))}
+    for k in (
+        "top1",
+        "top5",
+        "top10",
+        "top20",
+        "cer",
+        "char_accuracy",
+        "mrr",
+        "plausible_top1",
+        "plausible_top5",
+        "plausible_top10",
+        "plausible_top20",
+        "plausible_mrr",
+    ):
+        delta[k] = round(float(target_m.get(k, 0.0)) - float(base_m.get(k, 0.0)), 4)
+    return delta
+
+
+def _resolve_case_gap_args(
+    case: RagTestCase,
+    gap_len_mode: Literal["dots_adaptive", "dots_strict", "gold_oracle"],
+) -> tuple[int, int]:
+    if gap_len_mode == "gold_oracle":
+        return max(1, int(case.gap_length_gold or case.gap_length_dots or 1)), 0
+    if gap_len_mode == "dots_strict":
+        return max(1, int(case.gap_length_dots or 1)), 0
+    return max(1, int(case.gap_length_dots or 1)), int(case.char_tolerance_hint or 0)
+
+
+def _run_case_for_mode(
+    case: RagTestCase,
+    checkpoint: str,
+    mode_name: str,
+    lm: dspy.BaseLM | None,
+    backend: Literal["auto", "hf_api", "local", "openai_compatible"],
+    retriever: GreekHybridRetriever | None,
+    top_k_passages: int,
+    compiled_program_path: str | Path | None,
+    gap_len_mode: Literal["dots_adaptive", "dots_strict", "gold_oracle"],
+    use_tlg_categories: bool,
+    allow_local_fallback: bool | None,
+    K: int,
+    run_signature: dict[str, Any],
+) -> dict[str, Any]:
+    """Esegue una singola predizione RAG/No-RAG su un `RagTestCase` restituendo il record serializzabile."""
+    n_chars, char_tol = _resolve_case_gap_args(case, gap_len_mode)
+    is_rag = mode_name != "no_rag"
+    t0 = time.perf_counter()
+    try:
+        kwargs: dict[str, Any] = {
+            "text": case.x,
+            "checkpoint": checkpoint,
+            "lm": lm,
+            "backend": backend,
+            "retriever": retriever if is_rag else None,
+            "use_default_retriever": bool(is_rag and (retriever is not None or top_k_passages > 0)),
+            "top_k_passages": top_k_passages if is_rag else 0,
+            "compiled_program_path": compiled_program_path if mode_name == "with_rag_compiled" else None,
+            "n_chars": n_chars,
+            "char_tolerance": char_tol,
+            "K": K,
+            "exclude_query_overlap": True,
+            "return_details": True,
+            "allow_local_fallback": allow_local_fallback,
+        }
+        if use_tlg_categories and case.text_categories:
+            kwargs["text_categories"] = case.text_categories
+
+        out = fill_mask_rag(**kwargs)
+        if isinstance(out, tuple) and len(out) == 2:
+            preds_raw, details = out
+        else:
+            preds_raw, details = out, {}
+
+        preds_list = [str(c) for c, _ in (preds_raw or [])]
+        scores_list = [round(float(s), 6) for _, s in (preds_raw or [])]
+        w_pref = str(details.get("word_prefix") or "")
+        w_suff = str(details.get("word_suffix") or "")
+        retrieved_passages = list(details.get("retrieved_passages") or [])
+
+        # Verifica copertura lessicale del gold nell'indice RAG (solo se retriever disponibile)
+        gold_atts: list[dict[str, Any]] = []
+        if retriever is not None and case.y:
+            gold_atts = resolve_candidate_attestations(
+                supplement=_strict_norm(case.y[0]),
+                word_prefix=w_pref,
+                word_suffix=w_suff,
+                retrieved_passages=retrieved_passages,
+                retriever=retriever,
+                max_attestations=3,
+            )
+
+        cand_atts_map = details.get("candidate_attestations") or {}
+        top1_atts = cand_atts_map.get(preds_list[0], []) if preds_list else []
+
+        return {
+            "case_id": case.case_id,
+            "mode": mode_name,
+            "checkpoint": checkpoint,
+            "difficulty": case.difficulty,
+            "papyrus": case.papyrus,
+            "policy": case.gap_type,
+            "is_multi_word": case.is_multi_word,
+            "gap_length_dots": case.gap_length_dots,
+            "gap_length_gold": case.gap_length_gold,
+            "motivation_tags": list(case.motivation_tags),
+            "gold_targets": list(case.y),
+            "alternatives": list(case.alternatives),
+            "preds": preds_list,
+            "scores": scores_list,
+            "effective_backend": details.get("effective_backend", backend),
+            "effective_model": details.get("effective_model", checkpoint),
+            "fallback_triggered": bool(details.get("fallback_triggered", False)),
+            "latency_ms": float(details.get("latency_ms", round((time.perf_counter() - t0) * 1000.0, 2))),
+            "gold_attested_in_corpus": bool(gold_atts),
+            "gold_attestations": gold_atts,
+            "top1_attestations": top1_atts,
+            "philological_reasoning": str(details.get("philological_reasoning") or ""),
+            "retrieved_passages": retrieved_passages,
+            "error": None,
+            "run_signature": run_signature,
+        }
+    except Exception as exc:
+        return {
+            "case_id": case.case_id,
+            "mode": mode_name,
+            "checkpoint": checkpoint,
+            "difficulty": case.difficulty,
+            "papyrus": case.papyrus,
+            "policy": case.gap_type,
+            "is_multi_word": case.is_multi_word,
+            "gap_length_dots": case.gap_length_dots,
+            "gap_length_gold": case.gap_length_gold,
+            "motivation_tags": list(case.motivation_tags),
+            "gold_targets": list(case.y),
+            "alternatives": list(case.alternatives),
+            "preds": [],
+            "scores": [],
+            "effective_backend": backend,
+            "effective_model": checkpoint,
+            "fallback_triggered": False,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "gold_attested_in_corpus": False,
+            "gold_attestations": [],
+            "top1_attestations": [],
+            "philological_reasoning": "",
+            "retrieved_passages": [],
+            "error": f"{type(exc).__name__}: {exc}",
+            "run_signature": run_signature,
+        }
+
+
+def _aggregate_mode_stratifications(
+    records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Calcola metriche aggregate e stratificate per un singolo `(modello, modo)`."""
+    by_policy: dict[str, dict[str, float]] = {
+        "overall": _compute_rag_test_bucket_metrics(records)
+    }
+    for pol in ("default", "word", "suffix"):
+        sub = [r for r in records if r.get("policy") == pol]
+        if sub:
+            by_policy[pol] = _compute_rag_test_bucket_metrics(sub)
+
+    by_difficulty: dict[str, dict[str, float]] = {}
+    for diff_val in (1, 2, 3):
+        sub = [r for r in records if r.get("difficulty") == diff_val]
+        if sub:
+            by_difficulty[str(diff_val)] = _compute_rag_test_bucket_metrics(sub)
+
+    by_word_structure: dict[str, dict[str, float]] = {}
+    for key, flag in (("single_word", False), ("multi_word", True)):
+        sub = [r for r in records if bool(r.get("is_multi_word")) is flag]
+        if sub:
+            by_word_structure[key] = _compute_rag_test_bucket_metrics(sub)
+
+    by_gap_length: dict[str, dict[str, float]] = {}
+    le6 = [r for r in records if int(r.get("gap_length_gold") or 0) <= 6]
+    gt6 = [r for r in records if int(r.get("gap_length_gold") or 0) > 6]
+    if le6:
+        by_gap_length["gap_le_6"] = _compute_rag_test_bucket_metrics(le6)
+    if gt6:
+        by_gap_length["gap_gt_6"] = _compute_rag_test_bucket_metrics(gt6)
+
+    by_papyrus: dict[str, dict[str, float]] = {}
+    for pap in sorted({str(r.get("papyrus") or "PHerc.") for r in records}):
+        sub = [r for r in records if str(r.get("papyrus") or "PHerc.") == pap]
+        by_papyrus[pap] = _compute_rag_test_bucket_metrics(sub)
+
+    by_motivation: dict[str, dict[str, float]] = {}
+    for tag in ("spazio", "grammatica", "sintassi", "paleografia", "attestazioni", "contesto"):
+        sub = [r for r in records if tag in (r.get("motivation_tags") or [])]
+        if sub:
+            by_motivation[tag] = _compute_rag_test_bucket_metrics(sub)
+
+    return {
+        "overall": by_policy["overall"],
+        "by_policy": by_policy,
+        "by_difficulty": by_difficulty,
+        "by_word_structure": by_word_structure,
+        "by_gap_length": by_gap_length,
+        "by_papyrus": by_papyrus,
+        "by_motivation": by_motivation,
+    }
+
+
+def evaluate_model_on_rag_test_cases(
+    cases: Sequence[RagTestCase],
+    checkpoint: str = RAG_DEFAULT_LM,
+    lm: dspy.BaseLM | None = None,
+    backend: Literal["auto", "hf_api", "local", "openai_compatible"] = RAG_DEFAULT_BACKEND,
+    retriever: GreekHybridRetriever | None = None,
+    top_k_passages: int = RAG_TOP_K_PASSAGES,
+    compiled_program_path: str | Path | None = None,
+    gap_len_mode: Literal["dots_adaptive", "dots_strict", "gold_oracle"] = "dots_adaptive",
+    use_tlg_categories: bool = True,
+    allow_local_fallback: bool | None = None,
+    K: int = 20,
+    checkpoint_dir: str | Path | None = None,
+    resume: bool = True,
+) -> dict[str, Any]:
+    """
+    Valuta un singolo modello su `RagTestCase` confrontando `no_rag` vs `with_rag`
+    (e opzionalmente `with_rag_compiled`), con checkpointing JSONL incrementale.
+    """
+    modes: list[tuple[str, str | Path | None]] = [
+        ("no_rag", None),
+        ("with_rag", None),
+    ]
+    if compiled_program_path and not is_bert_checkpoint(checkpoint):
+        c_path = Path(compiled_program_path)
+        if c_path.is_file():
+            modes.append(("with_rag_compiled", c_path))
+
+    records_by_mode: dict[str, list[dict[str, Any]]] = {}
+    for mode_name, comp_path in modes:
+        run_sig = {
+            "checkpoint": checkpoint,
+            "mode": mode_name,
+            "gap_len_mode": gap_len_mode,
+            "use_tlg_categories": bool(use_tlg_categories),
+            "top_k_passages": top_k_passages if mode_name != "no_rag" else 0,
+            "compiled_path": str(comp_path) if comp_path else None,
+        }
+        ckpt_path = (
+            _checkpoint_file_path(checkpoint_dir, checkpoint, mode_name)
+            if checkpoint_dir is not None
+            else None
+        )
+        cached = (
+            _load_checkpoint_records(ckpt_path, run_sig)
+            if (ckpt_path is not None and resume)
+            else {}
+        )
+
+        mode_records: list[dict[str, Any]] = []
+        for idx, case in enumerate(cases, 1):
+            if case.case_id in cached:
+                mode_records.append(cached[case.case_id])
+                continue
+            rec = _run_case_for_mode(
+                case=case,
+                checkpoint=checkpoint,
+                mode_name=mode_name,
+                lm=lm,
+                backend=backend,
+                retriever=retriever,
+                top_k_passages=top_k_passages,
+                compiled_program_path=comp_path,
+                gap_len_mode=gap_len_mode,
+                use_tlg_categories=use_tlg_categories,
+                allow_local_fallback=allow_local_fallback,
+                K=K,
+                run_signature=run_sig,
+            )
+            mode_records.append(rec)
+            if ckpt_path is not None and not rec.get("error"):
+                _append_checkpoint_record(ckpt_path, rec)
+            if idx % 25 == 0 or idx == len(cases):
+                print(
+                    f"[{checkpoint} | {mode_name}] {idx}/{len(cases)} casi completati"
+                    + (f" (cache hit: {len(cached)})" if cached else "")
+                )
+
+        records_by_mode[mode_name] = mode_records
+
+    # Determina i casi attestati nel corpus usando i record `with_rag`
+    attested_ids = {
+        r["case_id"]
+        for r in records_by_mode.get("with_rag", [])
+        if r.get("gold_attested_in_corpus")
+    }
+    mode_summaries = {
+        mode_name: _aggregate_mode_stratifications(recs)
+        for mode_name, recs in records_by_mode.items()
+    }
+
+    # Analisi attestati vs non attestati nel corpus RAG
+    att_analysis: dict[str, Any] = {
+        "gold_attested_count": len(attested_ids),
+        "gold_attested_rate": round((len(attested_ids) / len(cases)) * 100.0, 2) if cases else 0.0,
+    }
+    for att_key, cond in (("attested", True), ("unattested", False)):
+        no_sub = [r for r in records_by_mode["no_rag"] if (r["case_id"] in attested_ids) is cond]
+        with_sub = [r for r in records_by_mode["with_rag"] if (r["case_id"] in attested_ids) is cond]
+        m_no = _compute_rag_test_bucket_metrics(no_sub)
+        m_with = _compute_rag_test_bucket_metrics(with_sub)
+        att_analysis[att_key] = {
+            "no_rag": m_no,
+            "with_rag": m_with,
+            "delta": _compute_extended_delta(m_no, m_with),
+        }
+
+    # Delta complessivi e per ciascuna stratificazione principale
+    delta_by_strat: dict[str, Any] = {
+        "overall": _compute_extended_delta(
+            mode_summaries["no_rag"]["overall"],
+            mode_summaries["with_rag"]["overall"],
+        )
+    }
+    for strat_key in ("by_difficulty", "by_word_structure", "by_gap_length", "by_papyrus", "by_policy"):
+        strat_delta: dict[str, dict[str, float]] = {}
+        for bucket_key, m_with in mode_summaries["with_rag"].get(strat_key, {}).items():
+            m_no = mode_summaries["no_rag"].get(strat_key, {}).get(bucket_key, {})
+            strat_delta[bucket_key] = _compute_extended_delta(m_no, m_with)
+        delta_by_strat[strat_key] = strat_delta
+
+    delta_compiled: dict[str, Any] | None = None
+    if "with_rag_compiled" in mode_summaries:
+        delta_compiled = {
+            "overall": _compute_extended_delta(
+                mode_summaries["with_rag"]["overall"],
+                mode_summaries["with_rag_compiled"]["overall"],
+            )
+        }
+
+    # Costruisce record accoppiati per caso (per export CSV ed esempi qualitativi)
+    no_by_id = {r["case_id"]: r for r in records_by_mode["no_rag"]}
+    with_by_id = {r["case_id"]: r for r in records_by_mode["with_rag"]}
+    comp_by_id = {r["case_id"]: r for r in records_by_mode.get("with_rag_compiled", [])}
+
+    case_records: list[dict[str, Any]] = []
+    for case in cases:
+        r_no = no_by_id.get(case.case_id, {})
+        r_with = with_by_id.get(case.case_id, {})
+        r_comp = comp_by_id.get(case.case_id, {})
+        gold_norms = {_strict_norm(g) for g in case.y if _strict_norm(g)}
+        plaus_norms = gold_norms | {_strict_norm(a) for a in case.alternatives if _strict_norm(a)}
+
+        no_preds = r_no.get("preds") or []
+        with_preds = r_with.get("preds") or []
+        no_top1 = no_preds[0] if no_preds else ""
+        with_top1 = with_preds[0] if with_preds else ""
+
+        case_records.append(
+            {
+                "case_id": case.case_id,
+                "model": checkpoint,
+                "difficulty": case.difficulty,
+                "papyrus": case.papyrus,
+                "location": case.location,
+                "policy": case.gap_type,
+                "is_multi_word": case.is_multi_word,
+                "context_with_gap": case.x,
+                "gold": " / ".join(case.y),
+                "alternatives": "; ".join(case.alternatives),
+                "no_rag_top1": no_top1,
+                "no_rag_hit_top1": _strict_norm(no_top1) in gold_norms if no_top1 else False,
+                "no_rag_hit_top5": any(_strict_norm(c) in gold_norms for c in no_preds[:5]),
+                "with_rag_top1": with_top1,
+                "with_rag_top5": with_preds[:5],
+                "with_rag_hit_top1": _strict_norm(with_top1) in gold_norms if with_top1 else False,
+                "with_rag_hit_top5": any(_strict_norm(c) in gold_norms for c in with_preds[:5]),
+                "plausible_hit_top1": _strict_norm(with_top1) in plaus_norms if with_top1 else False,
+                "plausible_hit_top5": any(_strict_norm(c) in plaus_norms for c in with_preds[:5]),
+                "compiled_top1": (r_comp.get("preds") or [""])[0] if r_comp else "",
+                "gold_attested_in_corpus": case.case_id in attested_ids,
+                "effective_backend": r_with.get("effective_backend", backend),
+                "effective_model": r_with.get("effective_model", checkpoint),
+                "fallback_triggered": bool(r_with.get("fallback_triggered", False)),
+                "latency_ms": r_with.get("latency_ms", 0.0),
+                "error": r_with.get("error") or r_no.get("error"),
+                "gold_reasoning": case.gold_reasoning,
+                "gold_parallels": case.gold_parallels,
+                "philological_reasoning": r_with.get("philological_reasoning", ""),
+                "retrieved_passages": r_with.get("retrieved_passages", []),
+                "top1_attestations": r_with.get("top1_attestations", []),
+            }
+        )
+
+    return {
+        "model": checkpoint,
+        "modes": mode_summaries,
+        "delta": delta_by_strat,
+        "delta_compiled": delta_compiled,
+        "corpus_attestation_analysis": att_analysis,
+        "case_records": case_records,
+    }
+
+
+def evaluate_models_on_rag_test_dataset(
+    csv_path: str | Path = "rag-test-dataset.csv",
+    models: Sequence[str] = ("CNR-ILC/gs-GreBerta", "CNR-ILC/gs-aristoBERTo", "CNR-ILC/gs-Logion"),
+    lm_overrides: dict[str, dspy.BaseLM] | None = None,
+    compiled_map: dict[str, str] | str | None = None,
+    backend: Literal["auto", "hf_api", "local", "openai_compatible"] = RAG_DEFAULT_BACKEND,
+    retriever: GreekHybridRetriever | None = None,
+    top_k_passages: int = RAG_TOP_K_PASSAGES,
+    subset_size: int = 250,
+    subset_seed: int = 42,
+    subset_manifest_path: str | Path | None = "eval/results/rag_test_subset_250.json",
+    audit_md_path: str | Path | None = "eval/results/rag_test_dataset_audit.md",
+    gap_len_mode: Literal["dots_adaptive", "dots_strict", "gold_oracle"] = "dots_adaptive",
+    use_tlg_categories: bool = True,
+    allow_local_fallback: bool | None = None,
+    include_quarantined: bool = False,
+    checkpoint_dir: str | Path | None = "eval/results/rag_test_checkpoints",
+    resume: bool = True,
+    K: int = 20,
+    audit_only: bool = False,
+) -> dict[str, Any]:
+    """
+    Orchestra audit, campionamento riproducibile da 250 casi e valutazione multi-modello
+    No-RAG vs With-RAG (e opzionale With-RAG Compilato) su `rag-test-dataset.csv`.
+    """
+    all_valid, audit_report = load_rag_test_dataset(
+        csv_path=csv_path,
+        include_quarantined=include_quarantined,
+    )
+
+    manifest_path = Path(subset_manifest_path) if subset_manifest_path else None
+    if manifest_path is not None and manifest_path.is_file() and not include_quarantined:
+        eval_cases, subset_summary = load_subset_manifest(manifest_path)
+    else:
+        eval_cases, subset_summary = sample_balanced_subset(
+            all_valid,
+            target_size=subset_size,
+            seed=subset_seed,
+        )
+        if manifest_path is not None:
+            save_subset_manifest(manifest_path, eval_cases, subset_summary, audit_report=audit_report)
+
+    audit_md = format_rag_test_audit_markdown(audit_report, subset_summary=subset_summary)
+    print("\n" + audit_md + "\n")
+    if audit_md_path:
+        a_path = Path(audit_md_path)
+        a_path.parent.mkdir(parents=True, exist_ok=True)
+        a_path.write_text(audit_md, encoding="utf-8")
+
+    if audit_only:
+        return {
+            "dataset": str(csv_path),
+            "audit": audit_report,
+            "subset_summary": subset_summary,
+            "subset_manifest_path": str(manifest_path) if manifest_path else None,
+            "models": {},
+        }
+
+    active_retriever = retriever
+    if active_retriever is None and top_k_passages > 0:
+        active_retriever = get_or_build_default_retriever(
+            index_dir=RAG_INDEX_DIR,
+            embedder_checkpoint=RAG_DEFAULT_EMBEDDER,
+        )
+
+    parsed_compiled = _parse_compiled_map(compiled_map)
+    model_results: dict[str, dict[str, Any]] = {}
+    for ckpt in models:
+        ckpt_clean = ckpt.strip()
+        if not ckpt_clean:
+            continue
+        # Se non forzato a None, disabilita il fallback sui remoti solo se chiesto esplicitamente via `allow_local_fallback`
+        eff_fallback = allow_local_fallback
+        model_res = evaluate_model_on_rag_test_cases(
+            cases=eval_cases,
+            checkpoint=ckpt_clean,
+            lm=(lm_overrides or {}).get(ckpt_clean),
+            backend=backend,
+            retriever=active_retriever,
+            top_k_passages=top_k_passages,
+            compiled_program_path=parsed_compiled.get(ckpt_clean),
+            gap_len_mode=gap_len_mode,
+            use_tlg_categories=use_tlg_categories,
+            allow_local_fallback=eff_fallback,
+            K=K,
+            checkpoint_dir=checkpoint_dir,
+            resume=resume,
+        )
+        model_results[ckpt_clean] = model_res
+
+    return {
+        "dataset": str(csv_path),
+        "top_k_passages": top_k_passages,
+        "corpus_size": len(active_retriever.corpus) if active_retriever is not None else 0,
+        "gap_len_mode": gap_len_mode,
+        "use_tlg_categories": use_tlg_categories,
+        "allow_local_fallback": allow_local_fallback,
+        "subset_manifest_path": str(manifest_path) if manifest_path else None,
+        "subset_summary": subset_summary,
+        "audit": audit_report,
+        "models": model_results,
+    }
+
+
+def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
+    """Formatta in Markdown i risultati comparativi multi-modello No-RAG vs With-RAG."""
+    sub_sum = report.get("subset_summary", {})
+    models_map = report.get("models", {})
+    top_k = report.get("top_k_passages", RAG_TOP_K_PASSAGES)
+
+    lines = [
+        f"# Valutazione Impatto RAG su `{report.get('dataset', 'rag-test-dataset.csv')}`",
+        "",
+        f"- **Casi valutati**: `{sub_sum.get('actual_size', 0)}` (difficoltà: `{sub_sum.get('counts_by_difficulty', {})}`)",
+        f"- **Corpus RAG indicizzato**: `{report.get('corpus_size', 0)}` passaggi (`top_k={top_k}`)",
+        f"- **Vincolo lunghezza**: `{report.get('gap_len_mode', 'dots_adaptive')}` | **Categorie TLG**: `{report.get('use_tlg_categories', True)}`",
+        "",
+        "## 1. Confronto Comparativo Multi-Modello (No-RAG vs With-RAG)",
+        "",
+        "| Modello | Configurazione | Casi | Top-1 Strict (%) | Top-5 Strict (%) | Top-20 Strict (%) | Top-1 Plaus. (%) | Top-5 Plaus. (%) | Char Acc (%) | MRR (%) | Fallback (%) |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+
+    for ckpt, res in models_map.items():
+        modes = res.get("modes", {})
+        delta = res.get("delta", {}).get("overall", {})
+        for mode_key, label in (
+            ("no_rag", "No-RAG ($k=0$)"),
+            ("with_rag", f"**With-RAG ($k={top_k}$)**"),
+            ("with_rag_compiled", f"**With-RAG Compiled ($k={top_k}$)**"),
+        ):
+            if mode_key not in modes:
+                continue
+            m = modes[mode_key].get("overall", {})
+            lines.append(
+                f"| `{ckpt}` | {label} | {int(m.get('num_completed', 0))} "
+                f"| {m.get('top1', 0.0):.2f}% | {m.get('top5', 0.0):.2f}% | {m.get('top20', 0.0):.2f}% "
+                f"| {m.get('plausible_top1', 0.0):.2f}% | {m.get('plausible_top5', 0.0):.2f}% "
+                f"| {m.get('char_accuracy', 0.0):.2f}% | {m.get('mrr', 0.0):.2f}% | {m.get('fallback_rate', 0.0):.1f}% |"
+            )
+        lines.append(
+            f"| `{ckpt}` | *Delta ($\\Delta$ RAG)* | {int(delta.get('num_cases', 0))} "
+            f"| {delta.get('top1', 0.0):+.2f}% | {delta.get('top5', 0.0):+.2f}% | {delta.get('top20', 0.0):+.2f}% "
+            f"| {delta.get('plausible_top1', 0.0):+.2f}% | {delta.get('plausible_top5', 0.0):+.2f}% "
+            f"| {delta.get('char_accuracy', 0.0):+.2f}% | {delta.get('mrr', 0.0):+.2f}% | — |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 2. Breakdown per Difficoltà (`1`, `2`, `3`)",
+            "",
+            "| Modello | Diff. | Casi | No-RAG Top-1 | With-RAG Top-1 | $\\Delta$ Top-1 | No-RAG Top-5 | With-RAG Top-5 | $\\Delta$ Top-5 | With-RAG Plaus. Top-5 |",
+            "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for ckpt, res in models_map.items():
+        no_d = res.get("modes", {}).get("no_rag", {}).get("by_difficulty", {})
+        w_d = res.get("modes", {}).get("with_rag", {}).get("by_difficulty", {})
+        d_d = res.get("delta", {}).get("by_difficulty", {})
+        for dk in ("1", "2", "3"):
+            if dk not in w_d:
+                continue
+            mn, mw, md = no_d.get(dk, {}), w_d[dk], d_d.get(dk, {})
+            lines.append(
+                f"| `{ckpt}` | {dk} | {int(mw.get('num_completed', 0))} "
+                f"| {mn.get('top1', 0.0):.2f}% | **{mw.get('top1', 0.0):.2f}%** | {md.get('top1', 0.0):+.2f}% "
+                f"| {mn.get('top5', 0.0):.2f}% | **{mw.get('top5', 0.0):.2f}%** | {md.get('top5', 0.0):+.2f}% "
+                f"| {mw.get('plausible_top5', 0.0):.2f}% |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## 3. Breakdown Single-Word vs Multi-Word",
+            "",
+            "| Modello | Struttura | Casi | No-RAG Top-1 | With-RAG Top-1 | $\\Delta$ Top-1 | With-RAG Top-5 | With-RAG Char Acc |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for ckpt, res in models_map.items():
+        no_w = res.get("modes", {}).get("no_rag", {}).get("by_word_structure", {})
+        w_w = res.get("modes", {}).get("with_rag", {}).get("by_word_structure", {})
+        d_w = res.get("delta", {}).get("by_word_structure", {})
+        for wk in ("single_word", "multi_word"):
+            if wk not in w_w:
+                continue
+            mn, mw, md = no_w.get(wk, {}), w_w[wk], d_w.get(wk, {})
+            lines.append(
+                f"| `{ckpt}` | `{wk}` | {int(mw.get('num_completed', 0))} "
+                f"| {mn.get('top1', 0.0):.2f}% | **{mw.get('top1', 0.0):.2f}%** | {md.get('top1', 0.0):+.2f}% "
+                f"| {mw.get('top5', 0.0):.2f}% | {mw.get('char_accuracy', 0.0):.2f}% |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## 4. Breakdown per Papiro e Copertura nel Corpus RAG",
+            "",
+            "| Modello | Papiro | Casi | No-RAG Top-1 | With-RAG Top-1 | $\\Delta$ Top-1 | With-RAG Top-5 |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for ckpt, res in models_map.items():
+        no_p = res.get("modes", {}).get("no_rag", {}).get("by_papyrus", {})
+        w_p = res.get("modes", {}).get("with_rag", {}).get("by_papyrus", {})
+        d_p = res.get("delta", {}).get("by_papyrus", {})
+        for pap, mw in w_p.items():
+            mn, md = no_p.get(pap, {}), d_p.get(pap, {})
+            lines.append(
+                f"| `{ckpt}` | **{pap}** | {int(mw.get('num_completed', 0))} "
+                f"| {mn.get('top1', 0.0):.2f}% | **{mw.get('top1', 0.0):.2f}%** | {md.get('top1', 0.0):+.2f}% "
+                f"| {mw.get('top5', 0.0):.2f}% |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "### Copertura Lessicale del Gold nel Corpus (`Attested` vs `Unattested`)",
+            "",
+            "| Modello | Copertura Gold | Sottoinsieme | Casi | No-RAG Top-1 | With-RAG Top-1 | $\\Delta$ Top-1 | With-RAG Top-5 |",
+            "| :--- | :---: | :--- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for ckpt, res in models_map.items():
+        att = res.get("corpus_attestation_analysis", {})
+        rate = att.get("gold_attested_rate", 0.0)
+        for key, lbl in (("attested", "Attestato nel Corpus"), ("unattested", "Non Attestato")):
+            sub = att.get(key, {})
+            mn, mw, md = sub.get("no_rag", {}), sub.get("with_rag", {}), sub.get("delta", {})
+            lines.append(
+                f"| `{ckpt}` | {rate:.1f}% | {lbl} | {int(mw.get('num_completed', 0))} "
+                f"| {mn.get('top1', 0.0):.2f}% | **{mw.get('top1', 0.0):.2f}%** | {md.get('top1', 0.0):+.2f}% "
+                f"| {mw.get('top5', 0.0):.2f}% |"
+            )
+
+    return "\n".join(lines)
+
+
+def _save_rag_test_predictions_csv(report: dict[str, Any], csv_out_path: Path) -> None:
+    """Esporta in CSV i record affiancati caso-per-modello per revisione filologica."""
+    import pandas as pd
+
+    rows: list[dict[str, Any]] = []
+    for ckpt, res in (report.get("models") or {}).items():
+        for rec in res.get("case_records") or []:
+            atts = rec.get("top1_attestations") or []
+            att_str = "; ".join(
+                f"[{a['corpus_id']}" + (f" | {a['source_id']}]" if a.get("source_id") else "]")
+                + f" {a.get('attested_form', '')} ({a.get('doc_freq', 1)} doc.)"
+                for a in atts
+            )
+            rows.append(
+                {
+                    "model": ckpt,
+                    "case_id": rec.get("case_id"),
+                    "difficulty": rec.get("difficulty"),
+                    "papyrus": rec.get("papyrus"),
+                    "location": rec.get("location"),
+                    "policy": rec.get("policy"),
+                    "is_multi_word": rec.get("is_multi_word"),
+                    "context_with_gap": rec.get("context_with_gap"),
+                    "gold": rec.get("gold"),
+                    "alternatives": rec.get("alternatives"),
+                    "no_rag_top1": rec.get("no_rag_top1"),
+                    "no_rag_hit_top1": rec.get("no_rag_hit_top1"),
+                    "no_rag_hit_top5": rec.get("no_rag_hit_top5"),
+                    "with_rag_top1": rec.get("with_rag_top1"),
+                    "with_rag_top5": " | ".join(rec.get("with_rag_top5") or []),
+                    "with_rag_hit_top1": rec.get("with_rag_hit_top1"),
+                    "with_rag_hit_top5": rec.get("with_rag_hit_top5"),
+                    "plausible_hit_top1": rec.get("plausible_hit_top1"),
+                    "plausible_hit_top5": rec.get("plausible_hit_top5"),
+                    "compiled_top1": rec.get("compiled_top1"),
+                    "gold_attested_in_corpus": rec.get("gold_attested_in_corpus"),
+                    "effective_backend": rec.get("effective_backend"),
+                    "effective_model": rec.get("effective_model"),
+                    "fallback_triggered": rec.get("fallback_triggered"),
+                    "latency_ms": rec.get("latency_ms"),
+                    "error": rec.get("error"),
+                    "corpus_attestations": att_str,
+                    "gold_reasoning": rec.get("gold_reasoning"),
+                    "gold_parallels": rec.get("gold_parallels"),
+                    "philological_reasoning": rec.get("philological_reasoning"),
+                }
+            )
+    if rows:
+        csv_out_path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(rows).to_csv(csv_out_path, index=False)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Valutazione del sistema DSPy RAG su test_abs.csv e dataset di benchmark papirologici."
@@ -1003,7 +1867,136 @@ def main() -> None:
         default=None,
         help="Percorso opzionale per salvare il dettaglio caso-per-caso (con CoT e attestazioni) in CSV",
     )
+    parser.add_argument(
+        "--rag-test-csv",
+        type=str,
+        default=None,
+        help="Percorso a un dataset strutturato tipo rag-test-dataset.csv per valutazione multi-modello stratificata",
+    )
+    parser.add_argument(
+        "--audit-only",
+        action="store_true",
+        help="Esegue solo l'audit di qualità e il campionamento del subset su --rag-test-csv senza inferenza",
+    )
+    parser.add_argument(
+        "--subset-size",
+        type=int,
+        default=250,
+        help="Dimensione del subset bilanciato per difficoltà da valutare su --rag-test-csv (0 = tutto)",
+    )
+    parser.add_argument(
+        "--subset-seed",
+        type=int,
+        default=42,
+        help="Seed deterministico per il campionamento stratificato del subset",
+    )
+    parser.add_argument(
+        "--subset-manifest",
+        type=str,
+        default="eval/results/rag_test_subset_250.json",
+        help="Percorso al manifest JSON fisso del subset campionato",
+    )
+    parser.add_argument(
+        "--audit-md",
+        type=str,
+        default="eval/results/rag_test_dataset_audit.md",
+        help="Percorso dove salvare il report Markdown dell'audit e dei casi quarantenati",
+    )
+    parser.add_argument(
+        "--models",
+        type=str,
+        default=None,
+        help="Lista separata da virgole di modelli da valutare su --rag-test-csv (es. gs-GreBerta,gs-aristoBERTo,gs-Logion)",
+    )
+    parser.add_argument(
+        "--compiled-map",
+        type=str,
+        default=None,
+        help="Mappa modello=percorso_compilato.json separata da virgole per confronti Base vs Compiled",
+    )
+    parser.add_argument(
+        "--gap-len-mode",
+        type=str,
+        default="dots_adaptive",
+        choices=["dots_adaptive", "dots_strict", "gold_oracle"],
+        help="Strategia per il vincolo lunghezza lacuna (default: dots_adaptive)",
+    )
+    parser.add_argument(
+        "--no-tlg-categories",
+        action="store_true",
+        help="Disattiva l'invio automatico delle categorie TLG (<cla>) dedotte dalla Provenienza",
+    )
+    parser.add_argument(
+        "--no-fallback",
+        action="store_true",
+        help="Disabilita il fallback automatico locale per i modelli LLM remoti",
+    )
+    parser.add_argument(
+        "--include-quarantined",
+        action="store_true",
+        help="Include nella valutazione anche i casi segnalati in quarantena dall'audit",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=str,
+        default="eval/results/rag_test_checkpoints",
+        help="Directory per il salvataggio incrementale JSONL caso-per-caso (resume automatico)",
+    )
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Ignora eventuali checkpoint JSONL esistenti e riesegue tutti i casi da zero",
+    )
     args = parser.parse_args()
+
+    if args.rag_test_csv:
+        models_list = (
+            [m.strip() for m in args.models.split(",") if m.strip()]
+            if args.models
+            else [args.lm]
+        )
+        compiled_map = _parse_compiled_map(args.compiled_map)
+        if args.compiled_path and len(models_list) == 1 and models_list[0] not in compiled_map:
+            compiled_map[models_list[0]] = args.compiled_path
+
+        report = evaluate_models_on_rag_test_dataset(
+            csv_path=args.rag_test_csv,
+            models=models_list,
+            compiled_map=compiled_map,
+            backend=args.backend,
+            top_k_passages=max(1, args.top_k_passages) if not args.audit_only else args.top_k_passages,
+            subset_size=args.subset_size,
+            subset_seed=args.subset_seed,
+            subset_manifest_path=args.subset_manifest or None,
+            audit_md_path=args.audit_md or None,
+            gap_len_mode=args.gap_len_mode,
+            use_tlg_categories=not args.no_tlg_categories,
+            allow_local_fallback=False if args.no_fallback else None,
+            include_quarantined=args.include_quarantined,
+            checkpoint_dir=args.checkpoint_dir or None,
+            resume=not args.no_resume,
+            audit_only=args.audit_only,
+        )
+        if args.audit_only:
+            return
+
+        md_report = format_rag_test_evaluation_markdown(report)
+        print("\n" + md_report + "\n")
+
+        if args.output_md:
+            md_path = Path(args.output_md)
+            md_path.parent.mkdir(parents=True, exist_ok=True)
+            md_path.write_text(md_report, encoding="utf-8")
+            print(f"Report Markdown salvato in '{md_path}'.")
+        if args.output_csv:
+            _save_rag_test_predictions_csv(report, Path(args.output_csv))
+            print(f"Predizioni salvate in '{args.output_csv}'.")
+        if args.output_json:
+            out_path = Path(args.output_json)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(f"Risultati JSON salvati in '{out_path}'.")
+        return
 
     retriever = (
         get_or_build_default_retriever(

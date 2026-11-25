@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import math
 import re
+import time
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
@@ -58,6 +59,7 @@ from models.rag.lm import (
 )
 from models.rag.modules import (
     GreekRAGInfiller,
+    _greek_char_len,
     extract_lacuna_metadata,
     extract_parallel_attestations,
     sanitize_greek_supplement,
@@ -304,7 +306,7 @@ def _build_neuro_lexical_rag_prediction(
             cand_rationales.setdefault(
                 san,
                 f"Ricostruisce la forma **{full_word}** attestata in {doc_freq} "
-                f"{'documento' if doc_freq == 1 else 'documenti'} del corpus e rispetta il vincolo di {len(strip_diacritics(san))} lettere.",
+                f"{'documento' if doc_freq == 1 else 'documenti'} del corpus e rispetta il vincolo di {_greek_char_len(san)} lettere.",
             )
             if len(attested_forms_info) < 3:
                 attested_forms_info.append(f"**{full_word}** (supplemento **{san}**, {doc_freq} occorrenze nel corpus)")
@@ -345,7 +347,7 @@ def _build_neuro_lexical_rag_prediction(
             )
             if not san:
                 continue
-            cand_len = len(strip_diacritics(san))
+            cand_len = _greek_char_len(san)
             if min_chars <= cand_len <= max_chars:
                 mlm_conf = max(0.25, 0.84 - 0.05 * valid_rank)
                 valid_rank += 1
@@ -497,6 +499,7 @@ def fill_mask_rag(
     Returns:
         Lista di tuple `(supplemento, score)` (oppure tupla `(lista_candidati, dettagli)` se `return_details=True`).
     """
+    t0 = time.perf_counter()
     meta = extract_lacuna_metadata(text, n_chars=n_chars, char_tolerance=char_tolerance)
     min_chars = meta["min_chars"]
     max_chars = meta["max_chars"]
@@ -528,11 +531,14 @@ def fill_mask_rag(
     effective_backend = backend
     effective_model = str(getattr(lm, "model", None) or checkpoint)
     trace_status = "ok"
+    fallback_triggered = False
 
     if is_explicit_neuro_lexical:
         target_mlm_ckpt = (
             checkpoint if is_bert_checkpoint(checkpoint) else embedder_checkpoint
         )
+        effective_backend = "neuro_lexical"
+        effective_model = target_mlm_ckpt
         pred = _build_neuro_lexical_rag_prediction(
             context_with_gap=meta["context_with_gap"],
             min_chars=min_chars,
@@ -670,6 +676,7 @@ def fill_mask_rag(
                     effective_model = fb_model_name
                     effective_backend = "ollama"
                     trace_status = "fallback_ollama"
+                    fallback_triggered = True
                     break
                 except Exception as fb_exc:
                     if trace_recorder is not None:
@@ -705,6 +712,7 @@ def fill_mask_rag(
                 effective_model = embedder_checkpoint
                 effective_backend = "neuro_lexical"
                 trace_status = "fallback_neuro_lexical"
+                fallback_triggered = True
                 pred = _build_neuro_lexical_rag_prediction(
                     context_with_gap=meta["context_with_gap"],
                     min_chars=min_chars,
@@ -727,7 +735,7 @@ def fill_mask_rag(
     # preservando il rationale di secondo livello (CoT puntuale) fornito per ciascun supplemento.
     scored_pool: list[tuple[str, float, bool, str]] = []
     for idx, cand in enumerate(getattr(pred, "candidates", []) or []):
-        base_len = len(strip_diacritics(cand.supplement))
+        base_len = _greek_char_len(cand.supplement)
         len_penalty = -0.05 * abs(base_len - center_chars) if center_chars > 0 else 0.0
         rank_Decay = -0.02 * idx
         score = float(cand.confidence) + len_penalty + rank_Decay
@@ -735,7 +743,7 @@ def fill_mask_rag(
         scored_pool.append((cand.supplement, score, True, cand_rationale))
 
     for idx, cand in enumerate(getattr(pred, "fallback_candidates", []) or []):
-        base_len = len(strip_diacritics(cand.supplement))
+        base_len = _greek_char_len(cand.supplement)
         len_penalty = -0.15 * abs(base_len - center_chars) if center_chars > 0 else 0.0
         rank_decay = -0.03 * idx
         score = float(cand.confidence) + len_penalty + rank_decay - 0.5
@@ -908,7 +916,7 @@ def fill_mask_rag(
             tlg_attestations[cand_supp.lower()] = tlg_info
 
             base_rationale = raw_rationales_by_norm.get(cand_supp, "").strip()
-            supp_len = len(strip_diacritics(cand_supp))
+            supp_len = _greek_char_len(cand_supp)
             reconstructed_word = f"{word_prefix}{cand_supp}{word_suffix}"
             if not base_rationale:
                 if word_prefix or word_suffix:
@@ -1006,6 +1014,10 @@ def fill_mask_rag(
             "max_chars": max_chars,
             "word_prefix": word_prefix,
             "word_suffix": word_suffix,
+            "effective_backend": effective_backend,
+            "effective_model": effective_model,
+            "fallback_triggered": fallback_triggered,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
         return unique_candidates, details
 

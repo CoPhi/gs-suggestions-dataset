@@ -120,6 +120,11 @@ def extract_lacuna_metadata(
     }
 
 
+def _greek_char_len(text: str) -> int:
+    """Calcola la lunghezza papirologica in caratteri base (senza diacritici né spazi)."""
+    return len(re.sub(r"[\s\u200B-\u200D\uFEFF]+", "", strip_diacritics(text or "")))
+
+
 def sanitize_greek_supplement(
     raw_supplement: str,
     word_prefix: str = "",
@@ -129,7 +134,8 @@ def sanitize_greek_supplement(
 ) -> str:
     """
     Pulisce un supplemento proposto dall'LLM:
-    - Rimuove parentesi quadre, virgolette, punteggiatura e caratteri non alfabetici.
+    - Rimuove parentesi quadre, virgolette, punteggiatura e spiegazioni metatestuali.
+    - Preserva sequenze multi-parola interamente in greco (es. lacune multi-parola in scriptio continua).
     - Scarta candidati con caratteri latini o numerici.
     - Se l'LLM ha accidentalmente restituito l'intera parola ricostruita includendo
       `word_prefix` e/o `word_suffix`, rimuove gli affissi ridondanti per isolare la lacuna.
@@ -141,22 +147,28 @@ def sanitize_greek_supplement(
     s = re.sub(r"^[\[\(\{«\"'`]+|[\]\)\}»\"'`]+$", "", s).strip()
     s = s.replace("##", "").replace("Ġ", "").replace("Ċ", "").strip()
 
-    # Se contiene più parole o spiegazioni dopo un trattino/due punti, prendi il primo token greco
-    if " " in s or ":" in s or "-" in s:
-        s = re.split(r"[\s:\-—,;]+", s)[0].strip()
+    # Tronca eventuali glosse o spiegazioni dopo delimitatori metatestuali
+    s = re.split(r"(?:[:—;,\(\[]|\s+-\s+)", s, maxsplit=1)[0].strip()
 
-    # Rimuove punteggiatura residua
-    s = re.sub(r"[.,;:!?'\"()\[\]{}|—_`~«»<>\\/*+&^%$#@=0-9]", "", s).strip()
+    # Preserva tutti i token consecutivi puramente greci, fermandosi al primo token spurio (latino/numerico)
+    kept_tokens: list[str] = []
+    for raw_tok in s.split():
+        if re.search(r"[a-zA-Z0-9]", raw_tok):
+            break
+        clean_tok = re.sub(r"[.,;:!?'\"()\[\]{}|—_`~«»<>\\/*+&^%$#@=0-9\-]", "", raw_tok).strip()
+        if not clean_tok or not any(c.isalpha() for c in clean_tok):
+            if kept_tokens:
+                break
+            continue
+        kept_tokens.append(clean_tok)
 
-    # Scarta intrusioni di caratteri latini
-    if re.search(r"[a-zA-Z]", s):
-        return ""
-
+    s = " ".join(kept_tokens).strip()
     if not s or not any(c.isalpha() for c in s):
         return ""
 
     # Gestione rimozione affissi se l'LLM ha restituito la parola intera invece del solo supplemento
     base_s = normalize_greek(s, case_folding="fold", strip_diacritics_flag=True)
+    base_s_compact = re.sub(r"[\s\u200B-\u200D\uFEFF]+", "", base_s)
     base_prefix = (
         normalize_greek(word_prefix, case_folding="fold", strip_diacritics_flag=True)
         if word_prefix
@@ -168,17 +180,21 @@ def sanitize_greek_supplement(
         else ""
     )
 
-    if len(base_s) > max_chars and (base_prefix or base_suffix):
-        # Allineiamo la rimozione sui caratteri base privi di diacritici
-        s_nobase = strip_diacritics(s)
+    if len(base_s_compact) > max_chars and (base_prefix or base_suffix):
+        # Allineiamo la rimozione sui caratteri base privi di diacritici e spazi
+        s_nobase = re.sub(r"[\s\u200B-\u200D\uFEFF]+", "", strip_diacritics(s))
         start_cut = 0
         end_cut = len(s_nobase)
-        if base_prefix and base_s.startswith(base_prefix):
+        if base_prefix and base_s_compact.startswith(base_prefix):
             start_cut = len(base_prefix)
-        if base_suffix and base_s.endswith(base_suffix) and (end_cut - start_cut) > len(base_suffix):
+        if (
+            base_suffix
+            and base_s_compact.endswith(base_suffix)
+            and (end_cut - start_cut) > len(base_suffix)
+        ):
             end_cut = len(s_nobase) - len(base_suffix)
         trimmed = s_nobase[start_cut:end_cut]
-        if min_chars <= len(strip_diacritics(trimmed)) <= max_chars:
+        if min_chars <= _greek_char_len(trimmed) <= max_chars:
             s = trimmed
 
     return s
@@ -537,7 +553,7 @@ class GreekRAGInfiller(dspy.Module):
             norm_san = normalize_greek(sanitized, case_folding="fold", strip_diacritics_flag=True)
             if norm_san in rejected_norm_set:
                 continue
-            cand_len = len(strip_diacritics(sanitized))
+            cand_len = _greek_char_len(sanitized)
             cleaned_cand = GreekCandidate(
                 supplement=sanitized,
                 confidence=cand.confidence,
@@ -579,7 +595,7 @@ class GreekRAGInfiller(dspy.Module):
                     norm_san = normalize_greek(sanitized, case_folding="fold", strip_diacritics_flag=True)
                     if norm_san in rejected_norm_set:
                         continue
-                    cand_len = len(strip_diacritics(sanitized))
+                    cand_len = _greek_char_len(sanitized)
                     cleaned_cand = GreekCandidate(
                         supplement=sanitized,
                         confidence=cand.confidence,
