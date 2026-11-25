@@ -42,3 +42,4 @@ checkpoints/
 models/rag/index/
 models/rag/checkpoints/
 models/ngrams/checkpoints/*.sqlite
+eval/results/rag_test_checkpoints/

@@ -109,7 +109,7 @@ endif
         sweep sweep-agent sweep-best \
         dataset-herc dataset-eval dataset-train dataset-tlg dataset-all dataset-dry-run \
         ithaca ithaca-setup ithaca-data ithaca-train ithaca-hpo-nsga2 ithaca-pareto ithaca-pareto-train ithaca-compare ithaca-publish \
-        rag rag-import-selection rag-index rag-compile rag-eval rag-eval-abs rag-predict rag-logs \
+        rag rag-import-selection rag-index rag-compile rag-eval rag-eval-abs rag-audit-dataset rag-eval-dataset rag-eval-dataset-llm rag-predict rag-logs \
         export-ngrams tlg-wordlist
 
 # ---------------------------------------------------------
@@ -764,6 +764,24 @@ RAG_CSV_PATH ?= test_abs.csv
 RAG_OUTPUT_MD ?= eval/results/rag_test_abs_evaluation.md
 RAG_OUTPUT_CSV ?= eval/results/rag_test_abs_predictions.csv
 RAG_OUTPUT_JSON ?= eval/results/rag_test_abs_evaluation.json
+RAG_TEST_CSV ?= rag-test-dataset.csv
+RAG_TEST_SUBSET_SIZE ?= 250
+RAG_TEST_SEED ?= 42
+RAG_TEST_SUBSET_MANIFEST ?= eval/results/rag_test_subset_250.json
+RAG_TEST_AUDIT_MD ?= eval/results/rag_test_dataset_audit.md
+RAG_TEST_GAP_LEN_MODE ?= dots_adaptive
+RAG_TEST_MODELS ?= CNR-ILC/gs-GreBerta,CNR-ILC/gs-aristoBERTo,CNR-ILC/gs-Logion
+RAG_TEST_LLM_MODELS ?= Qwen/Qwen2.5-72B-Instruct,meta-llama/Llama-3.3-70B-Instruct
+RAG_TEST_COMPILED_MAP ?= Qwen/Qwen2.5-72B-Instruct=models/rag/checkpoints/compiled_rag_qwen2_5_72b_instruct.json
+RAG_TEST_OUTPUT_MD ?= eval/results/rag_test_evaluation.md
+RAG_TEST_OUTPUT_JSON ?= eval/results/rag_test_evaluation.json
+RAG_TEST_OUTPUT_CSV ?= eval/results/rag_test_predictions.csv
+RAG_TEST_LLM_OUTPUT_MD ?= eval/results/rag_test_llm_evaluation.md
+RAG_TEST_LLM_OUTPUT_JSON ?= eval/results/rag_test_llm_evaluation.json
+RAG_TEST_LLM_OUTPUT_CSV ?= eval/results/rag_test_llm_predictions.csv
+RAG_TEST_CHECKPOINT_DIR ?= eval/results/rag_test_checkpoints
+# 2 slot nella shared_bert_cache per tenere in memoria sia l'embedder denso (gs-GreBerta) sia il modello MLM valutato
+RAG_EVAL_MAX_BERT_MODELS ?= 2
 RAG_TEXT ?= Ἆρες Ἆρες βροτολοιγὲ μιαιφόνε τειχεσιβ[....]
 RAG_LOG_FILE ?= logs/dspy_conversations.jsonl
 RAG_LOG_LAST ?= 5
@@ -786,6 +804,9 @@ rag:
 	@echo "3. Valutazione su benchmark stratificati (default, word, suffix):"
 	@echo "   make rag-eval [RAG_LM=$(RAG_LM) EVAL_DATASET=$(EVAL_DATASET) POLICY=$(POLICY) RAG_COMPILED_PATH=... RAG_COMPARE_COMPILED=true]"
 	@echo "   make rag-eval-abs [RAG_LM=$(RAG_LM) RAG_CSV_PATH=$(RAG_CSV_PATH) RAG_TOP_K_PASSAGES=$(RAG_TOP_K_PASSAGES)]"
+	@echo "   make rag-audit-dataset [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_TEST_SUBSET_SIZE=$(RAG_TEST_SUBSET_SIZE)]"
+	@echo "   make rag-eval-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_TEST_GAP_LEN_MODE=$(RAG_TEST_GAP_LEN_MODE)]"
+	@echo "   make rag-eval-dataset-llm [RAG_TEST_LLM_MODELS=$(RAG_TEST_LLM_MODELS)]"
 	@echo ""
 	@echo "4. Test di inferenza interattiva da terminale:"
 	@echo "   make rag-predict RAG_TEXT=\"$(RAG_TEXT)\" [RAG_LM=$(RAG_LM)]"
@@ -850,6 +871,51 @@ rag-eval-abs:
 		--output-md "$(RAG_OUTPUT_MD)" \
 		--output-csv "$(RAG_OUTPUT_CSV)" \
 		--output-json "$(RAG_OUTPUT_JSON)"
+
+rag-audit-dataset:
+	@echo "=== Audit Qualità e Campionamento Stratificato su [$(RAG_TEST_CSV)] ==="
+	uv run --no-sync python -m models.rag.evaluation \
+		--rag-test-csv "$(RAG_TEST_CSV)" \
+		--audit-only \
+		--subset-size $(RAG_TEST_SUBSET_SIZE) \
+		--subset-seed $(RAG_TEST_SEED) \
+		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
+		--audit-md "$(RAG_TEST_AUDIT_MD)"
+
+rag-eval-dataset:
+	@echo "=== Valutazione Multi-Modello BERT+RAG (No-RAG vs With-RAG) su [$(RAG_TEST_CSV)] ==="
+	GS_MAX_BERT_MODELS=$(RAG_EVAL_MAX_BERT_MODELS) uv run --no-sync python -m models.rag.evaluation \
+		--rag-test-csv "$(RAG_TEST_CSV)" \
+		--models "$(RAG_TEST_MODELS)" \
+		--top-k-passages $(RAG_TOP_K_PASSAGES) \
+		--subset-size $(RAG_TEST_SUBSET_SIZE) \
+		--subset-seed $(RAG_TEST_SEED) \
+		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
+		--audit-md "$(RAG_TEST_AUDIT_MD)" \
+		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
+		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
+		--output-md "$(RAG_TEST_OUTPUT_MD)" \
+		--output-csv "$(RAG_TEST_OUTPUT_CSV)" \
+		--output-json "$(RAG_TEST_OUTPUT_JSON)"
+
+rag-eval-dataset-llm:
+	@echo "=== Valutazione Multi-Modello LLM+DSPy RAG (No-RAG vs With-RAG / Compiled) su [$(RAG_TEST_CSV)] ==="
+	uv run --no-sync python -m models.rag.evaluation \
+		--rag-test-csv "$(RAG_TEST_CSV)" \
+		--models "$(RAG_TEST_LLM_MODELS)" \
+		--compiled-map "$(RAG_TEST_COMPILED_MAP)" \
+		--backend "$(RAG_BACKEND)" \
+		--top-k-passages $(RAG_TOP_K_PASSAGES) \
+		--subset-size $(RAG_TEST_SUBSET_SIZE) \
+		--subset-seed $(RAG_TEST_SEED) \
+		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
+		--audit-md "$(RAG_TEST_AUDIT_MD)" \
+		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
+		--no-fallback \
+		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
+		--output-md "$(RAG_TEST_LLM_OUTPUT_MD)" \
+		--output-csv "$(RAG_TEST_LLM_OUTPUT_CSV)" \
+		--output-json "$(RAG_TEST_LLM_OUTPUT_JSON)"
 
 rag-predict:
 	@echo "=== Inferenza Text-Infilling DSPy RAG con [$(RAG_LM)] ==="
