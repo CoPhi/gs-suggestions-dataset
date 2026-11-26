@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import csv
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -368,3 +371,292 @@ def test_evaluate_rag_test_dataset_metrics_stratification_and_resume(tmp_path: P
     )
     assert "Dummy/Model" in md
     assert "multi_word" in md
+
+
+def _make_synthetic_rag_cases(n: int = 6) -> list[RagTestCase]:
+    return [
+        RagTestCase(
+            case_id=f"c-{i}",
+            row_index=i - 1,
+            difficulty=(i % 3) + 1,
+            papyrus="PHerc. 1032",
+            location=f"Col. {i}",
+            text_categories=["phil."],
+            x=f"λόγος {i} [...]",
+            y=["καὶ"],
+            alternatives=[],
+            gold_word="καὶ",
+            gap_length_dots=3,
+            gap_length_gold=3,
+            char_tolerance_hint=0,
+            gap_type="word",
+            is_multi_word=False,
+            space_note="tre lettere",
+            motivation_tags=["sintassi"],
+            paleography_note="",
+            gold_reasoning="",
+            gold_parallels="",
+            macro_context_note="",
+        )
+        for i in range(1, n + 1)
+    ]
+
+
+def test_evaluate_rag_test_cases_parallel_order_checkpoint_and_resume(tmp_path: Path):
+    cases = _make_synthetic_rag_cases(6)
+    seen_threads: set[int] = set()
+    seen_lock = threading.Lock()
+
+    def _fake_fill_mask_rag(**kwargs):
+        with seen_lock:
+            seen_threads.add(threading.get_ident())
+        # Estrae l'indice dal testo per forzare completamento fuori ordine ma predizioni verificabili
+        idx = int(kwargs["text"].split()[1])
+        time.sleep((7 - idx) * 0.015)
+        return (
+            [(f"pred{idx}", 0.9)],
+            {
+                "effective_backend": "hf_api",
+                "effective_model": "huggingface/Dummy/LLM",
+                "fallback_triggered": False,
+                "philological_reasoning": f"reason {idx}",
+                "retrieved_passages": [],
+                "candidate_attestations": {},
+            },
+        )
+
+    ckpt_dir = tmp_path / "ckpts_parallel"
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=_fake_fill_mask_rag):
+        res = evaluate_model_on_rag_test_cases(
+            cases=cases,
+            checkpoint="Dummy/LLM",
+            backend="hf_api",
+            retriever=None,
+            top_k_passages=0,
+            checkpoint_dir=ckpt_dir,
+            resume=True,
+            workers=4,
+            max_transient_retries=0,
+        )
+
+    assert len(seen_threads) > 1
+    assert [r["case_id"] for r in res["case_records"]] == [f"c-{i}" for i in range(1, 7)]
+    assert [r["with_rag_top1"] for r in res["case_records"]] == [f"pred{i}" for i in range(1, 7)]
+
+    for mode in ("no_rag", "with_rag"):
+        ckpt_file = ckpt_dir / f"dummy_llm__{mode}.jsonl"
+        lines = ckpt_file.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 6
+        parsed = [json.loads(line) for line in lines]
+        assert {rec["case_id"] for rec in parsed} == {f"c-{i}" for i in range(1, 7)}
+
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=AssertionError("Non doveva rieseguire!")):
+        res_resumed = evaluate_model_on_rag_test_cases(
+            cases=cases,
+            checkpoint="Dummy/LLM",
+            backend="hf_api",
+            retriever=None,
+            top_k_passages=0,
+            checkpoint_dir=ckpt_dir,
+            resume=True,
+            workers=4,
+        )
+    assert [r["with_rag_top1"] for r in res_resumed["case_records"]] == [f"pred{i}" for i in range(1, 7)]
+
+
+def test_evaluate_rag_test_cases_forces_single_worker_for_bert_and_local(tmp_path: Path):
+    cases = _make_synthetic_rag_cases(3)
+    main_tid = threading.get_ident()
+
+    for ckpt, backend in (("CNR-ILC/gs-GreBerta", "auto"), ("Dummy/LLM", "local")):
+        observed_tids: set[int] = set()
+
+        def _fake_local(**kwargs):
+            observed_tids.add(threading.get_ident())
+            return ([("καὶ", 0.9)], {"retrieved_passages": [], "candidate_attestations": {}})
+
+        with patch("models.rag.evaluation.fill_mask_rag", side_effect=_fake_local):
+            evaluate_model_on_rag_test_cases(
+                cases=cases,
+                checkpoint=ckpt,
+                backend=backend,
+                retriever=None,
+                top_k_passages=0,
+                checkpoint_dir=tmp_path / f"ckpt_{ckpt.replace('/', '_')}_{backend}",
+                resume=False,
+                workers=4,
+            )
+
+        assert observed_tids == {main_tid}
+
+
+def test_evaluate_models_skip_compiled_flag(tmp_path: Path):
+    csv_file = tmp_path / "mini_rag_test.csv"
+    fieldnames = [
+        "ID",
+        "Difficoltà",
+        "Provenienza",
+        "Frammento Testuale",
+        "Supplemento Caretteri",
+        "Supplemento Parole",
+        "Spazio in Lacuna",
+    ]
+    rows = [
+        {
+            "ID": "s-1",
+            "Difficoltà": "1",
+            "Provenienza": "Col. 1 PHerc. 1032",
+            "Frammento Testuale": "λόγος *...* ἔστι",
+            "Supplemento Caretteri": "και",
+            "Supplemento Parole": "καὶ",
+            "Spazio in Lacuna": "tre lettere",
+        },
+        {
+            "ID": "s-2",
+            "Difficoltà": "2",
+            "Provenienza": "Col. 2 PHerc. 1032",
+            "Frammento Testuale": "τοῦ *...* λόγου",
+            "Supplemento Caretteri": "μεν",
+            "Supplemento Parole": "μὲν",
+            "Spazio in Lacuna": "tre lettere",
+        },
+    ]
+    with csv_file.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    compiled_json = tmp_path / "compiled.json"
+    compiled_json.write_text("{}", encoding="utf-8")
+
+    sample_blocks = [
+        {
+            "corpus_id": "tlg",
+            "file_id": "tlg0059.xml",
+            "title": "Phaedo",
+            "language": "grc",
+            "training_text": "ἐνταῦθα δὲ καὶ τοὺς λόγους ἔχομεν περὶ ψυχῆς",
+        }
+    ]
+    corpus = build_rag_corpus_from_data(blocks_override=sample_blocks, min_chunk_words=3)
+    retriever = GreekHybridRetriever(corpus=corpus, embedder=_dummy_embedder, k=2)
+
+    def _fake_fill(**kwargs):
+        return ([("καὶ", 0.9)], {"retrieved_passages": [], "candidate_attestations": {}})
+
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=_fake_fill):
+        report_skip = evaluate_models_on_rag_test_dataset(
+            csv_path=csv_file,
+            models=["Dummy/LLM"],
+            compiled_map={"Dummy/LLM": str(compiled_json)},
+            backend="hf_api",
+            retriever=retriever,
+            top_k_passages=1,
+            subset_size=2,
+            subset_manifest_path=tmp_path / "manifest_skip.json",
+            audit_md_path=tmp_path / "audit_skip.md",
+            checkpoint_dir=tmp_path / "ckpts_skip",
+            resume=False,
+            workers=2,
+            skip_compiled=True,
+        )
+        report_with = evaluate_models_on_rag_test_dataset(
+            csv_path=csv_file,
+            models=["Dummy/LLM"],
+            compiled_map={"Dummy/LLM": str(compiled_json)},
+            backend="hf_api",
+            retriever=retriever,
+            top_k_passages=1,
+            subset_size=2,
+            subset_manifest_path=tmp_path / "manifest_with.json",
+            audit_md_path=tmp_path / "audit_with.md",
+            checkpoint_dir=tmp_path / "ckpts_with",
+            resume=False,
+            workers=2,
+            skip_compiled=False,
+        )
+
+    assert report_skip["skip_compiled"] is True
+    assert report_skip["workers"] == 2
+    assert set(report_skip["models"]["Dummy/LLM"]["modes"].keys()) == {"no_rag", "with_rag"}
+    assert report_with["skip_compiled"] is False
+    assert set(report_with["models"]["Dummy/LLM"]["modes"].keys()) == {
+        "no_rag",
+        "with_rag",
+        "with_rag_compiled",
+    }
+
+
+def test_evaluate_rag_test_cases_transient_retry_on_429(tmp_path: Path):
+    cases = _make_synthetic_rag_cases(2)
+    attempts_by_case_mode: dict[tuple[str, int], int] = {}
+    lock = threading.Lock()
+
+    def _fake_flaky(**kwargs):
+        idx = int(kwargs["text"].split()[1])
+        top_k = int(kwargs.get("top_k_passages", 0))
+        key = (f"c-{idx}", top_k)
+        with lock:
+            attempts_by_case_mode[key] = attempts_by_case_mode.get(key, 0) + 1
+            attempt_num = attempts_by_case_mode[key]
+
+        if idx == 1 and top_k == 0 and attempt_num == 1:
+            raise RuntimeError("429 Too Many Requests: rate limit exceeded")
+        if idx == 2:
+            raise RuntimeError("401 Unauthorized: invalid credentials")
+        return ([("καὶ", 0.9)], {"retrieved_passages": [], "candidate_attestations": {}})
+
+    ckpt_dir = tmp_path / "ckpts_retry"
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=_fake_flaky):
+        res = evaluate_model_on_rag_test_cases(
+            cases=cases,
+            checkpoint="Dummy/LLM",
+            backend="hf_api",
+            retriever=None,
+            top_k_passages=2,
+            checkpoint_dir=ckpt_dir,
+            resume=False,
+            workers=2,
+            max_transient_retries=2,
+            retry_base_delay=0.0,
+        )
+
+    by_id = {r["case_id"]: r for r in res["case_records"]}
+    # c-1 supera il 429 al secondo tentativo in no_rag e riesce al primo in with_rag
+    assert by_id["c-1"]["error"] is None
+    assert by_id["c-1"]["with_rag_top1"] == "καὶ"
+    assert attempts_by_case_mode[("c-1", 0)] == 2
+    assert attempts_by_case_mode[("c-1", 2)] == 1
+    # c-2 fallisce con 401 (non transitorio): nessun retry e non viene persistito nel checkpoint
+    assert "401 Unauthorized" in str(by_id["c-2"]["error"])
+    assert attempts_by_case_mode[("c-2", 0)] == 1
+    assert attempts_by_case_mode[("c-2", 2)] == 1
+
+    no_rag_lines = (ckpt_dir / "dummy_llm__no_rag.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(no_rag_lines) == 1
+    assert json.loads(no_rag_lines[0])["case_id"] == "c-1"
+
+
+def test_hybrid_retriever_forward_thread_safe():
+    sample_blocks = [
+        {
+            "corpus_id": "tlg",
+            "file_id": f"tlg00{i}.xml",
+            "title": f"Work {i}",
+            "language": "grc",
+            "training_text": f"ἐνταῦθα δὲ καὶ τοὺς λόγους ἔχομεν περὶ ψυχῆς {i}",
+        }
+        for i in range(1, 7)
+    ]
+    corpus = build_rag_corpus_from_data(blocks_override=sample_blocks, min_chunk_words=3)
+    retriever = GreekHybridRetriever(corpus=corpus, embedder=_dummy_embedder, k=2)
+
+    def _query_worker(k_val: int) -> int:
+        pred = retriever(query="τοὺς λόγους [....] ψυχῆς", k=k_val)
+        return len(pred.passages)
+
+    ks = [1, 2, 3, 1, 2, 3, 2, 1]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_query_worker, ks))
+
+    assert all(1 <= count <= k_val for count, k_val in zip(results, ks))

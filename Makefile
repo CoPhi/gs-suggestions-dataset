@@ -773,6 +773,8 @@ RAG_TEST_GAP_LEN_MODE ?= dots_adaptive
 RAG_TEST_MODELS ?= CNR-ILC/gs-GreBerta,CNR-ILC/gs-aristoBERTo,CNR-ILC/gs-Logion
 RAG_TEST_LLM_MODELS ?= Qwen/Qwen2.5-72B-Instruct,meta-llama/Llama-3.3-70B-Instruct
 RAG_TEST_COMPILED_MAP ?= Qwen/Qwen2.5-72B-Instruct=models/rag/checkpoints/compiled_rag_qwen2_5_72b_instruct.json
+RAG_TEST_LLM_WORKERS ?= 4
+RAG_TEST_SKIP_COMPILED ?= true
 RAG_TEST_OUTPUT_MD ?= eval/results/rag_test_evaluation.md
 RAG_TEST_OUTPUT_JSON ?= eval/results/rag_test_evaluation.json
 RAG_TEST_OUTPUT_CSV ?= eval/results/rag_test_predictions.csv
@@ -808,7 +810,7 @@ rag:
 	@echo "   make rag-eval-abs [RAG_LM=$(RAG_LM) RAG_CSV_PATH=$(RAG_CSV_PATH) RAG_TOP_K_PASSAGES=$(RAG_TOP_K_PASSAGES)]"
 	@echo "   make rag-audit-dataset [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_TEST_SUBSET_SIZE=$(RAG_TEST_SUBSET_SIZE)]"
 	@echo "   make rag-eval-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_TEST_GAP_LEN_MODE=$(RAG_TEST_GAP_LEN_MODE)]"
-	@echo "   make rag-eval-dataset-llm [RAG_TEST_LLM_MODELS=$(RAG_TEST_LLM_MODELS)]"
+	@echo "   make rag-eval-dataset-llm [RAG_TEST_LLM_MODELS=$(RAG_TEST_LLM_MODELS) RAG_TEST_LLM_WORKERS=$(RAG_TEST_LLM_WORKERS) RAG_TEST_SKIP_COMPILED=$(RAG_TEST_SKIP_COMPILED)]"
 	@echo "   make rag-plot-dataset [RAG_PLOT_DIR=$(RAG_PLOT_DIR)]"
 	@echo ""
 	@echo "4. Test di inferenza interattiva da terminale:"
@@ -915,6 +917,8 @@ rag-eval-dataset-llm:
 		--audit-md "$(RAG_TEST_AUDIT_MD)" \
 		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
 		--no-fallback \
+		--workers $(RAG_TEST_LLM_WORKERS) \
+		$(if $(filter true,$(RAG_TEST_SKIP_COMPILED)),--skip-compiled,) \
 		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
 		--output-md "$(RAG_TEST_LLM_OUTPUT_MD)" \
 		--output-csv "$(RAG_TEST_LLM_OUTPUT_CSV)" \

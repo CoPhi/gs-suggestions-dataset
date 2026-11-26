@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Optimized
+- **Parallelizzazione Thread-Safe Valutazione LLM RAG e Skip `with_rag_compiled` (`models/rag/evaluation.py`, `models/rag/retriever.py`, `models/rag/lm.py`, `Makefile`, `tests/test_rag_test_dataset_eval.py`)**:
+  - Introdotto il supporto `workers` / `--workers` in [`evaluation.py`](./models/rag/evaluation.py) (`ThreadPoolExecutor` con lock sul checkpoint JSONL, ricostruzione deterministica nell'ordine dei casi e guardrail automatico `workers=1` per modelli BERT/locali) e retry con backoff esponenziale sugli errori transitori di rate-limit/rete (`429`, `502`–`504`, `timeout`).
+  - Protetti in concorrenza `GreekHybridRetriever.forward` tramite `self._dense_lock` in [`retriever.py`](./models/rag/retriever.py) e la cache `_LM_INSTANCES` tramite `_LM_INSTANCES_LOCK` in [`lm.py`](./models/rag/lm.py).
+  - Aggiunto `--skip-compiled` in [`evaluation.py`](./models/rag/evaluation.py) e configurati `RAG_TEST_LLM_WORKERS ?= 4` e `RAG_TEST_SKIP_COMPILED ?= true` sul target `rag-eval-dataset-llm` in [`Makefile`](./Makefile), con test unitari dedicati in [`test_rag_test_dataset_eval.py`](./tests/test_rag_test_dataset_eval.py).
+
 ### Added
 - **Generatore Grafici Publication-Ready per Confronto Multi-Modello RAG (`scripts/plot_rag_evaluation.py`, `Makefile`, `tests/test_plot_rag_evaluation.py`)**:
   - Introdotto [`plot_rag_evaluation.py`](./scripts/plot_rag_evaluation.py) per fondere uno o più JSON di valutazione (`rag_test_evaluation.json`, `rag_test_llm_evaluation.json`) ed esportare 5 figure ad alta risoluzione (`PNG` 300 DPI + `SVG` vettoriale) in [`eval/results/plots/`](./eval/results/plots/): impatto globale No-RAG vs With-RAG/Compiled (`fig1_overall_rag_impact`), curve Top-K Strict/Plausible (`fig2_topk_curves`), breakdown per difficoltà (`fig3_by_difficulty`), struttura single/multi-word e copertura del corpus (`fig4_structure_and_attestation`) e performance per papiro ercolanese (`fig5_by_papyrus`).
