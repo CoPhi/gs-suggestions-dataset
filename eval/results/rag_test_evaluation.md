@@ -6,17 +6,17 @@
 
 ## 1. Confronto Comparativo Multi-Modello (No-RAG vs With-RAG)
 
-| Modello | Configurazione | Casi | Top-1 Strict (%) | Top-5 Strict (%) | Top-20 Strict (%) | Top-1 Plaus. (%) | Top-5 Plaus. (%) | Char Acc (%) | MRR (%) | Fallback (%) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `CNR-ILC/gs-GreBerta` | No-RAG ($k=0$) | 250 | 22.80% | 36.80% | 45.60% | 24.00% | 38.80% | 23.29% | 28.81% | 0.0% |
-| `CNR-ILC/gs-GreBerta` | **With-RAG ($k=5$)** | 250 | 39.60% | 58.00% | 65.20% | 42.00% | 60.00% | 46.99% | 47.87% | 0.0% |
-| `CNR-ILC/gs-GreBerta` | *Delta ($\Delta$ RAG)* | 250 | +16.80% | +21.20% | +19.60% | +18.00% | +21.20% | +23.70% | +19.06% | — |
-| `CNR-ILC/gs-aristoBERTo` | No-RAG ($k=0$) | 250 | 11.20% | 18.80% | 29.60% | 12.40% | 21.20% | 15.93% | 15.37% | 0.0% |
-| `CNR-ILC/gs-aristoBERTo` | **With-RAG ($k=5$)** | 250 | 33.60% | 51.60% | 59.60% | 36.80% | 54.80% | 40.64% | 41.04% | 0.0% |
-| `CNR-ILC/gs-aristoBERTo` | *Delta ($\Delta$ RAG)* | 250 | +22.40% | +32.80% | +30.00% | +24.40% | +33.60% | +24.71% | +25.67% | — |
-| `CNR-ILC/gs-Logion` | No-RAG ($k=0$) | 250 | 12.40% | 20.00% | 30.80% | 14.40% | 21.60% | 8.41% | 16.25% | 0.0% |
-| `CNR-ILC/gs-Logion` | **With-RAG ($k=5$)** | 250 | 36.80% | 52.00% | 58.80% | 39.20% | 56.00% | 41.21% | 43.41% | 0.0% |
-| `CNR-ILC/gs-Logion` | *Delta ($\Delta$ RAG)* | 250 | +24.40% | +32.00% | +28.00% | +24.80% | +34.40% | +32.80% | +27.16% | — |
+| Modello | Configurazione | Casi | Top-1 Strict (%) | Top-5 Strict (%) | Top-20 Strict (%) | Top-1 Plaus. (%) | Top-5 Plaus. (%) | Char Acc (%) | MRR (%) | Len@1 (%) | Ground@1 (%) | Fallback (%) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `CNR-ILC/gs-GreBerta` | No-RAG ($k=0$) | 250 | 22.80% | 36.80% | 45.60% | 24.00% | 38.80% | 23.29% | 28.81% | 96.8% | 0.0% | 0.0% |
+| `CNR-ILC/gs-GreBerta` | **With-RAG ($k=5$)** | 250 | 39.60% | 58.00% | 65.20% | 42.00% | 60.00% | 46.99% | 47.87% | 98.8% | 66.0% | 0.0% |
+| `CNR-ILC/gs-GreBerta` | *Delta ($\Delta$ RAG)* | 250 | +16.80% (***) | +21.20% (***) | +19.60% | +18.00% (***) | +21.20% (***) | +23.70% | +19.06% | +2.0% | +66.0% | — |
+| `CNR-ILC/gs-aristoBERTo` | No-RAG ($k=0$) | 250 | 11.20% | 18.80% | 29.60% | 12.40% | 21.20% | 15.93% | 15.37% | 100.0% | 0.0% | 0.0% |
+| `CNR-ILC/gs-aristoBERTo` | **With-RAG ($k=5$)** | 250 | 33.60% | 51.60% | 59.60% | 36.80% | 54.80% | 40.64% | 41.04% | 100.0% | 70.0% | 0.0% |
+| `CNR-ILC/gs-aristoBERTo` | *Delta ($\Delta$ RAG)* | 250 | +22.40% (***) | +32.80% (***) | +30.00% | +24.40% (***) | +33.60% (***) | +24.71% | +25.67% | +0.0% | +70.0% | — |
+| `CNR-ILC/gs-Logion` | No-RAG ($k=0$) | 250 | 12.40% | 20.00% | 30.80% | 14.40% | 21.60% | 8.41% | 16.25% | 95.2% | 0.0% | 0.0% |
+| `CNR-ILC/gs-Logion` | **With-RAG ($k=5$)** | 250 | 36.80% | 52.00% | 58.80% | 39.20% | 56.00% | 41.21% | 43.41% | 98.8% | 69.2% | 0.0% |
+| `CNR-ILC/gs-Logion` | *Delta ($\Delta$ RAG)* | 250 | +24.40% (***) | +32.00% (***) | +28.00% | +24.80% (***) | +34.40% (***) | +32.80% | +27.16% | +3.6% | +69.2% | — |
 
 ## 2. Breakdown per Difficoltà (`1`, `2`, `3`)
 
@@ -70,3 +70,31 @@
 | `CNR-ILC/gs-aristoBERTo` | 60.4% | Non Attestato | 99 | 5.05% | **5.05%** | +0.00% | 6.06% |
 | `CNR-ILC/gs-Logion` | 60.4% | Attestato nel Corpus | 151 | 18.54% | **59.60%** | +41.06% | 82.12% |
 | `CNR-ILC/gs-Logion` | 60.4% | Non Attestato | 99 | 3.03% | **2.02%** | -1.01% | 6.06% |
+
+## 5. Attribuzione Retrieval × Generazione (3 Fasce Disgiunte)
+
+| Modello | Fascia Retrieval | Casi | Quota (%) | No-RAG Top-1 | With-RAG Top-1 | $\Delta$ Top-1 | No-RAG Top-5 | With-RAG Top-5 | $\Delta$ Top-5 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `CNR-ILC/gs-GreBerta` | Gold in Top-5 Passages | 97 | 38.8% | 30.93% | **74.23%** | +43.30% | 54.64% | **97.94%** | +43.30% |
+| `CNR-ILC/gs-GreBerta` | Solo Indice Globale (Mancato in Top-K) | 54 | 21.6% | 24.07% | **29.63%** | +5.56% | 33.33% | **55.56%** | +22.23% |
+| `CNR-ILC/gs-GreBerta` | Non Attestato nel Corpus | 99 | 39.6% | 14.14% | **11.11%** | -3.03% | 21.21% | **20.20%** | -1.01% |
+| `CNR-ILC/gs-aristoBERTo` | Gold in Top-5 Passages | 97 | 38.8% | 18.56% | **71.13%** | +52.57% | 31.96% | **96.91%** | +64.95% |
+| `CNR-ILC/gs-aristoBERTo` | Solo Indice Globale (Mancato in Top-K) | 54 | 21.6% | 9.26% | **18.52%** | +9.26% | 18.52% | **53.70%** | +35.18% |
+| `CNR-ILC/gs-aristoBERTo` | Non Attestato nel Corpus | 99 | 39.6% | 5.05% | **5.05%** | +0.00% | 6.06% | **6.06%** | +0.00% |
+| `CNR-ILC/gs-Logion` | Gold in Top-5 Passages | 97 | 38.8% | 20.62% | **78.35%** | +57.73% | 35.05% | **97.94%** | +62.89% |
+| `CNR-ILC/gs-Logion` | Solo Indice Globale (Mancato in Top-K) | 54 | 21.6% | 14.81% | **25.93%** | +11.12% | 16.67% | **53.70%** | +37.03% |
+| `CNR-ILC/gs-Logion` | Non Attestato nel Corpus | 99 | 39.6% | 3.03% | **2.02%** | -1.01% | 7.07% | **6.06%** | -1.01% |
+
+## 6. Analisi Statistica Accoppiata (RAG Helped/Hurt, McNemar Esatto & Bootstrap CI 95%)
+
+| Modello | Metrica | Casi | Both Right | RAG Helped ($b$) | RAG Hurt ($c$) | Both Wrong | $\Delta$ [CI 95%] | McNemar $p$ | Sig. |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | :---: |
+| `CNR-ILC/gs-GreBerta` | Top-1 Strict | 250 | 53 | 46 | 4 | 147 | +16.80% [+11.60, +22.00] | 0.000000 | `***` |
+| `CNR-ILC/gs-GreBerta` | Top-5 Strict | 250 | 91 | 54 | 1 | 104 | +21.20% [+16.00, +26.80] | 0.000000 | `***` |
+| `CNR-ILC/gs-GreBerta` | Top-5 Plaus. | 250 | 96 | 54 | 1 | 99 | +21.20% [+16.00, +26.80] | 0.000000 | `***` |
+| `CNR-ILC/gs-aristoBERTo` | Top-1 Strict | 250 | 27 | 57 | 1 | 165 | +22.40% [+17.20, +28.00] | 0.000000 | `***` |
+| `CNR-ILC/gs-aristoBERTo` | Top-5 Strict | 250 | 47 | 82 | 0 | 121 | +32.80% [+27.20, +38.40] | 0.000000 | `***` |
+| `CNR-ILC/gs-aristoBERTo` | Top-5 Plaus. | 250 | 53 | 84 | 0 | 113 | +33.60% [+28.00, +39.60] | 0.000000 | `***` |
+| `CNR-ILC/gs-Logion` | Top-1 Strict | 250 | 29 | 63 | 2 | 156 | +24.40% [+18.80, +30.00] | 0.000000 | `***` |
+| `CNR-ILC/gs-Logion` | Top-5 Strict | 250 | 49 | 81 | 1 | 119 | +32.00% [+26.39, +38.00] | 0.000000 | `***` |
+| `CNR-ILC/gs-Logion` | Top-5 Plaus. | 250 | 53 | 87 | 1 | 109 | +34.40% [+28.79, +40.40] | 0.000000 | `***` |

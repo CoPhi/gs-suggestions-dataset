@@ -109,7 +109,7 @@ endif
         sweep sweep-agent sweep-best \
         dataset-herc dataset-eval dataset-train dataset-tlg dataset-all dataset-dry-run \
         ithaca ithaca-setup ithaca-data ithaca-train ithaca-hpo-nsga2 ithaca-pareto ithaca-pareto-train ithaca-compare ithaca-publish \
-        rag rag-import-selection rag-index rag-compile rag-eval rag-eval-abs rag-audit-dataset rag-eval-dataset rag-eval-dataset-llm rag-plot-dataset rag-predict rag-logs \
+        rag rag-import-selection rag-index rag-compile rag-eval rag-eval-abs rag-audit-dataset rag-eval-retrieval rag-eval-dataset rag-recompute-dataset rag-eval-dataset-llm rag-plot-dataset rag-predict rag-logs \
         export-ngrams tlg-wordlist
 
 # ---------------------------------------------------------
@@ -784,6 +784,8 @@ RAG_TEST_LLM_OUTPUT_CSV ?= eval/results/rag_test_llm_predictions.csv
 RAG_TEST_CHECKPOINT_DIR ?= eval/results/rag_test_checkpoints
 # 2 slot nella shared_bert_cache per tenere in memoria sia l'embedder denso (gs-GreBerta) sia il modello MLM valutato
 RAG_EVAL_MAX_BERT_MODELS ?= 2
+RAG_TEST_RETRIEVAL_OUTPUT_MD ?= eval/results/rag_test_retrieval_evaluation.md
+RAG_TEST_RETRIEVAL_OUTPUT_JSON ?= eval/results/rag_test_retrieval_evaluation.json
 RAG_PLOT_INPUTS ?= eval/results/rag_test_evaluation.json,eval/results/rag_test_llm_evaluation.json
 RAG_PLOT_DIR ?= eval/results/plots
 RAG_TEXT ?= Ἆρες Ἆρες βροτολοιγὲ μιαιφόνε τειχεσιβ[....]
@@ -809,7 +811,9 @@ rag:
 	@echo "   make rag-eval [RAG_LM=$(RAG_LM) EVAL_DATASET=$(EVAL_DATASET) POLICY=$(POLICY) RAG_COMPILED_PATH=... RAG_COMPARE_COMPILED=true]"
 	@echo "   make rag-eval-abs [RAG_LM=$(RAG_LM) RAG_CSV_PATH=$(RAG_CSV_PATH) RAG_TOP_K_PASSAGES=$(RAG_TOP_K_PASSAGES)]"
 	@echo "   make rag-audit-dataset [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_TEST_SUBSET_SIZE=$(RAG_TEST_SUBSET_SIZE)]"
+	@echo "   make rag-eval-retrieval [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_TEST_SUBSET_SIZE=$(RAG_TEST_SUBSET_SIZE)]"
 	@echo "   make rag-eval-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_TEST_GAP_LEN_MODE=$(RAG_TEST_GAP_LEN_MODE)]"
+	@echo "   make rag-recompute-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS)]"
 	@echo "   make rag-eval-dataset-llm [RAG_TEST_LLM_MODELS=$(RAG_TEST_LLM_MODELS) RAG_TEST_LLM_WORKERS=$(RAG_TEST_LLM_WORKERS) RAG_TEST_SKIP_COMPILED=$(RAG_TEST_SKIP_COMPILED)]"
 	@echo "   make rag-plot-dataset [RAG_PLOT_DIR=$(RAG_PLOT_DIR)]"
 	@echo ""
@@ -887,6 +891,16 @@ rag-audit-dataset:
 		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
 		--audit-md "$(RAG_TEST_AUDIT_MD)"
 
+rag-eval-retrieval:
+	@echo "=== Valutazione IR e Ablation Retriever (BM25 vs Dense vs Hybrid RRF) su [$(RAG_TEST_CSV)] ==="
+	uv run --no-sync python -m models.rag.retrieval_evaluation \
+		--rag-test-csv "$(RAG_TEST_CSV)" \
+		--subset-size $(RAG_TEST_SUBSET_SIZE) \
+		--subset-seed $(RAG_TEST_SEED) \
+		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
+		--output-md "$(RAG_TEST_RETRIEVAL_OUTPUT_MD)" \
+		--output-json "$(RAG_TEST_RETRIEVAL_OUTPUT_JSON)"
+
 rag-eval-dataset:
 	@echo "=== Valutazione Multi-Modello BERT+RAG (No-RAG vs With-RAG) su [$(RAG_TEST_CSV)] ==="
 	GS_MAX_BERT_MODELS=$(RAG_EVAL_MAX_BERT_MODELS) uv run --no-sync python -m models.rag.evaluation \
@@ -898,6 +912,23 @@ rag-eval-dataset:
 		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
 		--audit-md "$(RAG_TEST_AUDIT_MD)" \
 		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
+		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
+		--output-md "$(RAG_TEST_OUTPUT_MD)" \
+		--output-csv "$(RAG_TEST_OUTPUT_CSV)" \
+		--output-json "$(RAG_TEST_OUTPUT_JSON)"
+
+rag-recompute-dataset:
+	@echo "=== Ricalcolo Offline Metriche, Attribuzione 3 Fasce e Statistica da Checkpoint BERT ==="
+	uv run --no-sync python -m models.rag.evaluation \
+		--rag-test-csv "$(RAG_TEST_CSV)" \
+		--models "$(RAG_TEST_MODELS)" \
+		--top-k-passages $(RAG_TOP_K_PASSAGES) \
+		--subset-size $(RAG_TEST_SUBSET_SIZE) \
+		--subset-seed $(RAG_TEST_SEED) \
+		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
+		--audit-md "$(RAG_TEST_AUDIT_MD)" \
+		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
+		--recompute-only \
 		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
 		--output-md "$(RAG_TEST_OUTPUT_MD)" \
 		--output-csv "$(RAG_TEST_OUTPUT_CSV)" \
@@ -928,6 +959,7 @@ rag-plot-dataset:
 	@echo "=== Generazione Grafici Publication-Ready (PNG/SVG) in [$(RAG_PLOT_DIR)] ==="
 	uv run --no-sync python -m scripts.plot_rag_evaluation \
 		--inputs "$(RAG_PLOT_INPUTS)" \
+		--retrieval-input "$(RAG_TEST_RETRIEVAL_OUTPUT_JSON)" \
 		--output-dir "$(RAG_PLOT_DIR)"
 
 rag-predict:

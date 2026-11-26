@@ -22,9 +22,15 @@ import pytest
 from dspy.utils.dummies import DummyLM
 
 from models.rag.evaluation import (
+    compute_mcnemar_exact,
+    compute_paired_bootstrap_ci,
     evaluate_model_on_rag_test_cases,
     evaluate_models_on_rag_test_dataset,
     format_rag_test_evaluation_markdown,
+)
+from models.rag.retrieval_evaluation import (
+    evaluate_retriever_ablation,
+    format_retrieval_evaluation_markdown,
 )
 from models.rag.modules import sanitize_greek_supplement
 from models.rag.rag_test_dataset import (
@@ -660,3 +666,360 @@ def test_hybrid_retriever_forward_thread_safe():
         results = list(pool.map(_query_worker, ks))
 
     assert all(1 <= count <= k_val for count, k_val in zip(results, ks))
+
+
+def test_mcnemar_exact_and_paired_bootstrap_ci():
+    # Caso senza discordanti: p = 1.0, 'ns'
+    eq_mc = compute_mcnemar_exact([True, False, True], [True, False, True])
+    assert eq_mc["mcnemar_p"] == 1.0
+    assert eq_mc["significance"] == "ns"
+    assert eq_mc["net_gain"] == 0
+
+    # Caso simmetrico (2 helped, 2 hurt): p = 1.0
+    sym_mc = compute_mcnemar_exact([False, False, True, True], [True, True, False, False])
+    assert sym_mc["rag_helped"] == 2
+    assert sym_mc["rag_hurt"] == 2
+    assert sym_mc["mcnemar_p"] == 1.0
+
+    # Caso fortemente sbilanciato (15 helped, 0 hurt): p < 0.001 ('***')
+    base = [False] * 15 + [True] * 5
+    target = [True] * 15 + [True] * 5
+    strong_mc = compute_mcnemar_exact(base, target)
+    assert strong_mc["rag_helped"] == 15
+    assert strong_mc["rag_hurt"] == 0
+    assert strong_mc["net_gain"] == 15
+    assert strong_mc["mcnemar_p"] < 0.001
+    assert strong_mc["significance"] == "***"
+
+    # Bootstrap CI deterministico e coerente con delta medio
+    ci1 = compute_paired_bootstrap_ci(
+        [0.0] * 15 + [1.0] * 5,
+        [1.0] * 20,
+        n_bootstrap=500,
+        seed=42,
+    )
+    ci2 = compute_paired_bootstrap_ci(
+        [0.0] * 15 + [1.0] * 5,
+        [1.0] * 20,
+        n_bootstrap=500,
+        seed=42,
+    )
+    assert ci1 == ci2
+    assert ci1["ci_low"] <= ci1["delta"] <= ci1["ci_high"]
+    assert ci1["delta"] == 75.0
+
+
+def test_generation_extended_metrics_attribution_3tier_and_recompute_only(tmp_path: Path):
+    # 3 casi: c-1 in Top-5 passages, c-2 solo in indice globale, c-3 non attestato
+    cases = [
+        RagTestCase(
+            case_id="a-1",
+            row_index=0,
+            difficulty=1,
+            papyrus="PHerc. 1032",
+            location="Col. 1",
+            text_categories=["phil."],
+            x="λόγος [...] ἔστι",
+            y=["καὶ"],
+            alternatives=[],
+            gold_word="καὶ",
+            gap_length_dots=3,
+            gap_length_gold=3,
+            char_tolerance_hint=0,
+            gap_type="word",
+            is_multi_word=False,
+            space_note="tre lettere",
+            motivation_tags=["sintassi"],
+            paleography_note="",
+            gold_reasoning="",
+            gold_parallels="Plat. Phd.",
+            macro_context_note="",
+        ),
+        RagTestCase(
+            case_id="a-2",
+            row_index=1,
+            difficulty=2,
+            papyrus="PHerc. 1020",
+            location="Col. 2",
+            text_categories=["phil."],
+            x="τοῦ [...] λόγου",
+            y=["μὲν"],
+            alternatives=[],
+            gold_word="μὲν",
+            gap_length_dots=3,
+            gap_length_gold=3,
+            char_tolerance_hint=0,
+            gap_type="word",
+            is_multi_word=False,
+            space_note="tre lettere",
+            motivation_tags=["grammatica"],
+            paleography_note="",
+            gold_reasoning="",
+            gold_parallels="",
+            macro_context_note="",
+        ),
+        RagTestCase(
+            case_id="a-3",
+            row_index=2,
+            difficulty=3,
+            papyrus="PHerc. 1004",
+            location="Col. 3",
+            text_categories=["phil.", "rhet."],
+            x="οὐ [...] ταῦτα",
+            y=["δὲν"],
+            alternatives=[],
+            gold_word="δὲν",
+            gap_length_dots=3,
+            gap_length_gold=3,
+            char_tolerance_hint=0,
+            gap_type="word",
+            is_multi_word=False,
+            space_note="tre lettere",
+            motivation_tags=["contesto"],
+            paleography_note="",
+            gold_reasoning="",
+            gold_parallels="",
+            macro_context_note="",
+        ),
+    ]
+
+    sample_blocks = [
+        {
+            "corpus_id": "tlg",
+            "file_id": "tlg0059.xml",
+            "title": "Plato, Phaedo",
+            "language": "grc",
+            "training_text": "ἐνταῦθα δὲ καὶ τοὺς λόγους ἔχομεν περὶ ψυχῆς",
+        },
+        {
+            "corpus_id": "DCLP",
+            "file_id": "175276",
+            "title": "P. Bagnall 13",
+            "language": "grc",
+            "training_text": "ταῦτα μὲν οὕτως ἔχει κατὰ φύσιν",
+        },
+    ]
+    corpus = build_rag_corpus_from_data(blocks_override=sample_blocks, min_chunk_words=3)
+    retriever = GreekHybridRetriever(corpus=corpus, embedder=_dummy_embedder, k=1)
+
+    def _fake_fill(**kwargs):
+        txt = kwargs["text"]
+        is_rag = int(kwargs.get("top_k_passages", 0)) > 0
+        if not is_rag:
+            return (
+                [("γὰρ", 0.9)],
+                {
+                    "effective_backend": "hf_api",
+                    "effective_model": "Dummy/LLM",
+                    "fallback_triggered": False,
+                    "philological_reasoning": "Scelta sintattica breve.",
+                    "retrieved_passages": [],
+                    "candidate_attestations": {},
+                },
+            )
+        if "λόγος" in txt:
+            # a-1: presente nei passi recuperati del retriever -> tier in_top_k_passages
+            passages = [f"[Corpus: tlg | Plato, Phaedo] ἐνταῦθα δὲ καὶ τοὺς λόγους ἔχομεν"]
+            cand_atts = {"καὶ": [{"corpus_id": "tlg", "source_type": "retrieved_passage"}]}
+            return (
+                [("καὶ", 0.95)],
+                {
+                    "effective_backend": "hf_api",
+                    "effective_model": "Dummy/LLM",
+                    "fallback_triggered": False,
+                    "philological_reasoning": (
+                        "Dal contesto sintattico e dai loci similes platonici risulta necessaria la congiunzione "
+                        "coordinante καὶ compatibile con tre lettere in lacuna."
+                    ),
+                    "retrieved_passages": passages,
+                    "candidate_attestations": cand_atts,
+                },
+            )
+        if "τοῦ" in txt:
+            # a-2: passaggio recuperato NON contiene μὲν, ma μὲν è nell'indice -> tier in_corpus_only
+            passages = ["[Corpus: tlg | Plato, Phaedo] ἐνταῦθα δὲ καὶ τοὺς λόγους ἔχομεν"]
+            cand_atts = {"μὲν": [{"corpus_id": "DCLP", "source_type": "corpus_index"}]}
+            return (
+                [("μὲν", 0.9)],
+                {
+                    "effective_backend": "hf_api",
+                    "effective_model": "Dummy/LLM",
+                    "fallback_triggered": False,
+                    "philological_reasoning": "La particella μὲν rispetta sintassi e spazio.",
+                    "retrieved_passages": passages,
+                    "candidate_attestations": cand_atts,
+                },
+            )
+        # a-3: non attestato, predizione fuori lunghezza (6 lettere su gap 3)
+        return (
+            [("μακρὸν", 0.8)],
+            {
+                "effective_backend": "hf_api",
+                "effective_model": "Dummy/LLM",
+                "fallback_triggered": False,
+                "philological_reasoning": "",
+                "retrieved_passages": ["[Corpus: tlg | Plato, Phaedo] ἐνταῦθα δὲ καὶ τοὺς λόγους"],
+                "candidate_attestations": {},
+            },
+        )
+
+    ckpt_dir = tmp_path / "ckpts_attr"
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=_fake_fill):
+        res = evaluate_model_on_rag_test_cases(
+            cases=cases,
+            checkpoint="Dummy/LLM",
+            backend="hf_api",
+            retriever=retriever,
+            top_k_passages=1,
+            checkpoint_dir=ckpt_dir,
+            resume=False,
+        )
+
+    ov_with = res["modes"]["with_rag"]["overall"]
+    assert ov_with["length_compliance_top1"] == 66.67
+    assert ov_with["top1_grounded_passage_rate"] == 33.33
+    assert ov_with["top1_grounded_corpus_rate"] == 66.67
+    assert ov_with["mean_reasoning_score"] > 0.0
+
+    attr = res["retrieval_attribution_analysis"]
+    assert attr["in_top_k_passages_count"] == 1
+    assert attr["in_corpus_only_count"] == 1
+    assert attr["unattested_count"] == 1
+    assert attr["in_top_k_passages"]["with_rag"]["top1"] == 100.0
+    assert attr["in_corpus_only"]["with_rag"]["top1"] == 100.0
+    assert attr["unattested"]["with_rag"]["top1"] == 0.0
+
+    stat = res["statistical_analysis"]["no_rag_vs_with_rag"]
+    assert stat["n_paired"] == 3
+    assert stat["mcnemar"]["top1"]["rag_helped"] == 2
+    assert stat["mcnemar"]["top1"]["rag_hurt"] == 0
+    assert "bootstrap_ci_95" in stat and "top1" in stat["bootstrap_ci_95"]
+
+    # Ricalcolo offline dai soli checkpoint JSONL senza mai invocare fill_mask_rag
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=AssertionError("Non doveva eseguire inferenza!")):
+        res_recomp = evaluate_model_on_rag_test_cases(
+            cases=cases,
+            checkpoint="Dummy/LLM",
+            backend="hf_api",
+            retriever=None,
+            top_k_passages=1,
+            checkpoint_dir=ckpt_dir,
+            resume=True,
+            recompute_only=True,
+        )
+    assert res_recomp["modes"]["with_rag"]["overall"]["top1"] == ov_with["top1"]
+    assert res_recomp["retrieval_attribution_analysis"]["in_top_k_passages_count"] == 1
+    assert res_recomp["statistical_analysis"]["no_rag_vs_with_rag"]["mcnemar"]["top1"]["rag_helped"] == 2
+
+    md = format_rag_test_evaluation_markdown(
+        {
+            "dataset": "synthetic.csv",
+            "top_k_passages": 1,
+            "corpus_size": len(corpus),
+            "gap_len_mode": "dots_adaptive",
+            "use_tlg_categories": True,
+            "subset_summary": {"actual_size": 3, "counts_by_difficulty": {"1": 1, "2": 1, "3": 1}},
+            "models": {"Dummy/LLM": res_recomp},
+        }
+    )
+    assert "5. Attribuzione Retrieval" in md
+    assert "6. Analisi Statistica Accoppiata" in md
+
+
+def test_retrieval_ablation_ir_metrics_and_author_parallels():
+    sample_blocks = [
+        {
+            "corpus_id": "tlg",
+            "file_id": "tlg0059.xml",
+            "title": "Plato, Phaedo",
+            "language": "grc",
+            "training_text": "ἐνταῦθα δὲ καὶ τοὺς λόγους ἔχομεν περὶ ψυχῆς ἀθανάτου καὶ τοῦ σώματος",
+        },
+        {
+            "corpus_id": "tlg",
+            "file_id": "tlg0086.xml",
+            "title": "Aristoteles, Ethica Nicomachea",
+            "language": "grc",
+            "training_text": "δεῖ δὲ περὶ τῶν προτεθέντων ἀκριβῶς διαιρεῖν κατὰ τὴν μέθοδον",
+        },
+        {
+            "corpus_id": "DCLP",
+            "file_id": "175276",
+            "title": "Philodemus, On Rhetoric",
+            "language": "grc",
+            "training_text": "πολλοὶ τῶν παλαιῶν οὐκ ἂν ἀληθῆ λέγοιεν περὶ ῥητορικῆς καὶ φιλοσοφίας",
+        },
+    ]
+    corpus = build_rag_corpus_from_data(blocks_override=sample_blocks, min_chunk_words=3)
+    retriever = GreekHybridRetriever(
+        corpus=corpus,
+        embedder=_dummy_embedder,
+        k=2,
+        lexical_weight=0.55,
+        semantic_weight=0.45,
+    )
+
+    cases = [
+        RagTestCase(
+            case_id="ir-1",
+            row_index=0,
+            difficulty=1,
+            papyrus="PHerc. 1032",
+            location="Col. 1",
+            text_categories=["phil."],
+            x="ἡμεῖς δὲ τοὺς [...] εὑρίσκομεν περὶ φύσεως ἁπάσης",
+            y=["λόγους"],
+            alternatives=[],
+            gold_word="λόγους",
+            gap_length_dots=6,
+            gap_length_gold=6,
+            char_tolerance_hint=0,
+            gap_type="word",
+            is_multi_word=False,
+            space_note="",
+            motivation_tags=["attestazioni"],
+            paleography_note="",
+            gold_reasoning="",
+            gold_parallels="Plat. Phd. 107b: περὶ ψυχῆς",
+            macro_context_note="",
+        ),
+        RagTestCase(
+            case_id="ir-2",
+            row_index=1,
+            difficulty=2,
+            papyrus="PHerc. 1004",
+            location="Col. 2",
+            text_categories=["phil.", "rhet."],
+            x="τάχα οὐ[...] ἀληθῆ φήσαιεν οἱ νεώτεροι σοφισταί",
+            y=["κ ἂν"],
+            alternatives=[],
+            gold_word="οὐκ ἂν",
+            gap_length_dots=3,
+            gap_length_gold=3,
+            char_tolerance_hint=0,
+            gap_type="suffix",
+            is_multi_word=True,
+            space_note="",
+            motivation_tags=["grammatica"],
+            paleography_note="",
+            gold_reasoning="",
+            gold_parallels="Philod. Rhet.",
+            macro_context_note="",
+        ),
+    ]
+
+    report = evaluate_retriever_ablation(cases=cases, retriever=retriever, ks=(1, 3, 5))
+    # Verifica ripristino dei pesi originali del retriever
+    assert retriever.lexical_weight == 0.55
+    assert retriever.semantic_weight == 0.45
+
+    assert set(report["configs"].keys()) == {"bm25_only", "dense_only", "hybrid_rrf"}
+    assert report["corpus_ceiling_count"] == 2
+    assert report["author_parallel_evaluable_count"] == 2
+    assert report["configs"]["hybrid_rrf"]["overall"]["hit@5"] == 100.0
+    assert report["configs"]["hybrid_rrf"]["author_parallel"]["author_parallel_hit@5"] == 100.0
+    assert "hybrid_rrf_vs_bm25_only_hit5" in report["mcnemar_comparisons"]
+
+    md = format_retrieval_evaluation_markdown(report)
+    assert "Ablation Study" in md
+    assert "Hybrid RRF" in md

@@ -24,6 +24,7 @@ DEFAULT_PLOT_INPUTS: tuple[str, ...] = (
     "eval/results/rag_test_evaluation.json",
     "eval/results/rag_test_llm_evaluation.json",
 )
+DEFAULT_RETRIEVAL_INPUT = Path("eval/results/rag_test_retrieval_evaluation.json")
 DEFAULT_PLOT_DIR = Path("eval/results/plots")
 
 # Palette colorblind-safe per distinguere No-RAG, With-RAG e With-RAG Compiled
@@ -503,11 +504,224 @@ def plot_by_papyrus(
     return _save_figure(fig, out_dir, "fig5_by_papyrus", formats=formats, dpi=dpi)
 
 
+def plot_retrieval_ablation(
+    retrieval_report: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Figura 6: Valutazione isolata del retrieval e ablation BM25-only vs Dense-only vs Hybrid RRF."""
+    cfgs = retrieval_report.get("configs") or {}
+    if not cfgs:
+        return []
+
+    cfg_order = [c for c in ("bm25_only", "dense_only", "hybrid_rrf") if c in cfgs]
+    for extra in cfgs:
+        if extra not in cfg_order:
+            cfg_order.append(extra)
+
+    cfg_labels = {
+        "bm25_only": "BM25-only",
+        "dense_only": "Dense-only",
+        "hybrid_rrf": "Hybrid RRF",
+    }
+    cfg_colors = {
+        "bm25_only": "#e67e22",
+        "dense_only": "#9b59b6",
+        "hybrid_rrf": "#1f77b4",
+    }
+    ks = [int(k) for k in (retrieval_report.get("ks") or [1, 3, 5, 10, 20])]
+    ceiling_rate = float(retrieval_report.get("corpus_ceiling_rate", 0.0) or 0.0)
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.6))
+
+    # Pannello A: Curve Hit@K vs Corpus Ceiling
+    ax0 = axes[0]
+    for cfg in cfg_order:
+        ov = cfgs[cfg].get("overall") or {}
+        ys = [float(ov.get(f"hit@{k}", 0.0)) for k in ks]
+        ax0.plot(
+            ks,
+            ys,
+            marker="o",
+            linewidth=2.2 if cfg == "hybrid_rrf" else 1.8,
+            color=cfg_colors.get(cfg, "#34495e"),
+            label=cfg_labels.get(cfg, cfg),
+        )
+    if ceiling_rate > 0:
+        ax0.axhline(
+            ceiling_rate,
+            color="#2c3e50",
+            linestyle="--",
+            linewidth=1.3,
+            label=f"Corpus Ceiling ({ceiling_rate:.1f}%)",
+        )
+    ax0.set_title("Retrieval Recall Curve (Hit@K)")
+    ax0.set_xlabel("Top-K Passages")
+    ax0.set_ylabel("Hit Rate (%)")
+    ax0.set_xticks(ks)
+    ax0.set_ylim(0, min(100, max(ceiling_rate + 12.0, 60.0)))
+    ax0.legend(frameon=False, loc="lower right")
+
+    # Pannello B: Metriche IR chiave (Hit@5, MRR@20, nDCG@5, Cond. Recall@5)
+    ax1 = axes[1]
+    metric_specs = [
+        ("overall", "hit@5", "Hit@5"),
+        ("overall", "mrr@20", "MRR@20"),
+        ("overall", "ndcg@5", "nDCG@5"),
+        ("on_corpus_ceiling", "hit@5", "Cond. Recall@5"),
+    ]
+    x = np.arange(len(metric_specs))
+    width = 0.72 / max(1, len(cfg_order))
+    for idx, cfg in enumerate(cfg_order):
+        vals = [float((cfgs[cfg].get(sec) or {}).get(m_k, 0.0)) for sec, m_k, _ in metric_specs]
+        offset = (idx - (len(cfg_order) - 1) / 2.0) * width
+        bars = ax1.bar(
+            x + offset,
+            vals,
+            width=width * 0.92,
+            color=cfg_colors.get(cfg, "#34495e"),
+            label=cfg_labels.get(cfg, cfg),
+        )
+        _annotate_bars(ax1, bars, fmt="{:.1f}")
+
+    # Annotazione sintetica dei p-value McNemar su Hit@5
+    mc_comps = retrieval_report.get("mcnemar_comparisons") or {}
+    mc_notes: list[str] = []
+    for key, lbl in (("hybrid_rrf_vs_bm25_only_hit5", "vs BM25"), ("hybrid_rrf_vs_dense_only_hit5", "vs Dense")):
+        if key in mc_comps:
+            mc = mc_comps[key]
+            mc_notes.append(f"Hit@5 {lbl}: {mc.get('significance', 'ns')} (p={mc.get('mcnemar_p', 1.0):.3f})")
+    if mc_notes:
+        ax1.text(
+            0.02,
+            0.96,
+            "McNemar Hybrid " + " | ".join(mc_notes),
+            transform=ax1.transAxes,
+            va="top",
+            fontsize=8.0,
+            bbox={"boxstyle": "round,pad=0.3", "facecolor": "#f8f9fa", "edgecolor": "#dee2e6"},
+        )
+
+    ax1.set_title("IR Summary Metrics by Retriever Mode")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels([lbl for _, _, lbl in metric_specs])
+    ax1.set_ylabel("Score (%)")
+    ax1.set_ylim(0, 100)
+    ax1.legend(frameon=False, loc="upper right")
+
+    fig.suptitle("Isolated Hybrid Retriever Evaluation & Ablation", y=1.03, fontsize=12.5, fontweight="bold")
+    fig.tight_layout()
+    return _save_figure(fig, out_dir, "fig6_retrieval_ablation", formats=formats, dpi=dpi)
+
+
+def plot_attribution_and_helped_hurt(
+    merged: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Figura 7: Attribuzione Retrieval x Generazione (3 fasce) e RAG Helped vs Hurt con McNemar."""
+    models_map = merged.get("models") or {}
+    has_attr = any("retrieval_attribution_analysis" in res for res in models_map.values())
+    has_stat = any("statistical_analysis" in res for res in models_map.values())
+    if not (has_attr or has_stat):
+        return []
+
+    model_names = list(models_map.keys())
+    short_labels = [_short_model_name(m) for m in model_names]
+    fig, axes = plt.subplots(1, 2, figsize=(14.2, 4.8))
+
+    # Pannello A: Top-1 sulle 3 fasce disgiunte (Gold in Top-5, Solo Indice, Non Attestato)
+    ax0 = axes[0]
+    if has_attr:
+        tiers = [
+            ("in_top_k_passages", "Gold in Top-5"),
+            ("in_corpus_only", "Index Only"),
+            ("unattested", "Unattested"),
+        ]
+        palette = sns.color_palette("colorblind", n_colors=max(3, len(model_names)))
+        x = np.arange(len(tiers))
+        total_bars = len(model_names) * 2
+        width = 0.76 / max(1, total_bars)
+        b_idx = 0
+        for m_idx, ckpt in enumerate(model_names):
+            attr = models_map[ckpt].get("retrieval_attribution_analysis") or {}
+            col = palette[m_idx]
+            short = _short_model_name(ckpt)
+            for mode_key, alpha, hatch, suffix in (
+                ("no_rag", 0.42, "//", "No-RAG"),
+                ("with_rag", 0.95, None, "With-RAG"),
+            ):
+                vals = [
+                    float((attr.get(t_key) or {}).get(mode_key, {}).get("top1", 0.0))
+                    for t_key, _ in tiers
+                ]
+                offset = (b_idx - (total_bars - 1) / 2.0) * width
+                ax0.bar(
+                    x + offset,
+                    vals,
+                    width=width * 0.92,
+                    color=col,
+                    alpha=alpha,
+                    hatch=hatch,
+                    edgecolor="white",
+                    label=f"{short} ({suffix})",
+                )
+                b_idx += 1
+        ax0.set_title("Top-1 by Retrieval Attribution Tier")
+        ax0.set_xticks(x)
+        ax0.set_xticklabels([lbl for _, lbl in tiers])
+        ax0.set_ylabel("Top-1 Strict EM (%)")
+        ax0.set_ylim(0, 100)
+        ax0.legend(frameon=False, fontsize=7.5, ncol=2, loc="upper right")
+
+    # Pannello B: Barre divergenti RAG Helped (+) vs RAG Hurt (-) su Top-1
+    ax1 = axes[1]
+    if has_stat:
+        y_pos = np.arange(len(model_names))
+        helped_vals: list[int] = []
+        hurt_vals: list[int] = []
+        annotations: list[str] = []
+        for ckpt in model_names:
+            stat = (models_map[ckpt].get("statistical_analysis") or {}).get("no_rag_vs_with_rag") or {}
+            mc = (stat.get("mcnemar") or {}).get("top1") or {}
+            ci = (stat.get("bootstrap_ci_95") or {}).get("top1") or {}
+            h = int(mc.get("rag_helped", 0))
+            u = int(mc.get("rag_hurt", 0))
+            helped_vals.append(h)
+            hurt_vals.append(-u)
+            sig = str(mc.get("significance", "ns"))
+            annotations.append(
+                f"+{h} / -{u} | Δ {ci.get('delta', 0.0):+.1f}% [{ci.get('ci_low', 0.0):+.1f}, {ci.get('ci_high', 0.0):+.1f}] ({sig})"
+            )
+
+        ax1.barh(y_pos, helped_vals, color="#2ecc71", height=0.52, label="RAG Helped (0 → 1)")
+        ax1.barh(y_pos, hurt_vals, color="#e74c3c", height=0.52, label="RAG Hurt (1 → 0)")
+        ax1.axvline(0, color="#2c3e50", linewidth=1.0)
+        max_abs = max([abs(v) for v in helped_vals + hurt_vals] + [10])
+        ax1.set_xlim(-max_abs * 0.45, max_abs * 1.95)
+        for idx, (h_v, note) in enumerate(zip(helped_vals, annotations)):
+            ax1.text(h_v + max(1.0, max_abs * 0.04), idx, note, va="center", ha="left", fontsize=8.0)
+
+        ax1.set_yticks(y_pos)
+        ax1.set_yticklabels(short_labels)
+        ax1.invert_yaxis()
+        ax1.set_xlabel("Number of Discordant Cases (Top-1)")
+        ax1.set_title("Paired Case Transitions: RAG Helped vs Hurt")
+        ax1.legend(frameon=False, loc="lower right")
+
+    fig.suptitle("Retrieval-Generation Attribution & McNemar Significance", y=1.03, fontsize=12.5, fontweight="bold")
+    fig.tight_layout()
+    return _save_figure(fig, out_dir, "fig7_attribution_and_helped_hurt", formats=formats, dpi=dpi)
+
+
 def generate_all_rag_plots(
     input_paths: Sequence[str | Path] = DEFAULT_PLOT_INPUTS,
     output_dir: str | Path = DEFAULT_PLOT_DIR,
     formats: Sequence[str] = ("png", "svg"),
     dpi: int = 300,
+    retrieval_input: str | Path | None = None,
 ) -> list[Path]:
     """Genera tutti i grafici publication-ready dai JSON di valutazione."""
     _configure_paper_style()
@@ -520,6 +734,14 @@ def generate_all_rag_plots(
     generated.extend(plot_by_difficulty(merged, out_dir, formats=formats, dpi=dpi))
     generated.extend(plot_structure_and_attestation(merged, out_dir, formats=formats, dpi=dpi))
     generated.extend(plot_by_papyrus(merged, out_dir, formats=formats, dpi=dpi))
+
+    if retrieval_input:
+        ret_path = Path(retrieval_input)
+        if ret_path.is_file():
+            ret_payload = json.loads(ret_path.read_text(encoding="utf-8"))
+            generated.extend(plot_retrieval_ablation(ret_payload, out_dir, formats=formats, dpi=dpi))
+
+    generated.extend(plot_attribution_and_helped_hurt(merged, out_dir, formats=formats, dpi=dpi))
     return generated
 
 
@@ -532,6 +754,12 @@ def main() -> None:
         type=str,
         default=",".join(DEFAULT_PLOT_INPUTS),
         help="Lista separata da virgole di file JSON di valutazione da unire nei grafici",
+    )
+    parser.add_argument(
+        "--retrieval-input",
+        type=str,
+        default=str(DEFAULT_RETRIEVAL_INPUT),
+        help="Percorso opzionale al JSON di ablation del retrieval per generare fig6",
     )
     parser.add_argument(
         "--output-dir",
@@ -560,6 +788,7 @@ def main() -> None:
         output_dir=args.output_dir,
         formats=formats,
         dpi=args.dpi,
+        retrieval_input=args.retrieval_input or None,
     )
     print(f"Generati {len(saved)} file grafici in '{args.output_dir}':")
     for path in saved:

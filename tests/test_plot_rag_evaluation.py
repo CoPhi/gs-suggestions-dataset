@@ -108,3 +108,95 @@ def test_generate_all_rag_plots_merges_multiple_jsons_and_writes_png_svg(tmp_pat
         for ext in ("png", "svg"):
             fpath = plots_dir / f"{stem}.{ext}"
             assert fpath.is_file() and fpath.stat().st_size > 0
+
+
+def test_generate_all_rag_plots_with_retrieval_and_attribution_generates_fig6_fig7(tmp_path: Path):
+    eval_json = tmp_path / "eval_ext.json"
+    retrieval_json = tmp_path / "retrieval_ablation.json"
+
+    payload_m = _make_model_payload(25.0)
+    payload_m["retrieval_attribution_analysis"] = {
+        "in_top_k_passages": {
+            "no_rag": {"top1": 30.0},
+            "with_rag": {"top1": 65.0},
+        },
+        "in_corpus_only": {
+            "no_rag": {"top1": 15.0},
+            "with_rag": {"top1": 35.0},
+        },
+        "unattested": {
+            "no_rag": {"top1": 10.0},
+            "with_rag": {"top1": 8.0},
+        },
+    }
+    payload_m["statistical_analysis"] = {
+        "no_rag_vs_with_rag": {
+            "mcnemar": {
+                "top1": {
+                    "rag_helped": 45,
+                    "rag_hurt": 3,
+                    "significance": "***",
+                }
+            },
+            "bootstrap_ci_95": {
+                "top1": {"delta": 16.8, "ci_low": 11.2, "ci_high": 22.4}
+            },
+        }
+    }
+
+    eval_json.write_text(
+        json.dumps(
+            {
+                "dataset": "rag-test-dataset.csv",
+                "subset_summary": {"actual_size": 250},
+                "models": {
+                    "CNR-ILC/gs-GreBerta": payload_m,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    retrieval_json.write_text(
+        json.dumps(
+            {
+                "ks": [1, 3, 5, 10, 20],
+                "corpus_ceiling_rate": 60.4,
+                "configs": {
+                    "bm25_only": {
+                        "overall": {"hit@1": 12.0, "hit@3": 24.0, "hit@5": 30.0, "hit@10": 38.0, "hit@20": 44.0, "mrr@20": 20.0, "ndcg@5": 18.0},
+                        "on_corpus_ceiling": {"hit@5": 49.7},
+                    },
+                    "dense_only": {
+                        "overall": {"hit@1": 10.0, "hit@3": 20.0, "hit@5": 26.0, "hit@10": 35.0, "hit@20": 41.0, "mrr@20": 17.5, "ndcg@5": 15.5},
+                        "on_corpus_ceiling": {"hit@5": 43.0},
+                    },
+                    "hybrid_rrf": {
+                        "overall": {"hit@1": 18.0, "hit@3": 31.0, "hit@5": 38.8, "hit@10": 47.0, "hit@20": 53.0, "mrr@20": 26.4, "ndcg@5": 23.8},
+                        "on_corpus_ceiling": {"hit@5": 64.2},
+                    },
+                },
+                "mcnemar_comparisons": {
+                    "hybrid_rrf_vs_bm25_only_hit5": {"mcnemar_p": 0.002, "significance": "**"},
+                    "hybrid_rrf_vs_dense_only_hit5": {"mcnemar_p": 0.0001, "significance": "***"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    plots_dir = tmp_path / "plots_ext"
+    saved = generate_all_rag_plots(
+        input_paths=[eval_json],
+        output_dir=plots_dir,
+        formats=("png", "svg"),
+        dpi=150,
+        retrieval_input=retrieval_json,
+    )
+    assert len(saved) == 14
+    for stem in (
+        "fig6_retrieval_ablation",
+        "fig7_attribution_and_helped_hurt",
+    ):
+        for ext in ("png", "svg"):
+            fpath = plots_dir / f"{stem}.{ext}"
+            assert fpath.is_file() and fpath.stat().st_size > 0
