@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import re
 import threading
@@ -40,8 +41,8 @@ from models.bert.evaluation.metrics import (
     evaluate_topK_text,
 )
 from models.rag.inference import fill_mask_rag, is_bert_checkpoint
-from models.rag.modules import extract_lacuna_metadata
-from models.rag.optimizer import compute_cer
+from models.rag.modules import _greek_char_len, extract_lacuna_metadata
+from models.rag.optimizer import compute_cer, score_philological_reasoning
 from models.rag.rag_test_dataset import (
     RagTestCase,
     format_rag_test_audit_markdown,
@@ -989,11 +990,243 @@ def _append_checkpoint_record(ckpt_path: Path, record: dict[str, Any]) -> None:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def compute_mcnemar_exact(
+    base_hits: Sequence[bool],
+    target_hits: Sequence[bool],
+) -> dict[str, Any]:
+    """
+    Esegue il test di McNemar binomiale esatto a due code su due vettori booleani accoppiati,
+    calcolando in log-space il p-value sui soli casi discordanti (`rag_helped` vs `rag_hurt`).
+    """
+    n_paired = min(len(base_hits), len(target_hits))
+    both_correct = 0
+    rag_helped = 0
+    rag_hurt = 0
+    both_wrong = 0
+
+    for b_raw, t_raw in zip(base_hits[:n_paired], target_hits[:n_paired]):
+        b = bool(b_raw)
+        t = bool(t_raw)
+        if b and t:
+            both_correct += 1
+        elif (not b) and t:
+            rag_helped += 1
+        elif b and (not t):
+            rag_hurt += 1
+        else:
+            both_wrong += 1
+
+    n_disc = rag_helped + rag_hurt
+    if n_disc == 0:
+        p_val = 1.0
+    else:
+        k = min(rag_helped, rag_hurt)
+        # Somma in log-space delle probabilità binomiali B(n_disc, 0.5) per prevenire overflow
+        log_half_n = -n_disc * math.log(2.0)
+        log_fact_n = math.lgamma(n_disc + 1)
+        tail_prob = 0.0
+        for i in range(k + 1):
+            log_p_i = log_fact_n - math.lgamma(i + 1) - math.lgamma(n_disc - i + 1) + log_half_n
+            tail_prob += math.exp(log_p_i)
+        p_val = min(1.0, 2.0 * tail_prob)
+
+    if p_val < 0.001:
+        sig = "***"
+    elif p_val < 0.01:
+        sig = "**"
+    elif p_val < 0.05:
+        sig = "*"
+    else:
+        sig = "ns"
+
+    return {
+        "n_paired": n_paired,
+        "both_correct": both_correct,
+        "rag_helped": rag_helped,
+        "rag_hurt": rag_hurt,
+        "both_wrong": both_wrong,
+        "net_gain": rag_helped - rag_hurt,
+        "helped_rate": round((rag_helped / n_paired) * 100.0, 2) if n_paired else 0.0,
+        "hurt_rate": round((rag_hurt / n_paired) * 100.0, 2) if n_paired else 0.0,
+        "mcnemar_p": round(float(p_val), 6),
+        "significance": sig,
+    }
+
+
+def compute_paired_bootstrap_ci(
+    base_vals: Sequence[float],
+    target_vals: Sequence[float],
+    n_bootstrap: int = 2000,
+    seed: int = 42,
+    scale: float = 100.0,
+) -> dict[str, float]:
+    """
+    Stima l'intervallo di confidenza Bootstrap accoppiato al 95% per la differenza media
+    `(target - base) * scale` usando un generatore deterministico (`seed=42`).
+    """
+    n_paired = min(len(base_vals), len(target_vals))
+    if n_paired == 0:
+        return {"delta": 0.0, "ci_low": 0.0, "ci_high": 0.0}
+
+    diffs = (
+        np.asarray(target_vals[:n_paired], dtype=float)
+        - np.asarray(base_vals[:n_paired], dtype=float)
+    ) * float(scale)
+    mean_delta = float(np.mean(diffs))
+    if n_paired == 1 or n_bootstrap <= 0:
+        val = round(mean_delta, 2)
+        return {"delta": val, "ci_low": val, "ci_high": val}
+
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n_paired, size=(int(n_bootstrap), n_paired))
+    boot_means = diffs[idx].mean(axis=1)
+    ci_low, ci_high = np.percentile(boot_means, [2.5, 97.5])
+    return {
+        "delta": round(mean_delta, 2),
+        "ci_low": round(float(ci_low), 2),
+        "ci_high": round(float(ci_high), 2),
+    }
+
+
+def compute_paired_statistical_analysis(
+    base_records: Sequence[dict[str, Any]],
+    target_records: Sequence[dict[str, Any]],
+    n_bootstrap: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """
+    Calcola test di McNemar esatto e Bootstrap CI al 95% accoppiati per `case_id`
+    sui casi completati in entrambe le configurazioni confrontate.
+    """
+    base_by_id = {
+        str(r.get("case_id")): r
+        for r in base_records
+        if r.get("case_id") and not r.get("error")
+    }
+    target_by_id = {
+        str(r.get("case_id")): r
+        for r in target_records
+        if r.get("case_id") and not r.get("error")
+    }
+    paired_ids = [
+        str(r.get("case_id"))
+        for r in target_records
+        if str(r.get("case_id")) in base_by_id and str(r.get("case_id")) in target_by_id
+    ]
+    if not paired_ids:
+        empty_mc = compute_mcnemar_exact([], [])
+        empty_ci = {"delta": 0.0, "ci_low": 0.0, "ci_high": 0.0}
+        return {
+            "n_paired": 0,
+            "mcnemar": {k: dict(empty_mc) for k in ("top1", "top5", "plausible_top1", "plausible_top5")},
+            "bootstrap_ci_95": {
+                k: dict(empty_ci)
+                for k in ("top1", "top5", "plausible_top1", "plausible_top5", "mrr", "char_accuracy")
+            },
+        }
+
+    def _extract_case_vectors(rec: dict[str, Any]) -> tuple[bool, bool, bool, bool, float, float]:
+        preds = [_strict_norm(c) for c in (rec.get("preds") or []) if _strict_norm(c)]
+        gold_norms = [_strict_norm(g) for g in (rec.get("gold_targets") or []) if _strict_norm(g)]
+        alt_norms = [_strict_norm(a) for a in (rec.get("alternatives") or []) if _strict_norm(a)]
+        plaus_norms = list(dict.fromkeys(gold_norms + alt_norms))
+
+        top1 = preds[0] if preds else ""
+        hit1 = bool(top1 and top1 in gold_norms)
+        hit5 = any(c in gold_norms for c in preds[:5])
+        plaus1 = bool(top1 and top1 in plaus_norms)
+        plaus5 = any(c in plaus_norms for c in preds[:5])
+
+        strict_rank = 0
+        for idx, cand in enumerate(preds, 1):
+            if cand in gold_norms:
+                strict_rank = idx
+                break
+        mrr = 1.0 / strict_rank if strict_rank > 0 else 0.0
+        cer = min(compute_cer(top1, g) for g in gold_norms) if (top1 and gold_norms) else 1.0
+        char_acc = max(0.0, 1.0 - cer)
+        return hit1, hit5, plaus1, plaus5, mrr, char_acc
+
+    b_t1: list[bool] = []
+    b_t5: list[bool] = []
+    b_p1: list[bool] = []
+    b_p5: list[bool] = []
+    b_mrr: list[float] = []
+    b_cacc: list[float] = []
+
+    t_t1: list[bool] = []
+    t_t5: list[bool] = []
+    t_p1: list[bool] = []
+    t_p5: list[bool] = []
+    t_mrr: list[float] = []
+    t_cacc: list[float] = []
+
+    for cid in paired_ids:
+        v_b = _extract_case_vectors(base_by_id[cid])
+        v_t = _extract_case_vectors(target_by_id[cid])
+        b_t1.append(v_b[0])
+        b_t5.append(v_b[1])
+        b_p1.append(v_b[2])
+        b_p5.append(v_b[3])
+        b_mrr.append(v_b[4])
+        b_cacc.append(v_b[5])
+
+        t_t1.append(v_t[0])
+        t_t5.append(v_t[1])
+        t_p1.append(v_t[2])
+        t_p5.append(v_t[3])
+        t_mrr.append(v_t[4])
+        t_cacc.append(v_t[5])
+
+    return {
+        "n_paired": len(paired_ids),
+        "mcnemar": {
+            "top1": compute_mcnemar_exact(b_t1, t_t1),
+            "top5": compute_mcnemar_exact(b_t5, t_t5),
+            "plausible_top1": compute_mcnemar_exact(b_p1, t_p1),
+            "plausible_top5": compute_mcnemar_exact(b_p5, t_p5),
+        },
+        "bootstrap_ci_95": {
+            "top1": compute_paired_bootstrap_ci(
+                [1.0 if x else 0.0 for x in b_t1],
+                [1.0 if x else 0.0 for x in t_t1],
+                n_bootstrap=n_bootstrap,
+                seed=seed,
+            ),
+            "top5": compute_paired_bootstrap_ci(
+                [1.0 if x else 0.0 for x in b_t5],
+                [1.0 if x else 0.0 for x in t_t5],
+                n_bootstrap=n_bootstrap,
+                seed=seed,
+            ),
+            "plausible_top1": compute_paired_bootstrap_ci(
+                [1.0 if x else 0.0 for x in b_p1],
+                [1.0 if x else 0.0 for x in t_p1],
+                n_bootstrap=n_bootstrap,
+                seed=seed,
+            ),
+            "plausible_top5": compute_paired_bootstrap_ci(
+                [1.0 if x else 0.0 for x in b_p5],
+                [1.0 if x else 0.0 for x in t_p5],
+                n_bootstrap=n_bootstrap,
+                seed=seed,
+            ),
+            "mrr": compute_paired_bootstrap_ci(b_mrr, t_mrr, n_bootstrap=n_bootstrap, seed=seed),
+            "char_accuracy": compute_paired_bootstrap_ci(
+                b_cacc, t_cacc, n_bootstrap=n_bootstrap, seed=seed
+            ),
+        },
+    }
+
+
 def _compute_rag_test_bucket_metrics(
     records: Sequence[dict[str, Any]],
+    case_map: dict[str, RagTestCase] | None = None,
+    gap_len_mode: Literal["dots_adaptive", "dots_strict", "gold_oracle"] = "dots_adaptive",
 ) -> dict[str, float]:
     """
     Calcola metriche Strict Gold e Plausible-Aware (Gold ∪ Alternative), CER, Char Acc, MRR,
+    rispetto del vincolo spaziale, grounding sulle attestazioni, quality score del ragionamento,
     latenza media e tasso di fallback su una lista di record di esecuzione per singolo modo.
     """
     total_n = len(records)
@@ -1016,6 +1249,11 @@ def _compute_rag_test_bucket_metrics(
             "plausible_top10": 0.0,
             "plausible_top20": 0.0,
             "plausible_mrr": 0.0,
+            "length_compliance_top1": 0.0,
+            "length_compliance_top5": 0.0,
+            "top1_grounded_passage_rate": 0.0,
+            "top1_grounded_corpus_rate": 0.0,
+            "mean_reasoning_score": 0.0,
             "mean_latency_ms": 0.0,
             "fallback_rate": 0.0,
         }
@@ -1025,11 +1263,17 @@ def _compute_rag_test_bucket_metrics(
     cers: list[float] = []
     mrrs: list[float] = []
     plaus_mrrs: list[float] = []
+    len_comp_top1 = 0
+    len_comp_top5_rates: list[float] = []
+    grounded_passage_hits = 0
+    grounded_corpus_hits = 0
+    reasoning_scores: list[float] = []
     latencies: list[float] = []
     fallbacks = 0
 
     for rec in completed:
-        preds = [_strict_norm(c) for c in (rec.get("preds") or []) if _strict_norm(c)]
+        raw_preds = [str(c) for c in (rec.get("preds") or []) if str(c).strip()]
+        preds = [_strict_norm(c) for c in raw_preds if _strict_norm(c)]
         gold_norms = [_strict_norm(g) for g in (rec.get("gold_targets") or []) if _strict_norm(g)]
         alt_norms = [_strict_norm(a) for a in (rec.get("alternatives") or []) if _strict_norm(a)]
         plaus_norms = list(dict.fromkeys(gold_norms + alt_norms))
@@ -1061,6 +1305,43 @@ def _compute_rag_test_bucket_metrics(
             if any(c in plaus_norms for c in top_slice):
                 plaus_hits[k_val] += 1
 
+        # Rispetto del vincolo spaziale [min_chars, max_chars] in scriptio continua
+        cid = str(rec.get("case_id") or "")
+        case_obj = case_map.get(cid) if case_map else None
+        if case_obj is not None:
+            n_chars, char_tol = _resolve_case_gap_args(case_obj, gap_len_mode)
+        else:
+            n_chars = max(1, int(rec.get("gap_length_dots") or rec.get("gap_length_gold") or 1))
+            char_tol = 0
+        min_c = max(1, int(n_chars) - int(char_tol))
+        max_c = max(min_c, int(n_chars) + int(char_tol))
+
+        if raw_preds:
+            c1_len = _greek_char_len(raw_preds[0])
+            if min_c <= c1_len <= max_c:
+                len_comp_top1 += 1
+            top5_raw = raw_preds[:5]
+            in_bounds = sum(1 for c in top5_raw if min_c <= _greek_char_len(c) <= max_c)
+            len_comp_top5_rates.append(in_bounds / len(top5_raw))
+        else:
+            len_comp_top5_rates.append(0.0)
+
+        top1_atts = rec.get("top1_attestations") or []
+        if top1_atts:
+            grounded_corpus_hits += 1
+            if any(str(a.get("source_type", "")) == "retrieved_passage" for a in top1_atts):
+                grounded_passage_hits += 1
+
+        reasoning_txt = str(rec.get("philological_reasoning") or "")
+        if reasoning_txt.strip():
+            r_score, _ = score_philological_reasoning(
+                reasoning=reasoning_txt,
+                text_categories=case_obj.text_categories if case_obj is not None else None,
+            )
+            reasoning_scores.append(float(r_score) * 100.0)
+        else:
+            reasoning_scores.append(0.0)
+
         latencies.append(float(rec.get("latency_ms", 0.0) or 0.0))
         if rec.get("fallback_triggered"):
             fallbacks += 1
@@ -1083,6 +1364,11 @@ def _compute_rag_test_bucket_metrics(
         "plausible_top10": round((plaus_hits[10] / n_ok) * 100.0, 2),
         "plausible_top20": round((plaus_hits[20] / n_ok) * 100.0, 2),
         "plausible_mrr": round(float(np.mean(plaus_mrrs)) * 100.0, 2),
+        "length_compliance_top1": round((len_comp_top1 / n_ok) * 100.0, 2),
+        "length_compliance_top5": round(float(np.mean(len_comp_top5_rates)) * 100.0, 2),
+        "top1_grounded_passage_rate": round((grounded_passage_hits / n_ok) * 100.0, 2),
+        "top1_grounded_corpus_rate": round((grounded_corpus_hits / n_ok) * 100.0, 2),
+        "mean_reasoning_score": round(float(np.mean(reasoning_scores)), 2),
         "mean_latency_ms": round(float(np.mean(latencies)), 1),
         "fallback_rate": round((fallbacks / n_ok) * 100.0, 2),
     }
@@ -1104,6 +1390,11 @@ def _compute_extended_delta(base_m: dict[str, float], target_m: dict[str, float]
         "plausible_top10",
         "plausible_top20",
         "plausible_mrr",
+        "length_compliance_top1",
+        "length_compliance_top5",
+        "top1_grounded_passage_rate",
+        "top1_grounded_corpus_rate",
+        "mean_reasoning_score",
     ):
         delta[k] = round(float(target_m.get(k, 0.0)) - float(base_m.get(k, 0.0)), 4)
     return delta
@@ -1300,46 +1591,60 @@ def _run_case_for_mode(
 
 def _aggregate_mode_stratifications(
     records: list[dict[str, Any]],
+    case_map: dict[str, RagTestCase] | None = None,
+    gap_len_mode: Literal["dots_adaptive", "dots_strict", "gold_oracle"] = "dots_adaptive",
 ) -> dict[str, Any]:
     """Calcola metriche aggregate e stratificate per un singolo `(modello, modo)`."""
     by_policy: dict[str, dict[str, float]] = {
-        "overall": _compute_rag_test_bucket_metrics(records)
+        "overall": _compute_rag_test_bucket_metrics(records, case_map=case_map, gap_len_mode=gap_len_mode)
     }
     for pol in ("default", "word", "suffix"):
         sub = [r for r in records if r.get("policy") == pol]
         if sub:
-            by_policy[pol] = _compute_rag_test_bucket_metrics(sub)
+            by_policy[pol] = _compute_rag_test_bucket_metrics(sub, case_map=case_map, gap_len_mode=gap_len_mode)
 
     by_difficulty: dict[str, dict[str, float]] = {}
     for diff_val in (1, 2, 3):
         sub = [r for r in records if r.get("difficulty") == diff_val]
         if sub:
-            by_difficulty[str(diff_val)] = _compute_rag_test_bucket_metrics(sub)
+            by_difficulty[str(diff_val)] = _compute_rag_test_bucket_metrics(
+                sub, case_map=case_map, gap_len_mode=gap_len_mode
+            )
 
     by_word_structure: dict[str, dict[str, float]] = {}
     for key, flag in (("single_word", False), ("multi_word", True)):
         sub = [r for r in records if bool(r.get("is_multi_word")) is flag]
         if sub:
-            by_word_structure[key] = _compute_rag_test_bucket_metrics(sub)
+            by_word_structure[key] = _compute_rag_test_bucket_metrics(
+                sub, case_map=case_map, gap_len_mode=gap_len_mode
+            )
 
     by_gap_length: dict[str, dict[str, float]] = {}
     le6 = [r for r in records if int(r.get("gap_length_gold") or 0) <= 6]
     gt6 = [r for r in records if int(r.get("gap_length_gold") or 0) > 6]
     if le6:
-        by_gap_length["gap_le_6"] = _compute_rag_test_bucket_metrics(le6)
+        by_gap_length["gap_le_6"] = _compute_rag_test_bucket_metrics(
+            le6, case_map=case_map, gap_len_mode=gap_len_mode
+        )
     if gt6:
-        by_gap_length["gap_gt_6"] = _compute_rag_test_bucket_metrics(gt6)
+        by_gap_length["gap_gt_6"] = _compute_rag_test_bucket_metrics(
+            gt6, case_map=case_map, gap_len_mode=gap_len_mode
+        )
 
     by_papyrus: dict[str, dict[str, float]] = {}
     for pap in sorted({str(r.get("papyrus") or "PHerc.") for r in records}):
         sub = [r for r in records if str(r.get("papyrus") or "PHerc.") == pap]
-        by_papyrus[pap] = _compute_rag_test_bucket_metrics(sub)
+        by_papyrus[pap] = _compute_rag_test_bucket_metrics(
+            sub, case_map=case_map, gap_len_mode=gap_len_mode
+        )
 
     by_motivation: dict[str, dict[str, float]] = {}
     for tag in ("spazio", "grammatica", "sintassi", "paleografia", "attestazioni", "contesto"):
         sub = [r for r in records if tag in (r.get("motivation_tags") or [])]
         if sub:
-            by_motivation[tag] = _compute_rag_test_bucket_metrics(sub)
+            by_motivation[tag] = _compute_rag_test_bucket_metrics(
+                sub, case_map=case_map, gap_len_mode=gap_len_mode
+            )
 
     return {
         "overall": by_policy["overall"],
@@ -1369,6 +1674,7 @@ def evaluate_model_on_rag_test_cases(
     workers: int = 1,
     max_transient_retries: int | None = None,
     retry_base_delay: float = 5.0,
+    recompute_only: bool = False,
 ) -> dict[str, Any]:
     """
     Valuta un singolo modello su `RagTestCase` confrontando `no_rag` vs `with_rag`
@@ -1429,6 +1735,40 @@ def evaluate_model_on_rag_test_cases(
             print(
                 f"[{checkpoint} | {mode_name}] {len(cases)}/{len(cases)} casi completati "
                 f"(cache hit: {len(cached)})"
+            )
+        elif recompute_only:
+            # In modalità ricalcolo offline non invochiamo mai il modello sui casi eventualmente mancanti
+            for case in pending_cases:
+                results_by_id[case.case_id] = {
+                    "case_id": case.case_id,
+                    "mode": mode_name,
+                    "checkpoint": checkpoint,
+                    "difficulty": case.difficulty,
+                    "papyrus": case.papyrus,
+                    "policy": case.gap_type,
+                    "is_multi_word": case.is_multi_word,
+                    "gap_length_dots": case.gap_length_dots,
+                    "gap_length_gold": case.gap_length_gold,
+                    "motivation_tags": list(case.motivation_tags),
+                    "gold_targets": list(case.y),
+                    "alternatives": list(case.alternatives),
+                    "preds": [],
+                    "scores": [],
+                    "effective_backend": backend,
+                    "effective_model": checkpoint,
+                    "fallback_triggered": False,
+                    "latency_ms": 0.0,
+                    "gold_attested_in_corpus": False,
+                    "gold_attestations": [],
+                    "top1_attestations": [],
+                    "philological_reasoning": "",
+                    "retrieved_passages": [],
+                    "error": "Skipped (recompute_only: assente nel checkpoint)",
+                    "run_signature": run_sig,
+                }
+            print(
+                f"[{checkpoint} | {mode_name}] ricalcolo offline: {len(cached)}/{len(cases)} "
+                f"casi caricati da checkpoint ({len(pending_cases)} assenti)"
             )
         elif effective_workers <= 1 or len(pending_cases) <= 1:
             for case in pending_cases:
@@ -1513,18 +1853,36 @@ def evaluate_model_on_rag_test_cases(
         # Ricostruisce i record nell'ordine deterministico originale di `cases`
         records_by_mode[mode_name] = [results_by_id[case.case_id] for case in cases]
 
-    # Determina i casi attestati nel corpus usando i record `with_rag`
+    case_map = {case.case_id: case for case in cases}
+    all_case_ids = {case.case_id for case in cases}
+
+    # Determina i casi attestati nel corpus e quelli effettivamente portati in Top-K dal retriever
     attested_ids = {
         r["case_id"]
         for r in records_by_mode.get("with_rag", [])
         if r.get("gold_attested_in_corpus")
     }
+    in_top_k_ids = {
+        r["case_id"]
+        for r in records_by_mode.get("with_rag", [])
+        if any(
+            str(a.get("source_type", "")) == "retrieved_passage"
+            for a in (r.get("gold_attestations") or [])
+        )
+    }
+    in_corpus_only_ids = attested_ids - in_top_k_ids
+    unattested_ids = all_case_ids - attested_ids
+
     mode_summaries = {
-        mode_name: _aggregate_mode_stratifications(recs)
+        mode_name: _aggregate_mode_stratifications(
+            recs,
+            case_map=case_map,
+            gap_len_mode=gap_len_mode,
+        )
         for mode_name, recs in records_by_mode.items()
     }
 
-    # Analisi attestati vs non attestati nel corpus RAG
+    # Analisi attestati vs non attestati nel corpus RAG (retrocompatibile a 2 fasce)
     att_analysis: dict[str, Any] = {
         "gold_attested_count": len(attested_ids),
         "gold_attested_rate": round((len(attested_ids) / len(cases)) * 100.0, 2) if cases else 0.0,
@@ -1532,13 +1890,50 @@ def evaluate_model_on_rag_test_cases(
     for att_key, cond in (("attested", True), ("unattested", False)):
         no_sub = [r for r in records_by_mode["no_rag"] if (r["case_id"] in attested_ids) is cond]
         with_sub = [r for r in records_by_mode["with_rag"] if (r["case_id"] in attested_ids) is cond]
-        m_no = _compute_rag_test_bucket_metrics(no_sub)
-        m_with = _compute_rag_test_bucket_metrics(with_sub)
+        m_no = _compute_rag_test_bucket_metrics(no_sub, case_map=case_map, gap_len_mode=gap_len_mode)
+        m_with = _compute_rag_test_bucket_metrics(with_sub, case_map=case_map, gap_len_mode=gap_len_mode)
         att_analysis[att_key] = {
             "no_rag": m_no,
             "with_rag": m_with,
             "delta": _compute_extended_delta(m_no, m_with),
         }
+
+    # Matrice di attribuzione a 3 fasce disgiunte: separa utilizzo dei Top-K passi dal boost di indice globale
+    retrieval_attribution: dict[str, Any] = {
+        "in_top_k_passages_count": len(in_top_k_ids),
+        "in_top_k_passages_rate": round((len(in_top_k_ids) / len(cases)) * 100.0, 2) if cases else 0.0,
+        "in_corpus_only_count": len(in_corpus_only_ids),
+        "in_corpus_only_rate": round((len(in_corpus_only_ids) / len(cases)) * 100.0, 2) if cases else 0.0,
+        "unattested_count": len(unattested_ids),
+        "unattested_rate": round((len(unattested_ids) / len(cases)) * 100.0, 2) if cases else 0.0,
+    }
+    for tier_key, id_set in (
+        ("in_top_k_passages", in_top_k_ids),
+        ("in_corpus_only", in_corpus_only_ids),
+        ("unattested", unattested_ids),
+    ):
+        no_sub = [r for r in records_by_mode["no_rag"] if r["case_id"] in id_set]
+        with_sub = [r for r in records_by_mode["with_rag"] if r["case_id"] in id_set]
+        m_no = _compute_rag_test_bucket_metrics(no_sub, case_map=case_map, gap_len_mode=gap_len_mode)
+        m_with = _compute_rag_test_bucket_metrics(with_sub, case_map=case_map, gap_len_mode=gap_len_mode)
+        retrieval_attribution[tier_key] = {
+            "no_rag": m_no,
+            "with_rag": m_with,
+            "delta": _compute_extended_delta(m_no, m_with),
+        }
+
+    # Test di significatività accoppiati (McNemar esatto + Bootstrap CI 95%)
+    statistical_analysis: dict[str, Any] = {
+        "no_rag_vs_with_rag": compute_paired_statistical_analysis(
+            records_by_mode["no_rag"],
+            records_by_mode["with_rag"],
+        )
+    }
+    if "with_rag_compiled" in records_by_mode:
+        statistical_analysis["with_rag_vs_compiled"] = compute_paired_statistical_analysis(
+            records_by_mode["with_rag"],
+            records_by_mode["with_rag_compiled"],
+        )
 
     # Delta complessivi e per ciascuna stratificazione principale
     delta_by_strat: dict[str, Any] = {
@@ -1604,6 +1999,7 @@ def evaluate_model_on_rag_test_cases(
                 "plausible_hit_top5": any(_strict_norm(c) in plaus_norms for c in with_preds[:5]),
                 "compiled_top1": (r_comp.get("preds") or [""])[0] if r_comp else "",
                 "gold_attested_in_corpus": case.case_id in attested_ids,
+                "gold_in_top_k_passages": case.case_id in in_top_k_ids,
                 "effective_backend": r_with.get("effective_backend", backend),
                 "effective_model": r_with.get("effective_model", checkpoint),
                 "fallback_triggered": bool(r_with.get("fallback_triggered", False)),
@@ -1623,6 +2019,8 @@ def evaluate_model_on_rag_test_cases(
         "delta": delta_by_strat,
         "delta_compiled": delta_compiled,
         "corpus_attestation_analysis": att_analysis,
+        "retrieval_attribution_analysis": retrieval_attribution,
+        "statistical_analysis": statistical_analysis,
         "case_records": case_records,
     }
 
@@ -1649,6 +2047,7 @@ def evaluate_models_on_rag_test_dataset(
     audit_only: bool = False,
     workers: int = 1,
     skip_compiled: bool = False,
+    recompute_only: bool = False,
 ) -> dict[str, Any]:
     """
     Orchestra audit, campionamento riproducibile da 250 casi e valutazione multi-modello
@@ -1688,7 +2087,7 @@ def evaluate_models_on_rag_test_dataset(
         }
 
     active_retriever = retriever
-    if active_retriever is None and top_k_passages > 0:
+    if active_retriever is None and top_k_passages > 0 and not recompute_only:
         active_retriever = get_or_build_default_retriever(
             index_dir=RAG_INDEX_DIR,
             embedder_checkpoint=RAG_DEFAULT_EMBEDDER,
@@ -1717,6 +2116,7 @@ def evaluate_models_on_rag_test_dataset(
             checkpoint_dir=checkpoint_dir,
             resume=resume,
             workers=workers,
+            recompute_only=recompute_only,
         )
         model_results[ckpt_clean] = model_res
 
@@ -1729,6 +2129,7 @@ def evaluate_models_on_rag_test_dataset(
         "allow_local_fallback": allow_local_fallback,
         "workers": max(1, int(workers)),
         "skip_compiled": bool(skip_compiled),
+        "recompute_only": bool(recompute_only),
         "subset_manifest_path": str(manifest_path) if manifest_path else None,
         "subset_summary": subset_summary,
         "audit": audit_report,
@@ -1751,13 +2152,19 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
         "",
         "## 1. Confronto Comparativo Multi-Modello (No-RAG vs With-RAG)",
         "",
-        "| Modello | Configurazione | Casi | Top-1 Strict (%) | Top-5 Strict (%) | Top-20 Strict (%) | Top-1 Plaus. (%) | Top-5 Plaus. (%) | Char Acc (%) | MRR (%) | Fallback (%) |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Modello | Configurazione | Casi | Top-1 Strict (%) | Top-5 Strict (%) | Top-20 Strict (%) | Top-1 Plaus. (%) | Top-5 Plaus. (%) | Char Acc (%) | MRR (%) | Len@1 (%) | Ground@1 (%) | Fallback (%) |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     for ckpt, res in models_map.items():
         modes = res.get("modes", {})
         delta = res.get("delta", {}).get("overall", {})
+        stat = (res.get("statistical_analysis") or {}).get("no_rag_vs_with_rag", {})
+        mc = stat.get("mcnemar") or {}
+        sig_t1 = str((mc.get("top1") or {}).get("significance", ""))
+        sig_t5 = str((mc.get("top5") or {}).get("significance", ""))
+        sig_p1 = str((mc.get("plausible_top1") or {}).get("significance", ""))
+        sig_p5 = str((mc.get("plausible_top5") or {}).get("significance", ""))
         for mode_key, label in (
             ("no_rag", "No-RAG ($k=0$)"),
             ("with_rag", f"**With-RAG ($k={top_k}$)**"),
@@ -1770,13 +2177,20 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
                 f"| `{ckpt}` | {label} | {int(m.get('num_completed', 0))} "
                 f"| {m.get('top1', 0.0):.2f}% | {m.get('top5', 0.0):.2f}% | {m.get('top20', 0.0):.2f}% "
                 f"| {m.get('plausible_top1', 0.0):.2f}% | {m.get('plausible_top5', 0.0):.2f}% "
-                f"| {m.get('char_accuracy', 0.0):.2f}% | {m.get('mrr', 0.0):.2f}% | {m.get('fallback_rate', 0.0):.1f}% |"
+                f"| {m.get('char_accuracy', 0.0):.2f}% | {m.get('mrr', 0.0):.2f}% "
+                f"| {m.get('length_compliance_top1', 0.0):.1f}% | {m.get('top1_grounded_passage_rate', 0.0):.1f}% "
+                f"| {m.get('fallback_rate', 0.0):.1f}% |"
             )
+        t1_sfx = f" ({sig_t1})" if sig_t1 and sig_t1 != "ns" else (" (ns)" if sig_t1 == "ns" else "")
+        t5_sfx = f" ({sig_t5})" if sig_t5 and sig_t5 != "ns" else (" (ns)" if sig_t5 == "ns" else "")
+        p1_sfx = f" ({sig_p1})" if sig_p1 and sig_p1 != "ns" else ""
+        p5_sfx = f" ({sig_p5})" if sig_p5 and sig_p5 != "ns" else ""
         lines.append(
             f"| `{ckpt}` | *Delta ($\\Delta$ RAG)* | {int(delta.get('num_cases', 0))} "
-            f"| {delta.get('top1', 0.0):+.2f}% | {delta.get('top5', 0.0):+.2f}% | {delta.get('top20', 0.0):+.2f}% "
-            f"| {delta.get('plausible_top1', 0.0):+.2f}% | {delta.get('plausible_top5', 0.0):+.2f}% "
-            f"| {delta.get('char_accuracy', 0.0):+.2f}% | {delta.get('mrr', 0.0):+.2f}% | — |"
+            f"| {delta.get('top1', 0.0):+.2f}%{t1_sfx} | {delta.get('top5', 0.0):+.2f}%{t5_sfx} | {delta.get('top20', 0.0):+.2f}% "
+            f"| {delta.get('plausible_top1', 0.0):+.2f}%{p1_sfx} | {delta.get('plausible_top5', 0.0):+.2f}%{p5_sfx} "
+            f"| {delta.get('char_accuracy', 0.0):+.2f}% | {delta.get('mrr', 0.0):+.2f}% "
+            f"| {delta.get('length_compliance_top1', 0.0):+.1f}% | {delta.get('top1_grounded_passage_rate', 0.0):+.1f}% | — |"
         )
 
     lines.extend(
@@ -1866,6 +2280,58 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
                 f"| `{ckpt}` | {rate:.1f}% | {lbl} | {int(mw.get('num_completed', 0))} "
                 f"| {mn.get('top1', 0.0):.2f}% | **{mw.get('top1', 0.0):.2f}%** | {md.get('top1', 0.0):+.2f}% "
                 f"| {mw.get('top5', 0.0):.2f}% |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## 5. Attribuzione Retrieval × Generazione (3 Fasce Disgiunte)",
+            "",
+            "| Modello | Fascia Retrieval | Casi | Quota (%) | No-RAG Top-1 | With-RAG Top-1 | $\\Delta$ Top-1 | No-RAG Top-5 | With-RAG Top-5 | $\\Delta$ Top-5 |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for ckpt, res in models_map.items():
+        attr = res.get("retrieval_attribution_analysis") or {}
+        for tier_key, lbl, rate_key in (
+            ("in_top_k_passages", f"Gold in Top-{top_k} Passages", "in_top_k_passages_rate"),
+            ("in_corpus_only", "Solo Indice Globale (Mancato in Top-K)", "in_corpus_only_rate"),
+            ("unattested", "Non Attestato nel Corpus", "unattested_rate"),
+        ):
+            sub = attr.get(tier_key, {})
+            if not sub:
+                continue
+            mn, mw, md = sub.get("no_rag", {}), sub.get("with_rag", {}), sub.get("delta", {})
+            lines.append(
+                f"| `{ckpt}` | {lbl} | {int(mw.get('num_completed', 0))} | {attr.get(rate_key, 0.0):.1f}% "
+                f"| {mn.get('top1', 0.0):.2f}% | **{mw.get('top1', 0.0):.2f}%** | {md.get('top1', 0.0):+.2f}% "
+                f"| {mn.get('top5', 0.0):.2f}% | **{mw.get('top5', 0.0):.2f}%** | {md.get('top5', 0.0):+.2f}% |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## 6. Analisi Statistica Accoppiata (RAG Helped/Hurt, McNemar Esatto & Bootstrap CI 95%)",
+            "",
+            "| Modello | Metrica | Casi | Both Right | RAG Helped ($b$) | RAG Hurt ($c$) | Both Wrong | $\\Delta$ [CI 95%] | McNemar $p$ | Sig. |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | :---: |",
+        ]
+    )
+    for ckpt, res in models_map.items():
+        stat = (res.get("statistical_analysis") or {}).get("no_rag_vs_with_rag") or {}
+        mc_map = stat.get("mcnemar") or {}
+        ci_map = stat.get("bootstrap_ci_95") or {}
+        for m_key, m_lbl in (("top1", "Top-1 Strict"), ("top5", "Top-5 Strict"), ("plausible_top5", "Top-5 Plaus.")):
+            mc = mc_map.get(m_key)
+            ci = ci_map.get(m_key)
+            if not mc or not ci:
+                continue
+            lines.append(
+                f"| `{ckpt}` | {m_lbl} | {int(mc.get('n_paired', 0))} "
+                f"| {int(mc.get('both_correct', 0))} | {int(mc.get('rag_helped', 0))} "
+                f"| {int(mc.get('rag_hurt', 0))} | {int(mc.get('both_wrong', 0))} "
+                f"| {ci.get('delta', 0.0):+.2f}% [{ci.get('ci_low', 0.0):+.2f}, {ci.get('ci_high', 0.0):+.2f}] "
+                f"| {mc.get('mcnemar_p', 1.0):.6f} | `{mc.get('significance', 'ns')}` |"
             )
 
     return "\n".join(lines)
@@ -2102,6 +2568,11 @@ def main() -> None:
         action="store_true",
         help="Salta temporaneamente la valutazione della modalità with_rag_compiled anche se --compiled-map è configurato",
     )
+    parser.add_argument(
+        "--recompute-only",
+        action="store_true",
+        help="Ricalcola tutte le metriche, l'attribuzione e la statistica dai soli checkpoint JSONL esistenti senza inferenze",
+    )
     args = parser.parse_args()
 
     if args.rag_test_csv:
@@ -2133,9 +2604,22 @@ def main() -> None:
             audit_only=args.audit_only,
             workers=max(1, args.workers),
             skip_compiled=args.skip_compiled,
+            recompute_only=args.recompute_only,
         )
         if args.audit_only:
             return
+
+        # In modalità recompute-only preserva `corpus_size` da un JSON esistente se il retriever non è stato caricato
+        if args.recompute_only and not report.get("corpus_size"):
+            for candidate_json in (args.output_json, "eval/results/rag_test_retrieval_evaluation.json"):
+                if candidate_json and Path(candidate_json).is_file():
+                    try:
+                        prev = json.loads(Path(candidate_json).read_text(encoding="utf-8"))
+                        if prev.get("corpus_size"):
+                            report["corpus_size"] = int(prev["corpus_size"])
+                            break
+                    except Exception:
+                        pass
 
         md_report = format_rag_test_evaluation_markdown(report)
         print("\n" + md_report + "\n")
