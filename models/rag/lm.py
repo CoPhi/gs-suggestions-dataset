@@ -17,6 +17,7 @@ import gc
 import json
 import os
 import re
+import threading
 import urllib.request
 from collections import OrderedDict
 from pathlib import Path
@@ -291,6 +292,8 @@ class HuggingFaceLocalLM(dspy.LM):
 
 
 _LM_INSTANCES: OrderedDict[tuple[str, str, str | None, float, int, bool], dspy.BaseLM] = OrderedDict()
+# Lock per proteggere lettura/scrittura/eviction su `_LM_INSTANCES` durante l'esecuzione parallela multi-thread
+_LM_INSTANCES_LOCK = threading.Lock()
 
 # Circuit-breaker di sessione: se `HF_TOKEN` è presente ma privo dei permessi
 # "Make calls to Inference Providers" (es. token fine-grained solo per repo Hub),
@@ -593,63 +596,64 @@ def build_dspy_lm(
         int(max_tokens),
         bool(load_in_4bit),
     )
-    if cache_key in _LM_INSTANCES:
-        _LM_INSTANCES.move_to_end(cache_key)
-        return _LM_INSTANCES[cache_key]
+    with _LM_INSTANCES_LOCK:
+        if cache_key in _LM_INSTANCES:
+            _LM_INSTANCES.move_to_end(cache_key)
+            return _LM_INSTANCES[cache_key]
 
-    if resolved_backend == "local":
-        lm: dspy.BaseLM = HuggingFaceLocalLM(
-            model_id=clean_ckpt,
-            device=device,
-            load_in_4bit=load_in_4bit,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            cache=cache,
-        )
-    elif resolved_backend == "ollama":
-        # Usa il provider nativo `ollama_chat/` (senza suffisso /v1) per disabilitare il thinking implicito
-        # (`think=False`, che saturerebbe `max_tokens`), limitare `num_ctx=2048` per contenere la KV-cache
-        # e forzare `num_gpu=0` su schede < 8 GB per prevenire errori `GGML_ASSERT` nello split CPU/GPU.
-        ollama_host = (resolved_api_base or "http://127.0.0.1:11434").removesuffix("/v1").rstrip("/")
-        ollama_kwargs: dict[str, Any] = {"think": False, "num_ctx": 2048}
-        if torch.cuda.is_available():
-            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-            if vram_gb < 8.0 and not _is_compact_hf_model(clean_ckpt):
-                ollama_kwargs["num_gpu"] = 0
-        lm = dspy.LM(
-            model=f"ollama_chat/{clean_ckpt}",
-            api_base=ollama_host,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            cache=cache,
-            **ollama_kwargs,
-        )
-    elif resolved_backend == "openai_compatible":
-        token = api_key or os.getenv("RAG_API_KEY") or os.getenv("OPENAI_API_KEY") or "EMPTY"
-        base_url = resolved_api_base or "http://localhost:8001/v1"
-        lm = dspy.LM(
-            model=f"openai/{clean_ckpt}",
-            api_base=base_url,
-            api_key=token,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            cache=cache,
-        )
-    elif resolved_backend == "hf_api":
-        token = api_key or os.getenv("HF_TOKEN")
-        lm = dspy.LM(
-            model=f"huggingface/{clean_ckpt}",
-            api_key=token,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            cache=cache,
-        )
-    else:
-        raise ValueError(
-            f"Backend '{backend}' non supportato. Valori ammessi: 'auto', 'hf_api', 'local', 'openai_compatible'."
-        )
+        if resolved_backend == "local":
+            lm: dspy.BaseLM = HuggingFaceLocalLM(
+                model_id=clean_ckpt,
+                device=device,
+                load_in_4bit=load_in_4bit,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                cache=cache,
+            )
+        elif resolved_backend == "ollama":
+            # Usa il provider nativo `ollama_chat/` (senza suffisso /v1) per disabilitare il thinking implicito
+            # (`think=False`, che saturerebbe `max_tokens`), limitare `num_ctx=2048` per contenere la KV-cache
+            # e forzare `num_gpu=0` su schede < 8 GB per prevenire errori `GGML_ASSERT` nello split CPU/GPU.
+            ollama_host = (resolved_api_base or "http://127.0.0.1:11434").removesuffix("/v1").rstrip("/")
+            ollama_kwargs: dict[str, Any] = {"think": False, "num_ctx": 2048}
+            if torch.cuda.is_available():
+                vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+                if vram_gb < 8.0 and not _is_compact_hf_model(clean_ckpt):
+                    ollama_kwargs["num_gpu"] = 0
+            lm = dspy.LM(
+                model=f"ollama_chat/{clean_ckpt}",
+                api_base=ollama_host,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                cache=cache,
+                **ollama_kwargs,
+            )
+        elif resolved_backend == "openai_compatible":
+            token = api_key or os.getenv("RAG_API_KEY") or os.getenv("OPENAI_API_KEY") or "EMPTY"
+            base_url = resolved_api_base or "http://localhost:8001/v1"
+            lm = dspy.LM(
+                model=f"openai/{clean_ckpt}",
+                api_base=base_url,
+                api_key=token,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                cache=cache,
+            )
+        elif resolved_backend == "hf_api":
+            token = api_key or os.getenv("HF_TOKEN")
+            lm = dspy.LM(
+                model=f"huggingface/{clean_ckpt}",
+                api_key=token,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                cache=cache,
+            )
+        else:
+            raise ValueError(
+                f"Backend '{backend}' non supportato. Valori ammessi: 'auto', 'hf_api', 'local', 'openai_compatible'."
+            )
 
-    _LM_INSTANCES[cache_key] = lm
-    if len(_LM_INSTANCES) > 4:
-        _LM_INSTANCES.popitem(last=False)
-    return lm
+        _LM_INSTANCES[cache_key] = lm
+        if len(_LM_INSTANCES) > 4:
+            _LM_INSTANCES.popitem(last=False)
+        return lm

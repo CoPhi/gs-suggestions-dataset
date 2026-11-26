@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import re
+import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
@@ -1117,6 +1120,45 @@ def _resolve_case_gap_args(
     return max(1, int(case.gap_length_dots or 1)), int(case.char_tolerance_hint or 0)
 
 
+def _is_transient_llm_error(exc: BaseException) -> bool:
+    """
+    Riconosce errori transitori di rate-limit, gateway o rete idonei al retry con backoff,
+    escludendo esplicitamente errori permanenti di autenticazione o permessi insufficienti.
+    """
+    msg = str(exc).lower()
+    if any(
+        auth_marker in msg
+        for auth_marker in (
+            "401",
+            "403",
+            "unauthorized",
+            "invalid credentials",
+            "sufficient permissions",
+        )
+    ):
+        return False
+    return any(
+        marker in msg
+        for marker in (
+            "429",
+            "too many requests",
+            "rate limit",
+            "ratelimit",
+            "502",
+            "503",
+            "504",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+            "temporarily unavailable",
+            "timeout",
+            "timed out",
+            "connection reset",
+            "connection aborted",
+        )
+    )
+
+
 def _run_case_for_mode(
     case: RagTestCase,
     checkpoint: str,
@@ -1131,113 +1173,129 @@ def _run_case_for_mode(
     allow_local_fallback: bool | None,
     K: int,
     run_signature: dict[str, Any],
+    max_transient_retries: int = 0,
+    retry_base_delay: float = 5.0,
 ) -> dict[str, Any]:
     """Esegue una singola predizione RAG/No-RAG su un `RagTestCase` restituendo il record serializzabile."""
     n_chars, char_tol = _resolve_case_gap_args(case, gap_len_mode)
     is_rag = mode_name != "no_rag"
+    kwargs: dict[str, Any] = {
+        "text": case.x,
+        "checkpoint": checkpoint,
+        "lm": lm,
+        "backend": backend,
+        "retriever": retriever if is_rag else None,
+        "use_default_retriever": bool(is_rag and (retriever is not None or top_k_passages > 0)),
+        "top_k_passages": top_k_passages if is_rag else 0,
+        "compiled_program_path": compiled_program_path if mode_name == "with_rag_compiled" else None,
+        "n_chars": n_chars,
+        "char_tolerance": char_tol,
+        "K": K,
+        "exclude_query_overlap": True,
+        "return_details": True,
+        "allow_local_fallback": allow_local_fallback,
+    }
+    if use_tlg_categories and case.text_categories:
+        kwargs["text_categories"] = case.text_categories
+
     t0 = time.perf_counter()
-    try:
-        kwargs: dict[str, Any] = {
-            "text": case.x,
-            "checkpoint": checkpoint,
-            "lm": lm,
-            "backend": backend,
-            "retriever": retriever if is_rag else None,
-            "use_default_retriever": bool(is_rag and (retriever is not None or top_k_passages > 0)),
-            "top_k_passages": top_k_passages if is_rag else 0,
-            "compiled_program_path": compiled_program_path if mode_name == "with_rag_compiled" else None,
-            "n_chars": n_chars,
-            "char_tolerance": char_tol,
-            "K": K,
-            "exclude_query_overlap": True,
-            "return_details": True,
-            "allow_local_fallback": allow_local_fallback,
-        }
-        if use_tlg_categories and case.text_categories:
-            kwargs["text_categories"] = case.text_categories
+    last_exc: Exception | None = None
+    for attempt in range(max(0, int(max_transient_retries)) + 1):
+        t0 = time.perf_counter()
+        try:
+            out = fill_mask_rag(**kwargs)
+            if isinstance(out, tuple) and len(out) == 2:
+                preds_raw, details = out
+            else:
+                preds_raw, details = out, {}
 
-        out = fill_mask_rag(**kwargs)
-        if isinstance(out, tuple) and len(out) == 2:
-            preds_raw, details = out
-        else:
-            preds_raw, details = out, {}
+            preds_list = [str(c) for c, _ in (preds_raw or [])]
+            scores_list = [round(float(s), 6) for _, s in (preds_raw or [])]
+            w_pref = str(details.get("word_prefix") or "")
+            w_suff = str(details.get("word_suffix") or "")
+            retrieved_passages = list(details.get("retrieved_passages") or [])
 
-        preds_list = [str(c) for c, _ in (preds_raw or [])]
-        scores_list = [round(float(s), 6) for _, s in (preds_raw or [])]
-        w_pref = str(details.get("word_prefix") or "")
-        w_suff = str(details.get("word_suffix") or "")
-        retrieved_passages = list(details.get("retrieved_passages") or [])
+            # Verifica copertura lessicale del gold nell'indice RAG (solo se retriever disponibile)
+            gold_atts: list[dict[str, Any]] = []
+            if retriever is not None and case.y:
+                gold_atts = resolve_candidate_attestations(
+                    supplement=_strict_norm(case.y[0]),
+                    word_prefix=w_pref,
+                    word_suffix=w_suff,
+                    retrieved_passages=retrieved_passages,
+                    retriever=retriever,
+                    max_attestations=3,
+                )
 
-        # Verifica copertura lessicale del gold nell'indice RAG (solo se retriever disponibile)
-        gold_atts: list[dict[str, Any]] = []
-        if retriever is not None and case.y:
-            gold_atts = resolve_candidate_attestations(
-                supplement=_strict_norm(case.y[0]),
-                word_prefix=w_pref,
-                word_suffix=w_suff,
-                retrieved_passages=retrieved_passages,
-                retriever=retriever,
-                max_attestations=3,
-            )
+            cand_atts_map = details.get("candidate_attestations") or {}
+            top1_atts = cand_atts_map.get(preds_list[0], []) if preds_list else []
 
-        cand_atts_map = details.get("candidate_attestations") or {}
-        top1_atts = cand_atts_map.get(preds_list[0], []) if preds_list else []
+            return {
+                "case_id": case.case_id,
+                "mode": mode_name,
+                "checkpoint": checkpoint,
+                "difficulty": case.difficulty,
+                "papyrus": case.papyrus,
+                "policy": case.gap_type,
+                "is_multi_word": case.is_multi_word,
+                "gap_length_dots": case.gap_length_dots,
+                "gap_length_gold": case.gap_length_gold,
+                "motivation_tags": list(case.motivation_tags),
+                "gold_targets": list(case.y),
+                "alternatives": list(case.alternatives),
+                "preds": preds_list,
+                "scores": scores_list,
+                "effective_backend": details.get("effective_backend", backend),
+                "effective_model": details.get("effective_model", checkpoint),
+                "fallback_triggered": bool(details.get("fallback_triggered", False)),
+                "latency_ms": float(details.get("latency_ms", round((time.perf_counter() - t0) * 1000.0, 2))),
+                "gold_attested_in_corpus": bool(gold_atts),
+                "gold_attestations": gold_atts,
+                "top1_attestations": top1_atts,
+                "philological_reasoning": str(details.get("philological_reasoning") or ""),
+                "retrieved_passages": retrieved_passages,
+                "error": None,
+                "run_signature": run_signature,
+            }
+        except Exception as exc:
+            last_exc = exc
+            if attempt < max(0, int(max_transient_retries)) and _is_transient_llm_error(exc):
+                # Backoff esponenziale con jitter per assorbire rate-limit 429/503 durante il fan-out parallelo
+                jitter = random.uniform(0.0, 1.5) if retry_base_delay > 0 else 0.0
+                delay = (retry_base_delay * (2**attempt)) + jitter
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            break
 
-        return {
-            "case_id": case.case_id,
-            "mode": mode_name,
-            "checkpoint": checkpoint,
-            "difficulty": case.difficulty,
-            "papyrus": case.papyrus,
-            "policy": case.gap_type,
-            "is_multi_word": case.is_multi_word,
-            "gap_length_dots": case.gap_length_dots,
-            "gap_length_gold": case.gap_length_gold,
-            "motivation_tags": list(case.motivation_tags),
-            "gold_targets": list(case.y),
-            "alternatives": list(case.alternatives),
-            "preds": preds_list,
-            "scores": scores_list,
-            "effective_backend": details.get("effective_backend", backend),
-            "effective_model": details.get("effective_model", checkpoint),
-            "fallback_triggered": bool(details.get("fallback_triggered", False)),
-            "latency_ms": float(details.get("latency_ms", round((time.perf_counter() - t0) * 1000.0, 2))),
-            "gold_attested_in_corpus": bool(gold_atts),
-            "gold_attestations": gold_atts,
-            "top1_attestations": top1_atts,
-            "philological_reasoning": str(details.get("philological_reasoning") or ""),
-            "retrieved_passages": retrieved_passages,
-            "error": None,
-            "run_signature": run_signature,
-        }
-    except Exception as exc:
-        return {
-            "case_id": case.case_id,
-            "mode": mode_name,
-            "checkpoint": checkpoint,
-            "difficulty": case.difficulty,
-            "papyrus": case.papyrus,
-            "policy": case.gap_type,
-            "is_multi_word": case.is_multi_word,
-            "gap_length_dots": case.gap_length_dots,
-            "gap_length_gold": case.gap_length_gold,
-            "motivation_tags": list(case.motivation_tags),
-            "gold_targets": list(case.y),
-            "alternatives": list(case.alternatives),
-            "preds": [],
-            "scores": [],
-            "effective_backend": backend,
-            "effective_model": checkpoint,
-            "fallback_triggered": False,
-            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "gold_attested_in_corpus": False,
-            "gold_attestations": [],
-            "top1_attestations": [],
-            "philological_reasoning": "",
-            "retrieved_passages": [],
-            "error": f"{type(exc).__name__}: {exc}",
-            "run_signature": run_signature,
-        }
+    exc_msg = f"{type(last_exc).__name__}: {last_exc}" if last_exc is not None else "UnknownError"
+    return {
+        "case_id": case.case_id,
+        "mode": mode_name,
+        "checkpoint": checkpoint,
+        "difficulty": case.difficulty,
+        "papyrus": case.papyrus,
+        "policy": case.gap_type,
+        "is_multi_word": case.is_multi_word,
+        "gap_length_dots": case.gap_length_dots,
+        "gap_length_gold": case.gap_length_gold,
+        "motivation_tags": list(case.motivation_tags),
+        "gold_targets": list(case.y),
+        "alternatives": list(case.alternatives),
+        "preds": [],
+        "scores": [],
+        "effective_backend": backend,
+        "effective_model": checkpoint,
+        "fallback_triggered": False,
+        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "gold_attested_in_corpus": False,
+        "gold_attestations": [],
+        "top1_attestations": [],
+        "philological_reasoning": "",
+        "retrieved_passages": [],
+        "error": exc_msg,
+        "run_signature": run_signature,
+    }
 
 
 def _aggregate_mode_stratifications(
@@ -1308,11 +1366,28 @@ def evaluate_model_on_rag_test_cases(
     K: int = 20,
     checkpoint_dir: str | Path | None = None,
     resume: bool = True,
+    workers: int = 1,
+    max_transient_retries: int | None = None,
+    retry_base_delay: float = 5.0,
 ) -> dict[str, Any]:
     """
     Valuta un singolo modello su `RagTestCase` confrontando `no_rag` vs `with_rag`
     (e opzionalmente `with_rag_compiled`), con checkpointing JSONL incrementale.
+    Supporta esecuzione parallela tramite thread pool per modelli LLM remoti.
     """
+    is_local_model = is_bert_checkpoint(checkpoint) or backend == "local"
+    requested_workers = max(1, int(workers))
+    # I modelli locali/BERT condividono GPU/VRAM in-process: forziamo 1 worker per evitare contesa
+    effective_workers = 1 if is_local_model else requested_workers
+    if requested_workers > 1 and effective_workers == 1:
+        print(f"[{checkpoint}] workers forzato a 1 per modello locale/BERT")
+
+    eff_retries = (
+        (0 if is_local_model else 2)
+        if max_transient_retries is None
+        else max(0, int(max_transient_retries))
+    )
+
     modes: list[tuple[str, str | Path | None]] = [
         ("no_rag", None),
         ("with_rag", None),
@@ -1343,36 +1418,100 @@ def evaluate_model_on_rag_test_cases(
             else {}
         )
 
-        mode_records: list[dict[str, Any]] = []
-        for idx, case in enumerate(cases, 1):
-            if case.case_id in cached:
-                mode_records.append(cached[case.case_id])
-                continue
-            rec = _run_case_for_mode(
-                case=case,
-                checkpoint=checkpoint,
-                mode_name=mode_name,
-                lm=lm,
-                backend=backend,
-                retriever=retriever,
-                top_k_passages=top_k_passages,
-                compiled_program_path=comp_path,
-                gap_len_mode=gap_len_mode,
-                use_tlg_categories=use_tlg_categories,
-                allow_local_fallback=allow_local_fallback,
-                K=K,
-                run_signature=run_sig,
-            )
-            mode_records.append(rec)
-            if ckpt_path is not None and not rec.get("error"):
-                _append_checkpoint_record(ckpt_path, rec)
-            if idx % 25 == 0 or idx == len(cases):
-                print(
-                    f"[{checkpoint} | {mode_name}] {idx}/{len(cases)} casi completati"
-                    + (f" (cache hit: {len(cached)})" if cached else "")
-                )
+        results_by_id: dict[str, dict[str, Any]] = {
+            case.case_id: cached[case.case_id]
+            for case in cases
+            if case.case_id in cached
+        }
+        pending_cases = [case for case in cases if case.case_id not in results_by_id]
 
-        records_by_mode[mode_name] = mode_records
+        if not pending_cases:
+            print(
+                f"[{checkpoint} | {mode_name}] {len(cases)}/{len(cases)} casi completati "
+                f"(cache hit: {len(cached)})"
+            )
+        elif effective_workers <= 1 or len(pending_cases) <= 1:
+            for case in pending_cases:
+                rec = _run_case_for_mode(
+                    case=case,
+                    checkpoint=checkpoint,
+                    mode_name=mode_name,
+                    lm=lm,
+                    backend=backend,
+                    retriever=retriever,
+                    top_k_passages=top_k_passages,
+                    compiled_program_path=comp_path,
+                    gap_len_mode=gap_len_mode,
+                    use_tlg_categories=use_tlg_categories,
+                    allow_local_fallback=allow_local_fallback,
+                    K=K,
+                    run_signature=run_sig,
+                    max_transient_retries=eff_retries,
+                    retry_base_delay=retry_base_delay,
+                )
+                results_by_id[case.case_id] = rec
+                if ckpt_path is not None and not rec.get("error"):
+                    _append_checkpoint_record(ckpt_path, rec)
+                done_total = len(results_by_id)
+                if done_total % 25 == 0 or done_total == len(cases):
+                    print(
+                        f"[{checkpoint} | {mode_name}] {done_total}/{len(cases)} casi completati"
+                        + (f" (cache hit: {len(cached)})" if cached else "")
+                    )
+        else:
+            ckpt_lock = threading.Lock()
+            t_mode_start = time.perf_counter()
+            new_done = 0
+            new_errors = 0
+            print(
+                f"[{checkpoint} | {mode_name}] avvio {len(pending_cases)} casi "
+                f"con workers={effective_workers} (cache hit: {len(cached)})"
+            )
+            with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+                future_to_case = {
+                    executor.submit(
+                        _run_case_for_mode,
+                        case=case,
+                        checkpoint=checkpoint,
+                        mode_name=mode_name,
+                        lm=lm,
+                        backend=backend,
+                        retriever=retriever,
+                        top_k_passages=top_k_passages,
+                        compiled_program_path=comp_path,
+                        gap_len_mode=gap_len_mode,
+                        use_tlg_categories=use_tlg_categories,
+                        allow_local_fallback=allow_local_fallback,
+                        K=K,
+                        run_signature=run_sig,
+                        max_transient_retries=eff_retries,
+                        retry_base_delay=retry_base_delay,
+                    ): case
+                    for case in pending_cases
+                }
+                for fut in as_completed(future_to_case):
+                    case = future_to_case[fut]
+                    rec = fut.result()
+                    with ckpt_lock:
+                        results_by_id[case.case_id] = rec
+                        new_done += 1
+                        if rec.get("error"):
+                            new_errors += 1
+                        elif ckpt_path is not None:
+                            _append_checkpoint_record(ckpt_path, rec)
+                        done_total = len(results_by_id)
+                        if done_total % 25 == 0 or done_total == len(cases):
+                            elapsed = max(1e-6, time.perf_counter() - t_mode_start)
+                            remaining = max(0, len(pending_cases) - new_done)
+                            eta_s = (elapsed / new_done) * remaining
+                            print(
+                                f"[{checkpoint} | {mode_name}] {done_total}/{len(cases)} casi completati "
+                                f"(workers={effective_workers}, cache hit: {len(cached)}, "
+                                f"errori: {new_errors}, ETA: {eta_s / 60.0:.1f}m)"
+                            )
+
+        # Ricostruisce i record nell'ordine deterministico originale di `cases`
+        records_by_mode[mode_name] = [results_by_id[case.case_id] for case in cases]
 
     # Determina i casi attestati nel corpus usando i record `with_rag`
     attested_ids = {
@@ -1508,6 +1647,8 @@ def evaluate_models_on_rag_test_dataset(
     resume: bool = True,
     K: int = 20,
     audit_only: bool = False,
+    workers: int = 1,
+    skip_compiled: bool = False,
 ) -> dict[str, Any]:
     """
     Orchestra audit, campionamento riproducibile da 250 casi e valutazione multi-modello
@@ -1568,13 +1709,14 @@ def evaluate_models_on_rag_test_dataset(
             backend=backend,
             retriever=active_retriever,
             top_k_passages=top_k_passages,
-            compiled_program_path=parsed_compiled.get(ckpt_clean),
+            compiled_program_path=None if skip_compiled else parsed_compiled.get(ckpt_clean),
             gap_len_mode=gap_len_mode,
             use_tlg_categories=use_tlg_categories,
             allow_local_fallback=eff_fallback,
             K=K,
             checkpoint_dir=checkpoint_dir,
             resume=resume,
+            workers=workers,
         )
         model_results[ckpt_clean] = model_res
 
@@ -1585,6 +1727,8 @@ def evaluate_models_on_rag_test_dataset(
         "gap_len_mode": gap_len_mode,
         "use_tlg_categories": use_tlg_categories,
         "allow_local_fallback": allow_local_fallback,
+        "workers": max(1, int(workers)),
+        "skip_compiled": bool(skip_compiled),
         "subset_manifest_path": str(manifest_path) if manifest_path else None,
         "subset_summary": subset_summary,
         "audit": audit_report,
@@ -1947,6 +2091,17 @@ def main() -> None:
         action="store_true",
         help="Ignora eventuali checkpoint JSONL esistenti e riesegue tutti i casi da zero",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Numero di worker paralleli per i modelli LLM remoti su --rag-test-csv (forzato a 1 per modelli BERT/locali; default: 1)",
+    )
+    parser.add_argument(
+        "--skip-compiled",
+        action="store_true",
+        help="Salta temporaneamente la valutazione della modalità with_rag_compiled anche se --compiled-map è configurato",
+    )
     args = parser.parse_args()
 
     if args.rag_test_csv:
@@ -1976,6 +2131,8 @@ def main() -> None:
             checkpoint_dir=args.checkpoint_dir or None,
             resume=not args.no_resume,
             audit_only=args.audit_only,
+            workers=max(1, args.workers),
+            skip_compiled=args.skip_compiled,
         )
         if args.audit_only:
             return

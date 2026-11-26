@@ -1103,6 +1103,8 @@ class GreekHybridRetriever:
         self.enable_dense = enable_dense
         self.embedder_checkpoint = embedder_checkpoint
         self.embedder_batch_size = max(1, int(embedder_batch_size))
+        # Serializza la mutazione di `dspy_embeddings.k` e il forward PyTorch/tokenizer durante l'esecuzione multi-thread
+        self._dense_lock = threading.Lock()
 
         self.lexical_index = (
             lexical_index
@@ -1210,8 +1212,15 @@ class GreekHybridRetriever:
 
         # 2. Ranking Semantico Denso tramite dspy.Embeddings
         if self.enable_dense and self.dspy_embeddings is not None and self.semantic_weight > 0:
-            self.dspy_embeddings.k = candidate_pool_size
-            dense_pred = self.dspy_embeddings(query_norm or enriched_query)
+            # Protegge la mutazione di `dspy_embeddings.k` e il forward PyTorch/tokenizer in esecuzione multi-thread
+            dense_lock = getattr(self, "_dense_lock", None)
+            if dense_lock is not None:
+                with dense_lock:
+                    self.dspy_embeddings.k = candidate_pool_size
+                    dense_pred = self.dspy_embeddings(query_norm or enriched_query)
+            else:
+                self.dspy_embeddings.k = candidate_pool_size
+                dense_pred = self.dspy_embeddings(query_norm or enriched_query)
             for rank_idx, doc_idx in enumerate(dense_pred.indices):
                 rrf_scores[int(doc_idx)] += self.semantic_weight / (self.rrf_k + rank_idx + 1)
 
