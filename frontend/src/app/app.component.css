@@ -12,7 +12,7 @@
     min-height: 100vh;
     min-height: 100dvh;
     overflow-x: clip;
-    --conversation-header-height: 49px;
+    --conversation-header-height: 0px;
 }
 
 .initial-screen-layout {
@@ -30,7 +30,7 @@
 
 .conversation-container {
     width: 100%;
-    max-width: 860px;
+    max-width: 1200px;
 }
 
 .app-main-title {
@@ -39,24 +39,38 @@
     letter-spacing: -0.03em;
 }
 
-.conversation-header {
-    position: sticky;
-    top: 0;
-    z-index: 1020;
-    height: var(--conversation-header-height);
-    display: flex;
-    align-items: center;
-    background-color: rgba(249, 249, 249, 0.94);
-    backdrop-filter: blur(6px);
+.conversation-sidebar-fab {
+    position: fixed;
+    top: 0.6rem;
+    left: 0.75rem;
+    z-index: 1030;
+}
+
+/* Garantisce margine sinistro su tablet/desktop medi per evitare sovrapposizioni tra toggle sidebar e collapse del turno */
+@media (min-width: 768px) and (max-width: 1319.98px) {
+    .conversation-screen-layout.sidebar-closed .conversation-stream,
+    .conversation-screen-layout.sidebar-closed .bottom-prompt-dock {
+        padding-left: 3.25rem !important;
+    }
+}
+
+@media (max-width: 767.98px) {
+    .conversation-sidebar-fab {
+        position: sticky;
+        top: 0;
+        align-self: flex-start;
+        padding: 0.35rem 0.75rem 0;
+        z-index: 1025;
+    }
 }
 
 .bottom-prompt-dock {
     position: sticky;
     bottom: 0;
     z-index: 1020;
-    background: linear-gradient(180deg, rgba(249, 249, 249, 0) 0%, #f9f9f9 20%);
-    padding-top: 0.75rem;
-    padding-bottom: 0.35rem;
+    background: linear-gradient(180deg, rgba(249, 249, 249, 0) 0%, #f9f9f9 24%);
+    padding-top: 0.45rem;
+    padding-bottom: 0.45rem;
 }
 
 /* Eleva il contesto di impilamento della dock quando ospita la modale del manuale */
@@ -184,18 +198,31 @@
 }
 
 .conversation-turn {
-    scroll-margin-top: calc(var(--conversation-header-height, 49px) + 12px);
+    scroll-margin-top: 12px;
+    --rag-panel-sticky-top: 108px;
     outline: none;
 }
 
-.turn-identifier-bar {
-    font-size: 0.75rem;
+.turn-lacuna-text {
+    font-size: 1.02rem;
+    line-height: 1.42;
+    word-break: break-word;
 }
 
-.turn-lacuna-text {
-    font-size: 1.12rem;
-    line-height: 1.55;
-    word-break: break-word;
+.turn-excerpt-ellipsis {
+    color: #94a3b8;
+    font-weight: 600;
+    user-select: none;
+}
+
+.turn-text-expand-btn {
+    font-size: 0.78rem;
+    text-decoration: none;
+    color: #0d6efd;
+}
+
+.turn-text-expand-btn:hover {
+    text-decoration: underline;
 }
 
 .turn-sticky-header {
@@ -204,28 +231,29 @@
 
 .turn-sticky-header.is-sticky {
     position: sticky;
-    top: var(--conversation-header-height, 49px);
+    top: 0;
     z-index: 1010;
     background-color: rgba(249, 249, 249, 0.96);
     backdrop-filter: blur(6px);
     border-bottom: 1px solid #e2e8f0;
 }
 
-.turn-sticky-header.is-sticky .turn-lacuna-text {
-    max-height: 110px;
+.turn-sticky-header.is-sticky .turn-lacuna-text.is-expanded {
+    max-height: 140px;
     overflow-y: auto;
     scrollbar-width: thin;
 }
 
 .turn-header,
-.turn-header-models {
+.turn-header-models,
+.turn-header-toolbar {
     min-width: 0;
     max-width: 100%;
 }
 
 .turn-body-content {
     padding-left: calc(28px + 0.5rem);
-    scroll-margin-top: calc(var(--conversation-header-height, 49px) + 140px);
+    scroll-margin-top: 112px;
     outline: none;
 }
 

@@ -548,8 +548,9 @@ describe('AppComponent', () => {
 
     const compiled = fixture.nativeElement as HTMLElement;
     const turn1Header = compiled.querySelectorAll('.turn-sticky-header')[0] as HTMLElement;
-    expect(turn1Header.querySelector('.turn-number-badge')?.textContent?.trim()).toBe('Turno #1');
-    expect(turn1Header.querySelector('.turn-timestamp')?.textContent?.trim()).toBeTruthy();
+    const turn1Badge = turn1Header.querySelector('.turn-number-badge') as HTMLElement;
+    expect(turn1Badge.textContent?.trim()).toBe('Turno #1');
+    expect(turn1Badge.getAttribute('title')).toContain('Creato il ');
     // Modello visibile nella sezione sticky, assente dal footer di app-suggests-box
     expect(turn1Header.querySelector('.turn-header-models .model-origin-badge')?.textContent).toContain('Qwen2.5-72B-Instruct');
     expect(compiled.querySelectorAll('.conversation-turn')[0].querySelector('app-suggests-box .model-origin-badge')).toBeNull();
@@ -832,10 +833,10 @@ describe('AppComponent', () => {
     fixture.detectChanges();
 
     const compiled = fixture.nativeElement as HTMLElement;
-    // Il pulsante grigio "Nuova conversazione" nell'header conversazione non deve più esistere
-    expect(compiled.querySelector('.conversation-header .new-conversation-btn')).toBeNull();
-    // Con sidebar chiusa il pulsante toggle è presente nell'header, privo di bordi e senza la scritta "Storico"
-    const headerToggleBtn = compiled.querySelector('.conversation-header .sidebar-toggle-btn') as HTMLButtonElement;
+    // La fascia superiore dedicata con titolo "Generatore di Suggerimenti" è rimossa in conversazione
+    expect(compiled.querySelector('.conversation-header')).toBeNull();
+    // Con sidebar chiusa il pulsante toggle è presente nel controllo discreto .conversation-sidebar-fab, privo di bordi e senza testo
+    const headerToggleBtn = compiled.querySelector('.conversation-sidebar-fab .sidebar-toggle-btn') as HTMLButtonElement;
     expect(headerToggleBtn).not.toBeNull();
     expect(headerToggleBtn.textContent?.trim()).toBe('');
     expect(window.getComputedStyle(headerToggleBtn).borderTopWidth).toBe('0px');
@@ -844,7 +845,7 @@ describe('AppComponent', () => {
     headerToggleBtn.click();
     fixture.detectChanges();
 
-    expect(compiled.querySelector('.conversation-header .sidebar-toggle-btn')).toBeNull();
+    expect(compiled.querySelector('.conversation-sidebar-fab')).toBeNull();
     const toolbar = compiled.querySelector('.sidebar-toolbar') as HTMLElement;
     expect(toolbar).not.toBeNull();
     expect(toolbar.textContent).not.toContain('Storico chat');
@@ -1118,4 +1119,56 @@ describe('AppComponent', () => {
     expect(turnEl).not.toBeNull();
     expect(document.activeElement).toBe(turnEl);
   }));
+
+  it('should show centered lacuna excerpt with left/right ellipses and allow expanding full passage in sticky header', () => {
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    const api = TestBed.inject(ApiService);
+
+    app.models.set([
+      { _id: 'm1', CHECKPOINT: 'Qwen/Qwen2.5-72B-Instruct', BACKEND: 'auto', TOP_K_PASSAGES: 5, TYPE: 'RAG' }
+    ]);
+    spyOn(api, 'generateSuggestion').and.returnValue(
+      of([{ sentence: 'τειχεσιβλῆτα', token_str: 'βλῆτα', score: 0.94, tlg_attested: true }])
+    );
+
+    // Su schermata iniziale la PromptBox non è in modalità compatta
+    fixture.detectChanges();
+    expect(app.promptBox()?.compactMode()).toBeFalse();
+
+    const longPassage =
+      'πρῶτον μὲν οὖν ἄξιον ἐξετάσαι περὶ τῆς φύσεως καὶ τῆς ἀρχῆς τῶν λόγων ' +
+      'οὓς ἔλεγεν [....] τοῖς μαθηταῖς ἐν τῇ διατριβῇ περὶ δικαιοσύνης καὶ σωφροσύνης τελείως τῶν πολιτῶν';
+
+    app.generateSuggestions({
+      text: longPassage,
+      modelID: 'm1',
+      num_tokens: 1,
+      num_predictions: 5
+    });
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    // In modalità conversazione la PromptBox passa automaticamente a compactMode=true
+    expect(app.promptBox()?.compactMode()).toBeTrue();
+
+    const lacunaEl = compiled.querySelector('.turn-lacuna-text') as HTMLElement;
+    expect(lacunaEl.textContent).toContain('[....]');
+    expect(lacunaEl.querySelectorAll('.turn-excerpt-ellipsis').length).toBe(2);
+    expect(lacunaEl.textContent).not.toContain('πρῶτον');
+    expect(lacunaEl.textContent).not.toContain('πολιτῶν');
+
+    const expandBtn = compiled.querySelector('.turn-text-expand-btn') as HTMLButtonElement;
+    expect(expandBtn).toBeTruthy();
+    expect(expandBtn.textContent?.trim()).toBe('Mostra tutto');
+
+    expandBtn.click();
+    fixture.detectChanges();
+
+    expect(lacunaEl.classList.contains('is-expanded')).toBeTrue();
+    expect(lacunaEl.querySelectorAll('.turn-excerpt-ellipsis').length).toBe(0);
+    expect(lacunaEl.textContent).toContain('πρῶτον');
+    expect(lacunaEl.textContent).toContain('πολιτῶν');
+    expect(expandBtn.textContent?.trim()).toBe('Riduci');
+  });
 });

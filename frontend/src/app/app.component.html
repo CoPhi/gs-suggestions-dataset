@@ -117,7 +117,8 @@
 
     <div class="app-shell flex-grow-1 min-w-0 d-flex flex-column align-items-center min-vh-100 bg-light-modern"
         [class.initial-screen-layout]="conversationTurns().length === 0"
-        [class.conversation-screen-layout]="conversationTurns().length > 0">
+        [class.conversation-screen-layout]="conversationTurns().length > 0"
+        [class.sidebar-closed]="!isSidebarOpen()">
 
         @if (conversationTurns().length === 0) {
         <div class="initial-top-bar w-100 px-3 py-2 d-flex align-items-center">
@@ -132,30 +133,24 @@
         }
 
         @if (conversationTurns().length > 0) {
-        <!-- Header compatto conversazionale -->
-        <header class="conversation-header w-100 border-bottom px-3">
-            <div
-                class="conversation-container d-flex justify-content-between align-items-center flex-nowrap gap-2 mx-auto">
-                <div class="d-flex align-items-center gap-2 min-w-0">
-                    @if (!isSidebarOpen()) {
-                    <button type="button" class="btn sidebar-icon-btn flex-shrink-0 sidebar-toggle-btn"
-                        (click)="toggleSidebar()" [attr.aria-expanded]="isSidebarOpen()"
-                        title="Apri lo storico delle conversazioni" aria-label="Apri storico">
-                        <i class="bi bi-layout-sidebar"></i>
-                    </button>
-                    }
-                    <h1 class="h5 mb-0 fw-bold text-dark text-truncate">Generatore di Suggerimenti</h1>
-                </div>
-            </div>
-        </header>
+        <!-- Toggle discreto della sidebar senza fascia top bar dedicata per massimizzare l'area di lettura -->
+        @if (!isSidebarOpen()) {
+        <div class="conversation-sidebar-fab">
+            <button type="button" class="btn sidebar-icon-btn sidebar-toggle-btn" (click)="toggleSidebar()"
+                [attr.aria-expanded]="isSidebarOpen()" title="Apri lo storico delle conversazioni"
+                aria-label="Apri storico">
+                <i class="bi bi-layout-sidebar"></i>
+            </button>
+        </div>
+        }
 
         <!-- Cronologia multi-turno -->
-        <main class="conversation-stream flex-grow-1 w-100 px-3 py-4">
-            <div class="conversation-container mx-auto d-flex flex-column gap-4">
+        <main class="conversation-stream flex-grow-1 w-100 px-3 py-2 py-sm-3">
+            <div class="conversation-container mx-auto d-flex flex-column gap-3">
                 @for (turn of conversationTurns(); track turn.turnId) {
                 <section class="conversation-turn" [attr.data-turn-id]="turn.turnId"
                     [class.is-collapsed]="!!turn.isCollapsed" tabindex="-1">
-                    <!-- Intestazione del turno: sticky sotto la top bar quando i suggerimenti sono pronti ed espansi -->
+                    <!-- Intestazione compatta a 2 righe: sticky in cima quando i suggerimenti sono pronti ed espansi -->
                     <div class="turn-sticky-header d-flex align-items-start gap-2 py-2"
                         [class.is-sticky]="hasTurnGeneratedSuggestions(turn)">
                         <!-- Pulsante collapse/expand agganciato sul lato sinistro del turno -->
@@ -169,42 +164,54 @@
                         </button>
 
                         <div class="d-flex flex-column flex-grow-1 min-w-0 turn-header">
-                            <div class="d-flex justify-content-between align-items-start gap-2">
+                            <!-- Riga 1: badge turno + passo lacunoso (o estratto centrato) + azioni -->
+                            <div class="turn-header-primary d-flex justify-content-between align-items-start gap-2">
                                 <div class="flex-grow-1 min-w-0">
-                                    <!-- Task 5: Identificativo turno con numero progressivo, eventuale padre e data/ora -->
-                                    <div class="d-flex align-items-center flex-wrap gap-2 mb-1 turn-identifier-bar">
+                                    @let lacunaExcerpt = getTurnLacunaExcerpt(turn);
+                                    @let textExpanded = isTurnTextExpanded(turn.turnId);
+                                    @let displayText = textExpanded || !lacunaExcerpt.isTruncated ? turn.normalizedText : lacunaExcerpt.text;
+                                    <div class="turn-lacuna-inline-group d-flex align-items-baseline flex-wrap gap-2">
                                         <span
-                                            class="badge bg-secondary-subtle text-secondary border border-secondary-subtle rounded-pill px-2 py-1 fw-semibold turn-number-badge">
+                                            class="badge bg-secondary-subtle text-secondary border border-secondary-subtle rounded-pill px-2 py-1 fw-semibold flex-shrink-0 turn-number-badge"
+                                            [attr.title]="getTurnTooltip(turn)">
                                             Turno #{{ $index + 1 }}
                                         </span>
                                         @if (turn.isRefinement) {
                                         <span
-                                            class="badge bg-primary-subtle text-primary border border-primary-subtle rounded-pill px-2 py-1 turn-refinement-badge">
+                                            class="badge bg-primary-subtle text-primary border border-primary-subtle rounded-pill px-2 py-1 flex-shrink-0 turn-refinement-badge">
                                             <i class="bi bi-arrow-return-right me-1"></i>Raffinamento{{
                                             getParentTurnNumber(turn) ? ' di #' + getParentTurnNumber(turn) : '' }}
                                         </span>
                                         }
-                                        @if (turn.createdAt) {
-                                        <span
-                                            class="small text-muted d-inline-flex align-items-center gap-1 turn-timestamp">
-                                            <i class="bi bi-clock"></i>{{ formatTurnTimestamp(turn.createdAt) }}
-                                        </span>
-                                        }
-                                    </div>
-
-                                    <div class="turn-lacuna-text fw-medium text-dark">
-                                        @for (seg of getTurnTextSegments(turn.normalizedText); track $index) {
-                                        @if (seg.isLacuna) {
-                                        <span class="gap-highlight">{{ seg.text }}</span>
-                                        } @else {
-                                        <span>{{ seg.text }}</span>
-                                        }
-                                        }
+                                        <div class="turn-lacuna-text fw-medium text-dark flex-grow-1 min-w-0"
+                                            [class.is-expanded]="textExpanded">
+                                            @if (!textExpanded && lacunaExcerpt.truncatedLeft) {
+                                            <span class="turn-excerpt-ellipsis" aria-hidden="true">… </span>
+                                            }
+                                            @for (seg of getTurnTextSegments(displayText); track $index) {
+                                            @if (seg.isLacuna) {
+                                            <span class="gap-highlight">{{ seg.text }}</span>
+                                            } @else {
+                                            <span>{{ seg.text }}</span>
+                                            }
+                                            }
+                                            @if (!textExpanded && lacunaExcerpt.truncatedRight) {
+                                            <span class="turn-excerpt-ellipsis" aria-hidden="true"> …</span>
+                                            }
+                                            @if (lacunaExcerpt.isTruncated) {
+                                            <button type="button"
+                                                class="btn btn-link btn-sm p-0 ms-2 align-baseline turn-text-expand-btn"
+                                                (click)="toggleTurnTextExpanded(turn.turnId)"
+                                                [attr.aria-expanded]="textExpanded">
+                                                {{ textExpanded ? 'Riduci' : 'Mostra tutto' }}
+                                            </button>
+                                            }
+                                        </div>
                                     </div>
                                     @if (turn.isRefinement && (turn.appliedHumanFeedback ||
                                     turn.appliedRejectedCandidates.length > 0)) {
                                     <div
-                                        class="d-flex align-items-center flex-wrap gap-2 mt-2 turn-refinement-constraints">
+                                        class="d-flex align-items-center flex-wrap gap-2 mt-1 turn-refinement-constraints">
                                         @if (turn.appliedHumanFeedback) {
                                         <span class="small text-secondary fst-italic turn-applied-feedback">
                                             "{{ turn.appliedHumanFeedback }}"
@@ -219,7 +226,7 @@
                                     </div>
                                     }
                                 </div>
-                                <div class="d-flex align-items-center gap-1 flex-shrink-0">
+                                <div class="turn-header-actions d-flex align-items-center gap-1 flex-shrink-0">
                                     <button type="button"
                                         class="btn btn-sm btn-outline-secondary rounded-pill px-2 py-1 reuse-turn-text-btn"
                                         (click)="reuseTurnText(turn)"
@@ -236,124 +243,125 @@
                                 </div>
                             </div>
 
-                            <!-- Task 1: Modelli usati per la generazione in cima al turno (sezione sticky sotto al testo lacunoso) -->
+                            <!-- Riga 2: modelli consultati a sinistra + controlli del turno a destra -->
                             @if (!turn.isCollapsed && !isTurnWaitingInitialResponse(turn)) {
-                            @if (turn.modelBoxes.length === 1) {
-                            @let singleHeaderBox = turn.modelBoxes[0];
-                            <div class="turn-header-models d-flex align-items-center flex-wrap gap-2 mt-2">
-                                <span
-                                    class="badge bg-dark text-white rounded-pill px-3 py-1 fw-semibold model-origin-badge"
-                                    title="Modello da cui provengono i suggerimenti">
-                                    {{ singleHeaderBox.modelLabel }}
-                                </span>
-                                <span
-                                    class="badge bg-light text-secondary border rounded-pill px-2 py-1 small fw-semibold model-type-origin-badge">
-                                    {{ singleHeaderBox.modelType }}
-                                </span>
-                            </div>
-                            } @else if (turn.modelBoxes.length > 1) {
-                            <div class="turn-header-models mt-2">
-                                <div class="scrollable-models-bar d-flex flex-row flex-nowrap overflow-x-auto align-items-center gap-2 py-1"
-                                    role="tablist" aria-label="Modelli consultati per il confronto">
-                                    @for (box of turn.modelBoxes; track box.modelId) {
-                                    <div class="model-comparison-tab d-inline-flex align-items-center gap-2 rounded-pill px-3 py-1 flex-shrink-0"
-                                        [class.active]="turn.activeModelId === box.modelId"
-                                        [class.pending]="box.pending" role="tab"
-                                        [attr.aria-selected]="turn.activeModelId === box.modelId">
-                                        <button type="button"
-                                            class="btn btn-link p-0 text-decoration-none d-inline-flex align-items-center gap-2 model-tab-select-btn"
-                                            [disabled]="!!box.pending"
-                                            (click)="selectTurnModelTab(turn.turnId, box.modelId)"
-                                            [attr.title]="box.pending ? 'Generazione in corso per ' + box.modelLabel : 'Visualizza suggerimenti di ' + box.modelLabel + (box.latencyMs != null ? ' (' + formatLatency(box.latencyMs) + ')' : '')">
-                                            @if (box.pending) {
-                                            <span
-                                                class="spinner-border spinner-border-sm text-primary model-tab-spinner"
-                                                role="status" aria-hidden="true"></span>
-                                            }
-                                            <span class="fw-semibold model-origin-badge">{{ box.modelLabel }}</span>
-                                            <span
-                                                class="badge bg-light text-secondary border rounded-pill small model-type-origin-badge">{{
-                                                box.modelType }}</span>
-                                            @if (!box.pending) {
-                                            <span class="badge rounded-pill small model-tab-count"
-                                                [class.bg-primary]="turn.activeModelId === box.modelId"
-                                                [class.text-white]="turn.activeModelId === box.modelId"
-                                                [class.bg-secondary-subtle]="turn.activeModelId !== box.modelId"
-                                                [class.text-secondary]="turn.activeModelId !== box.modelId">
-                                                {{ box.suggestions.length }}
-                                            </span>
-                                            }
-                                        </button>
-                                        <button type="button"
-                                            class="btn btn-sm btn-link p-0 text-muted d-inline-flex align-items-center justify-content-center close-btn close-model-tab-btn"
-                                            (click)="closeModelBox(box.modelId, turn.turnId); $event.stopPropagation()"
-                                            [attr.title]="box.pending ? 'Interrompi e rimuovi ' + box.modelLabel : 'Rimuovi ' + box.modelLabel + ' dal confronto'"
-                                            [attr.aria-label]="'Chiudi modello ' + box.modelLabel">
-                                            <i class="bi bi-x-lg" style="font-size: 0.75rem;"></i>
-                                        </button>
-                                    </div>
-                                    }
-                                </div>
-                            </div>
-                            }
-                            }
-
-                            <!-- Controlli del turno spostati nella sezione sticky sotto ai badge/tab dei modelli -->
-                            @if (canShowTurnHeaderControls(turn)) {
-                            @let activeHeaderBox = getActiveTurnBox(turn);
-                            @let headerVisibleCount = getBoxVisibleCount(turn, activeHeaderBox);
-                            @let headerTotalCount = activeHeaderBox?.suggestions?.length || 0;
-                            @let headerHiddenUnattested = getBoxHiddenUnattestedCount(turn, activeHeaderBox);
-                            <div class="turn-header-controls d-flex align-items-center flex-wrap gap-2 mt-2">
-                                <button type="button"
-                                    class="btn btn-sm rounded-pill d-flex align-items-center gap-1 px-2 py-1 hitl-toggle-btn"
-                                    [disabled]="!isBoxRefinementSupported(activeHeaderBox)"
-                                    [class.btn-primary]="isBoxRefinementSupported(activeHeaderBox) && activeRefinementTurnId() === turn.turnId"
-                                    [class.btn-outline-secondary]="!isBoxRefinementSupported(activeHeaderBox) || activeRefinementTurnId() !== turn.turnId"
-                                    (click)="toggleTurnRefinement(turn.turnId)"
-                                    [attr.title]="isBoxRefinementSupported(activeHeaderBox) ? 'Attiva o disattiva la modalità raffinamento (Human-in-the-loop) nella barra in basso' : 'Il raffinamento del prompt è disponibile solo per i modelli LLM'"
-                                    aria-label="Raffina suggerimenti">
-                                    <i class="bi bi-sliders2"></i>
-                                    <span class="small fw-semibold">Raffina</span>
-                                    @if (turn.turnRejectedCandidates.length > 0) {
-                                    <span class="badge bg-danger rounded-pill hitl-rejected-count-badge" style="font-size: 0.65rem;">{{ turn.turnRejectedCandidates.length }}</span>
-                                    }
-                                </button>
-                                @if (hasBoxRagDetails(activeHeaderBox)) {
-                                <button type="button"
-                                    class="btn btn-sm rounded-pill d-flex align-items-center gap-1 px-2 py-1 rag-toggle-btn"
-                                    [class.btn-purple-active]="isTurnRagContextOpen(turn)"
-                                    [class.btn-outline-purple]="!isTurnRagContextOpen(turn)"
-                                    (click)="toggleTurnRagContext(turn.turnId)"
-                                    title="Consulta ragionamento filologico (CoT) e passi paralleli del corpus (RAG)"
-                                    aria-label="Analisi filologica e passi paralleli">
-                                    <i class="bi bi-journal-bookmark-fill"></i>
-                                    <span class="small fw-semibold">CoT</span>
-                                </button>
-                                }
-                                <button type="button"
-                                    class="btn btn-sm rounded-pill d-flex align-items-center gap-1 px-2 py-1 attested-filter-toggle-btn"
-                                    [class.btn-dark]="isTurnOnlyAttested(turn)"
-                                    [class.btn-outline-secondary]="!isTurnOnlyAttested(turn)"
-                                    (click)="toggleTurnOnlyAttested(turn.turnId)"
-                                    [attr.title]="isTurnOnlyAttested(turn) ? 'Modalità Solo Attestati attiva (TLG o Corpus Retriever). Clicca per mostrare anche le congetture AI non attestate' : 'Mostra tutti i suggerimenti attivo. Clicca per visualizzare solo i suggerimenti attestati nel TLG o nel corpus'"
-                                    aria-label="Filtra solo suggerimenti attestati nel TLG o nel corpus">
-                                    <i class="bi" [class.bi-shield-check]="isTurnOnlyAttested(turn)" [class.bi-shield]="!isTurnOnlyAttested(turn)"></i>
-                                    <span class="small fw-semibold">Solo attestati</span>
-                                    @if (isTurnOnlyAttested(turn) && headerHiddenUnattested > 0) {
-                                    <span class="badge bg-warning text-dark rounded-pill ms-1 hidden-ai-count-badge" style="font-size: 0.65rem;">
-                                        -{{ headerHiddenUnattested }}
+                            <div class="turn-header-toolbar d-flex align-items-center justify-content-between flex-wrap gap-2 mt-1">
+                                @if (turn.modelBoxes.length === 1) {
+                                @let singleHeaderBox = turn.modelBoxes[0];
+                                <div class="turn-header-models d-flex align-items-center flex-wrap gap-2">
+                                    <span
+                                        class="badge bg-dark text-white rounded-pill px-3 py-1 fw-semibold model-origin-badge"
+                                        title="Modello da cui provengono i suggerimenti">
+                                        {{ singleHeaderBox.modelLabel }}
                                     </span>
+                                    <span
+                                        class="badge bg-light text-secondary border rounded-pill px-2 py-1 small fw-semibold model-type-origin-badge">
+                                        {{ singleHeaderBox.modelType }}
+                                    </span>
+                                </div>
+                                } @else if (turn.modelBoxes.length > 1) {
+                                <div class="turn-header-models">
+                                    <div class="scrollable-models-bar d-flex flex-row flex-nowrap overflow-x-auto align-items-center gap-2 py-1"
+                                        role="tablist" aria-label="Modelli consultati per il confronto">
+                                        @for (box of turn.modelBoxes; track box.modelId) {
+                                        <div class="model-comparison-tab d-inline-flex align-items-center gap-2 rounded-pill px-3 py-1 flex-shrink-0"
+                                            [class.active]="turn.activeModelId === box.modelId"
+                                            [class.pending]="box.pending" role="tab"
+                                            [attr.aria-selected]="turn.activeModelId === box.modelId">
+                                            <button type="button"
+                                                class="btn btn-link p-0 text-decoration-none d-inline-flex align-items-center gap-2 model-tab-select-btn"
+                                                [disabled]="!!box.pending"
+                                                (click)="selectTurnModelTab(turn.turnId, box.modelId)"
+                                                [attr.title]="box.pending ? 'Generazione in corso per ' + box.modelLabel : 'Visualizza suggerimenti di ' + box.modelLabel + (box.latencyMs != null ? ' (' + formatLatency(box.latencyMs) + ')' : '')">
+                                                @if (box.pending) {
+                                                <span
+                                                    class="spinner-border spinner-border-sm text-primary model-tab-spinner"
+                                                    role="status" aria-hidden="true"></span>
+                                                }
+                                                <span class="fw-semibold model-origin-badge">{{ box.modelLabel }}</span>
+                                                <span
+                                                    class="badge bg-light text-secondary border rounded-pill small model-type-origin-badge">{{
+                                                    box.modelType }}</span>
+                                                @if (!box.pending) {
+                                                <span class="badge rounded-pill small model-tab-count"
+                                                    [class.bg-primary]="turn.activeModelId === box.modelId"
+                                                    [class.text-white]="turn.activeModelId === box.modelId"
+                                                    [class.bg-secondary-subtle]="turn.activeModelId !== box.modelId"
+                                                    [class.text-secondary]="turn.activeModelId !== box.modelId">
+                                                    {{ box.suggestions.length }}
+                                                </span>
+                                                }
+                                            </button>
+                                            <button type="button"
+                                                class="btn btn-sm btn-link p-0 text-muted d-inline-flex align-items-center justify-content-center close-btn close-model-tab-btn"
+                                                (click)="closeModelBox(box.modelId, turn.turnId); $event.stopPropagation()"
+                                                [attr.title]="box.pending ? 'Interrompi e rimuovi ' + box.modelLabel : 'Rimuovi ' + box.modelLabel + ' dal confronto'"
+                                                [attr.aria-label]="'Chiudi modello ' + box.modelLabel">
+                                                <i class="bi bi-x-lg" style="font-size: 0.75rem;"></i>
+                                            </button>
+                                        </div>
+                                        }
+                                    </div>
+                                </div>
+                                }
+
+                                @if (canShowTurnHeaderControls(turn)) {
+                                @let activeHeaderBox = getActiveTurnBox(turn);
+                                @let headerVisibleCount = getBoxVisibleCount(turn, activeHeaderBox);
+                                @let headerTotalCount = activeHeaderBox?.suggestions?.length || 0;
+                                @let headerHiddenUnattested = getBoxHiddenUnattestedCount(turn, activeHeaderBox);
+                                <div class="turn-header-controls d-flex align-items-center flex-wrap gap-2 ms-auto">
+                                    <button type="button"
+                                        class="btn btn-sm rounded-pill d-flex align-items-center gap-1 px-2 py-1 hitl-toggle-btn"
+                                        [disabled]="!isBoxRefinementSupported(activeHeaderBox)"
+                                        [class.btn-primary]="isBoxRefinementSupported(activeHeaderBox) && activeRefinementTurnId() === turn.turnId"
+                                        [class.btn-outline-secondary]="!isBoxRefinementSupported(activeHeaderBox) || activeRefinementTurnId() !== turn.turnId"
+                                        (click)="toggleTurnRefinement(turn.turnId)"
+                                        [attr.title]="isBoxRefinementSupported(activeHeaderBox) ? 'Attiva o disattiva la modalità raffinamento (Human-in-the-loop) nella barra in basso' : 'Il raffinamento del prompt è disponibile solo per i modelli LLM'"
+                                        aria-label="Raffina suggerimenti">
+                                        <i class="bi bi-sliders2"></i>
+                                        <span class="small fw-semibold">Raffina</span>
+                                        @if (turn.turnRejectedCandidates.length > 0) {
+                                        <span class="badge bg-danger rounded-pill hitl-rejected-count-badge" style="font-size: 0.65rem;">{{ turn.turnRejectedCandidates.length }}</span>
+                                        }
+                                    </button>
+                                    @if (hasBoxRagDetails(activeHeaderBox)) {
+                                    <button type="button"
+                                        class="btn btn-sm rounded-pill d-flex align-items-center gap-1 px-2 py-1 rag-toggle-btn"
+                                        [class.btn-purple-active]="isTurnRagContextOpen(turn)"
+                                        [class.btn-outline-purple]="!isTurnRagContextOpen(turn)"
+                                        (click)="toggleTurnRagContext(turn.turnId)"
+                                        title="Consulta ragionamento filologico (CoT) e passi paralleli del corpus (RAG)"
+                                        aria-label="Analisi filologica e passi paralleli">
+                                        <i class="bi bi-journal-bookmark-fill"></i>
+                                        <span class="small fw-semibold">CoT</span>
+                                    </button>
                                     }
-                                </button>
-                                <span class="badge bg-light text-dark border fw-semibold rounded-pill px-2 py-1 predictions-count-badge">
-                                    <i class="bi bi-check2-circle text-success me-1"></i>
-                                    @if (isTurnOnlyAttested(turn) && headerHiddenUnattested > 0) {
-                                    {{ headerVisibleCount }}/{{ headerTotalCount }} {{ headerVisibleCount === 1 ? 'attestata' : 'attestate' }}
-                                    } @else {
-                                    {{ headerTotalCount }} {{ headerTotalCount === 1 ? 'predizione pronta' : 'predizioni pronte' }}
-                                    }
-                                </span>
+                                    <button type="button"
+                                        class="btn btn-sm rounded-pill d-flex align-items-center gap-1 px-2 py-1 attested-filter-toggle-btn"
+                                        [class.btn-dark]="isTurnOnlyAttested(turn)"
+                                        [class.btn-outline-secondary]="!isTurnOnlyAttested(turn)"
+                                        (click)="toggleTurnOnlyAttested(turn.turnId)"
+                                        [attr.title]="isTurnOnlyAttested(turn) ? 'Modalità Solo Attestati attiva (TLG o Corpus Retriever). Clicca per mostrare anche le congetture AI non attestate' : 'Mostra tutti i suggerimenti attivo. Clicca per visualizzare solo i suggerimenti attestati nel TLG o nel corpus'"
+                                        aria-label="Filtra solo suggerimenti attestati nel TLG o nel corpus">
+                                        <i class="bi" [class.bi-shield-check]="isTurnOnlyAttested(turn)" [class.bi-shield]="!isTurnOnlyAttested(turn)"></i>
+                                        <span class="small fw-semibold">Solo attestati</span>
+                                        @if (isTurnOnlyAttested(turn) && headerHiddenUnattested > 0) {
+                                        <span class="badge bg-warning text-dark rounded-pill ms-1 hidden-ai-count-badge" style="font-size: 0.65rem;">
+                                            -{{ headerHiddenUnattested }}
+                                        </span>
+                                        }
+                                    </button>
+                                    <span class="badge bg-light text-dark border fw-semibold rounded-pill px-2 py-1 predictions-count-badge">
+                                        <i class="bi bi-check2-circle text-success me-1"></i>
+                                        @if (isTurnOnlyAttested(turn) && headerHiddenUnattested > 0) {
+                                        {{ headerVisibleCount }}/{{ headerTotalCount }} {{ headerVisibleCount === 1 ? 'attestata' : 'attestate' }}
+                                        } @else {
+                                        {{ headerTotalCount }} {{ headerTotalCount === 1 ? 'predizione pronta' : 'predizioni pronte' }}
+                                        }
+                                    </span>
+                                </div>
+                                }
                             </div>
                             }
                         </div>
@@ -484,6 +492,7 @@
                     [refinementRejectedCandidates]="activeRefinementTurn()?.turnRejectedCandidates ?? []"
                     [dropdownDirection]="conversationTurns().length > 0 ? 'up' : 'down'"
                     [textareaRows]="conversationTurns().length > 0 ? 2 : 4"
+                    [compactMode]="conversationTurns().length > 0"
                     [modelsModalTarget]="'#modelsModal'"
                     (onGenerate)="generateSuggestions($event)"
                     (onRefineSubmit)="handlePromptRefineSubmit($event)" (onExitRefinement)="exitRefinementMode()"

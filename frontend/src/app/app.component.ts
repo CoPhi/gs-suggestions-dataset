@@ -1,11 +1,13 @@
 import { afterNextRender, Component, DestroyRef, ElementRef, Injector, computed, inject, signal, viewChild, ChangeDetectionStrategy } from '@angular/core';
 import {
   ApiService,
+  buildLacunaContextExcerpt,
   formatNormalizedLacunaForPrompt,
   HitlRefinementOptions,
   isBertCheckpoint,
   isLlmRefinementSupported,
   isSuggestionAttested,
+  LacunaContextExcerpt,
   ModelsBoxComponent,
   modelType,
   normalizeLacunaeForApi,
@@ -67,6 +69,8 @@ export class AppComponent {
   conversationTurns = signal<ConversationTurn[]>([]);
   // Turno attualmente collegato alla barra inferiore in modalità raffinamento HITL
   activeRefinementTurnId = signal<string | null>(null);
+  // Traccia i turni in cui l'utente ha espanso il testo lacunoso integrale nell'header
+  expandedTurnTexts = signal<Record<string, boolean>>({});
 
   // Stato della persistenza conversazioni in IndexedDB e visibilità della sidebar laterale
   currentChatId = signal<string | null>(null);
@@ -349,6 +353,26 @@ export class AppComponent {
     return splitLacunaHighlightSegments(text);
   }
 
+  isTurnTextExpanded(turnId: string): boolean {
+    return Boolean(this.expandedTurnTexts()[turnId]);
+  }
+
+  toggleTurnTextExpanded(turnId: string) {
+    this.expandedTurnTexts.update(prev => ({
+      ...prev,
+      [turnId]: !prev[turnId],
+    }));
+  }
+
+  getTurnLacunaExcerpt(turn: ConversationTurn): LacunaContextExcerpt {
+    return buildLacunaContextExcerpt(turn.normalizedText);
+  }
+
+  getTurnTooltip(turn: ConversationTurn): string {
+    const formatted = this.formatTurnTimestamp(turn.createdAt);
+    return formatted ? `Creato il ${formatted}` : '';
+  }
+
   getTurnNumber(turnId: string): number {
     const idx = this.conversationTurns().findIndex(t => t.turnId === turnId);
     return idx >= 0 ? idx + 1 : 0;
@@ -577,7 +601,8 @@ export class AppComponent {
       if (bodyEl) {
         const headerEl = document.querySelector<HTMLElement>('.conversation-header');
         const stickyEl = turnEl?.querySelector<HTMLElement>('.turn-sticky-header');
-        const headerHeight = headerEl ? headerEl.getBoundingClientRect().height : 49;
+        // In modalità conversazione la top bar dedicata non è più presente: fallback a 0px
+        const headerHeight = headerEl ? headerEl.getBoundingClientRect().height : 0;
         const stickyHeight = stickyEl ? stickyEl.getBoundingClientRect().height : 0;
         if (stickyHeight > 0) {
           bodyEl.style.scrollMarginTop = `${Math.ceil(headerHeight + stickyHeight + 8)}px`;
@@ -622,6 +647,7 @@ export class AppComponent {
     this.isGenerating.set(false);
     this.conversationTurns.set([]);
     this.activeRefinementTurnId.set(null);
+    this.expandedTurnTexts.set({});
     this.suggestions.set(null);
     this.modelSuggestionBoxes.set(null);
     this.lastGenerationPayload.set(null);
@@ -638,6 +664,12 @@ export class AppComponent {
     if (this.activeRefinementTurnId() === turnId) {
       this.activeRefinementTurnId.set(null);
     }
+    this.expandedTurnTexts.update(prev => {
+      if (!(turnId in prev)) return prev;
+      const next = { ...prev };
+      delete next[turnId];
+      return next;
+    });
     const remaining = this.conversationTurns().filter(t => t.turnId !== turnId);
     if (remaining.length === 0) {
       const emptyChatId = this.currentChatId();
