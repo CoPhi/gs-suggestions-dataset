@@ -2,6 +2,8 @@
      [formGroup]="form"
      [class.focused]="isFocused()"
      [class.refinement-active]="isRefinementMode()"
+     [class.prompt-box-compact]="isCompactResting()"
+     (focusout)="handleBoxFocusOut($event)"
      (click)="focusTextarea($event)">
 
     @if (isRefinementMode()) {
@@ -43,33 +45,46 @@
         </div>
     }
 
-    <!-- Textarea -->
-    <textarea #promptTextarea
-        class="form-control border-0 shadow-none prompt-textarea"
-        [id]="textareaId"
-        formControlName="text"
-        [rows]="textareaRows()"
-        (focus)="isFocused.set(true)"
-        (blur)="handleBlur()"
-        [attr.placeholder]="isRefinementMode() ? 'Indicazioni filologiche per il raffinamento (es. preferisci forme omeriche, dativo plurale, semantica)...' : 'Inserisci il testo lacunoso'">
-    </textarea>
+    <div class="prompt-box-inner">
+        <!-- Textarea -->
+        <textarea #promptTextarea
+            class="form-control border-0 shadow-none prompt-textarea"
+            [id]="textareaId"
+            formControlName="text"
+            [rows]="effectiveTextareaRows()"
+            (focus)="handleFocus()"
+            (blur)="handleBlur($event)"
+            [attr.placeholder]="isRefinementMode() ? 'Indicazioni filologiche per il raffinamento (es. preferisci forme omeriche, dativo plurale, semantica)...' : 'Inserisci il testo lacunoso'">
+        </textarea>
 
-    <!-- Toolbar inside the box at the bottom -->
-    <div class="d-flex justify-content-between align-items-center mt-2 prompt-toolbar flex-wrap gap-2">
-        <!-- Left: Parameters -->
-        <div class="d-flex align-items-center gap-2">
-            <!-- Num predictions -->
-            <div class="minimal-input-group d-flex align-items-center" title="Numero di predizioni">
-                <i class="bi bi-list-ol text-muted me-1" style="font-size: 0.9rem;"></i>
-                <span class="text-muted small me-1">Predizioni:</span>
-                <select class="minimal-select" formControlName="num_predictions">
-                    <option [value]="1">1</option>
-                    <option [value]="5">5</option>
-                    <option [value]="10">10</option>
-                    <option [value]="20">20</option>
-                </select>
+        <!-- Toolbar inside the box at the bottom -->
+        <div class="d-flex justify-content-between align-items-center mt-2 prompt-toolbar flex-wrap gap-2">
+            <!-- Left: Parameters -->
+            <div class="d-flex align-items-center gap-2">
+                <!-- Num predictions -->
+                <div class="minimal-input-group d-flex align-items-center" title="Numero di predizioni">
+                    <i class="bi bi-list-ol text-muted me-1" style="font-size: 0.9rem;"></i>
+                    <span class="text-muted small me-1 prompt-predictions-label">Predizioni:</span>
+                    <select class="minimal-select" formControlName="num_predictions">
+                        <option [value]="1">1</option>
+                        <option [value]="5">5</option>
+                        <option [value]="10">10</option>
+                        <option [value]="20">20</option>
+                    </select>
+                </div>
+
+                @if (compactMode() && showManualLink()) {
+                    <button type="button"
+                            class="btn btn-sm btn-link text-muted p-0 prompt-manual-icon-btn d-inline-flex align-items-center justify-content-center"
+                            (click)="toggleManualModal($event)"
+                            [attr.aria-expanded]="isManualModalOpen()"
+                            [attr.aria-controls]="manualModalId"
+                            aria-label="Apri manuale d'uso"
+                            title="Manuale d'uso e regole sintattiche">
+                        <i class="bi bi-question-circle"></i>
+                    </button>
+                }
             </div>
-        </div>
 
         <!-- Right: Model selection dropdown menu + Clear + Submit buttons -->
         <div class="d-flex align-items-center gap-2 flex-wrap justify-content-end min-w-0 prompt-toolbar-right">
@@ -228,10 +243,12 @@
                 }
             </button>
         </div>
+        </div>
     </div>
 </div>
 
 <!-- Validation & Hints Below the Box -->
+@if (shouldShowHintsBar()) {
 <div class="px-2 px-sm-3 py-2 d-flex justify-content-between align-items-start prompt-hints" style="min-height: 24px;">
     <div class="text-muted small">
         @if (isRefinementMode()) {
@@ -266,6 +283,7 @@
         }
     </div>
 </div>
+}
 
 <!-- Modale Manuale di Prompt Engineering Filologico -->
 @if (isManualModalOpen()) {

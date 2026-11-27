@@ -643,4 +643,58 @@ describe('PromptBoxComponent', () => {
     expect(component.dropdownId).not.toBe(secondFixture.componentInstance.dropdownId);
     expect(component.manualModalId).not.toBe(secondFixture.componentInstance.manualModalId);
   });
+
+  it('should collapse to 1-row compact mode at rest, auto-expand on focus/text/refinement, and expose ? manual button', () => {
+    fixture.componentRef.setInput('compactMode', true);
+    fixture.componentRef.setInput('textareaRows', 2);
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    const box = compiled.querySelector('.prompt-box') as HTMLElement;
+    const textarea = compiled.querySelector('textarea.prompt-textarea') as HTMLTextAreaElement;
+
+    // A riposo: 1 riga compatta, niente banner hint sotto, pulsante "?" visibile per aprire il manuale
+    expect(component.isCompactResting()).toBeTrue();
+    expect(box.classList.contains('prompt-box-compact')).toBeTrue();
+    expect(textarea.getAttribute('rows')).toBe('1');
+    expect(compiled.querySelector('.prompt-hints')).toBeNull();
+    const manualIconBtn = compiled.querySelector('.prompt-manual-icon-btn') as HTMLButtonElement;
+    expect(manualIconBtn).toBeTruthy();
+
+    manualIconBtn.click();
+    fixture.detectChanges();
+    expect(component.isManualModalOpen()).toBeTrue();
+    component.closeManualModal();
+    fixture.detectChanges();
+
+    // Al focus si espande alle righe configurate (2)
+    component.handleFocus();
+    fixture.detectChanges();
+    expect(component.isCompactResting()).toBeFalse();
+    expect(box.classList.contains('prompt-box-compact')).toBeFalse();
+    expect(textarea.getAttribute('rows')).toBe('2');
+
+    // Al blur con campo vuoto torna compatto
+    component.handleBlur();
+    fixture.detectChanges();
+    expect(component.isCompactResting()).toBeTrue();
+    expect(textarea.getAttribute('rows')).toBe('1');
+
+    // Con testo sporco/non valido resta espanso e mostra gli errori di validazione sotto al box
+    component.form.controls['text'].setValue('testo latino');
+    component.form.controls['text'].markAsDirty();
+    fixture.detectChanges();
+    expect(component.isCompactResting()).toBeFalse();
+    expect(compiled.querySelector('.prompt-hints .text-danger')).toBeTruthy();
+
+    // Svuotando torna compatto; in modalità raffinamento resta espanso con istruzioni
+    component.clearForm();
+    fixture.detectChanges();
+    expect(component.isCompactResting()).toBeTrue();
+
+    fixture.componentRef.setInput('isRefinementMode', true);
+    fixture.detectChanges();
+    expect(component.isCompactResting()).toBeFalse();
+    expect(compiled.querySelector('.prompt-hints')).toBeTruthy();
+  });
 });

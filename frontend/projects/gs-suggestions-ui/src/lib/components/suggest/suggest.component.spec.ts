@@ -243,4 +243,16 @@ describe('SuggestComponent', () => {
     expect(showSuccessSpy).toHaveBeenCalledWith('Suggerimento copiato negli appunti!');
     expect(copiedSpy).toHaveBeenCalledWith('baz');
   });
+
+  it('should render compact 2-row card layout with sentence above meta and actions row', () => {
+    const compiled = fixture.nativeElement as HTMLElement;
+    const row = compiled.querySelector('.suggestion-row') as HTMLElement;
+    const sentence = row.querySelector('.suggestion-sentence') as HTMLElement;
+    const metaActionsRow = row.querySelector('.suggestion-meta-actions-row') as HTMLElement;
+    expect(sentence).toBeTruthy();
+    expect(metaActionsRow).toBeTruthy();
+    expect(metaActionsRow.querySelector('.suggestion-meta .suggestion-token-pill')).toBeTruthy();
+    expect(metaActionsRow.querySelector('.suggestion-meta .score-bar-wrapper')).toBeTruthy();
+    expect(metaActionsRow.querySelector('.suggestion-actions .copy-btn')).toBeTruthy();
+  });
 });

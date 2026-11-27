@@ -1,4 +1,6 @@
-<div class="suggests-box-wrapper" [id]="resultsCardId">
+<div class="suggests-box-wrapper"
+     [class.has-rag-split]="hasRagDetails() && effectiveShowRagContext()"
+     [id]="resultsCardId">
     <!-- Pannello CoT di 1° livello e Loci Similes in cima al corpo del turno (espandibile dall'header sticky) -->
     @if (hasRagDetails() && effectiveShowRagContext()) {
         <div class="rag-details-panel rounded-3 p-2 p-sm-3 mb-3">

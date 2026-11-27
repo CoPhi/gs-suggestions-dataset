@@ -14,18 +14,23 @@
 }
 
 .suggestion-sentence {
-    font-size: 1.08rem;
-    line-height: 1.5;
+    font-size: 1.03rem;
+    line-height: 1.42;
     overflow-wrap: anywhere;
     word-break: break-word;
 }
 
 .suggestion-token-pill {
-    font-size: 0.88rem;
+    font-size: 0.84rem;
     max-width: 100%;
     white-space: normal;
     text-align: left;
     overflow-wrap: anywhere;
+}
+
+.suggestion-actions .btn-sm {
+    padding: 0.18rem 0.5rem;
+    font-size: 0.8rem;
 }
 
 .score-bar-wrapper {

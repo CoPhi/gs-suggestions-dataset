@@ -1,69 +1,67 @@
-<div class="suggestion-row py-3 px-2"
+<div class="suggestion-row py-2 px-2"
      [class.suggestion-accepted]="feedbackStatus() === 'accepted'"
      [class.suggestion-rejected]="feedbackStatus() === 'rejected'">
-    <div class="d-flex justify-content-between align-items-start gap-2 gap-sm-3 flex-wrap">
-        <div class="flex-grow-1 min-w-0">
-            <p class="mb-2 text-dark suggestion-sentence"
-               [class.text-decoration-line-through]="feedbackStatus() === 'rejected'"
-               [class.text-muted]="feedbackStatus() === 'rejected'">
-                @for (seg of sentenceSegments(); track $index) {
-                    @if (seg.bold) {
-                        <strong class="fw-bold attestation-highlight">{{ seg.text }}</strong>
-                    } @else {
-                        <span>{{ seg.text }}</span>
-                    }
-                }
-            </p>
-            <div class="d-flex align-items-center flex-wrap gap-2">
-                <span class="badge bg-primary-subtle text-primary border border-primary-subtle rounded-pill px-2 py-1 fw-semibold suggestion-token-pill">{{ token() }}</span>
-                <div class="score-bar-wrapper"
-                     tabindex="0"
-                     role="progressbar"
-                     [attr.aria-label]="scoreTooltip()"
-                     [attr.aria-valuenow]="scorePercent()"
-                     aria-valuemin="0"
-                     aria-valuemax="100">
-                    <div class="score-bar-track">
-                        <div class="score-bar-fill"
-                             [class.score-high]="scoreLevel() === 'high'"
-                             [class.score-medium]="scoreLevel() === 'medium'"
-                             [class.score-low]="scoreLevel() === 'low'"
-                             [style.width.%]="scorePercent()"
-                             [style.--score-target-width]="scorePercent() + '%'">
-                        </div>
+    <p class="mb-1 text-dark suggestion-sentence"
+       [class.text-decoration-line-through]="feedbackStatus() === 'rejected'"
+       [class.text-muted]="feedbackStatus() === 'rejected'">
+        @for (seg of sentenceSegments(); track $index) {
+            @if (seg.bold) {
+                <strong class="fw-bold attestation-highlight">{{ seg.text }}</strong>
+            } @else {
+                <span>{{ seg.text }}</span>
+            }
+        }
+    </p>
+    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 suggestion-meta-actions-row">
+        <div class="d-flex align-items-center flex-wrap gap-2 min-w-0 suggestion-meta">
+            <span class="badge bg-primary-subtle text-primary border border-primary-subtle rounded-pill px-2 py-1 fw-semibold suggestion-token-pill">{{ token() }}</span>
+            <div class="score-bar-wrapper"
+                 tabindex="0"
+                 role="progressbar"
+                 [attr.aria-label]="scoreTooltip()"
+                 [attr.aria-valuenow]="scorePercent()"
+                 aria-valuemin="0"
+                 aria-valuemax="100">
+                <div class="score-bar-track">
+                    <div class="score-bar-fill"
+                         [class.score-high]="scoreLevel() === 'high'"
+                         [class.score-medium]="scoreLevel() === 'medium'"
+                         [class.score-low]="scoreLevel() === 'low'"
+                         [style.width.%]="scorePercent()"
+                         [style.--score-target-width]="scorePercent() + '%'">
                     </div>
-                    <span class="score-tooltip" role="tooltip">{{ scoreTooltip() }}</span>
                 </div>
-                @if (isTlgAttested()) {
-                    <span class="badge rounded-pill px-2 py-1 tlg-attested-badge"
-                          [attr.title]="tlgTooltip()">
-                        tlg
-                    </span>
-                }
-                @if (attestations().length > 0) {
-                    <span class="badge rounded-pill px-2 py-1 corpus-attested-badge"
-                          title="Suggerimento attestato nella collezione di documenti del corpus">
-                        <i class="bi bi-book-half me-1"></i>Attestato in {{ attestations()[0].corpus_id }}{{ attestations()[0].source_id ? ' (' + attestations()[0].source_id + ')' : '' }}
-                    </span>
-                }
-                @if (isPureAiHypothesis()) {
-                    <span class="badge rounded-pill px-2 py-1 ai-hypothesis-badge"
-                          [attr.title]="aiHypothesisTooltip()">
-                        AI
-                    </span>
-                }
-                @if (feedbackStatus() === 'accepted') {
-                    <span class="badge bg-success-subtle text-success border border-success-subtle rounded-pill px-2 py-1 feedback-status-badge">
-                        <i class="bi bi-check-circle-fill"></i>
-                    </span>
-                } @else if (feedbackStatus() === 'rejected') {
-                    <span class="badge bg-danger-subtle text-danger border border-danger-subtle rounded-pill px-2 py-1 feedback-status-badge">
-                        <i class="bi bi-x-circle-fill"></i>
-                    </span>
-                }
+                <span class="score-tooltip" role="tooltip">{{ scoreTooltip() }}</span>
             </div>
+            @if (isTlgAttested()) {
+                <span class="badge rounded-pill px-2 py-1 tlg-attested-badge"
+                      [attr.title]="tlgTooltip()">
+                    tlg
+                </span>
+            }
+            @if (attestations().length > 0) {
+                <span class="badge rounded-pill px-2 py-1 corpus-attested-badge"
+                      title="Suggerimento attestato nella collezione di documenti del corpus">
+                    <i class="bi bi-book-half me-1"></i>Attestato in {{ attestations()[0].corpus_id }}{{ attestations()[0].source_id ? ' (' + attestations()[0].source_id + ')' : '' }}
+                </span>
+            }
+            @if (isPureAiHypothesis()) {
+                <span class="badge rounded-pill px-2 py-1 ai-hypothesis-badge"
+                      [attr.title]="aiHypothesisTooltip()">
+                    AI
+                </span>
+            }
+            @if (feedbackStatus() === 'accepted') {
+                <span class="badge bg-success-subtle text-success border border-success-subtle rounded-pill px-2 py-1 feedback-status-badge">
+                    <i class="bi bi-check-circle-fill"></i>
+                </span>
+            } @else if (feedbackStatus() === 'rejected') {
+                <span class="badge bg-danger-subtle text-danger border border-danger-subtle rounded-pill px-2 py-1 feedback-status-badge">
+                    <i class="bi bi-x-circle-fill"></i>
+                </span>
+            }
         </div>
-        <div class="d-flex align-items-center flex-wrap justify-content-end gap-1 flex-shrink-0 suggestion-actions">
+        <div class="d-flex align-items-center flex-wrap justify-content-end gap-1 flex-shrink-0 ms-auto suggestion-actions">
             @if (hasCotOrAttestations()) {
                 <button type="button"
                         class="btn btn-sm cot-toggle-btn"
@@ -105,7 +103,7 @@
     </div>
 
     @if (showCotDetails() && hasCotOrAttestations()) {
-        <div class="cot-attestations-panel rounded-3 p-2 p-sm-3 mt-3">
+        <div class="cot-attestations-panel rounded-3 p-2 p-sm-3 mt-2">
             @if (effectiveReasoning()) {
                 <div class="mb-2">
                     <span class="d-block small text-uppercase fw-semibold cot-section-label mb-1">

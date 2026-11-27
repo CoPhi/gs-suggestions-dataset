@@ -103,3 +103,46 @@
     background-color: #fff7ed;
     border: 1px dashed #fed7aa;
 }
+
+/* Split-view desktop per consultare CoT e Loci Similes a fianco della lista suggerimenti */
+@media (min-width: 1200px) {
+    .suggests-box-wrapper.has-rag-split {
+        display: grid;
+        grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr);
+        grid-template-rows: auto auto auto 1fr;
+        column-gap: 1.25rem;
+        align-items: start;
+    }
+
+    .suggests-box-wrapper.has-rag-split > .suggestions-list,
+    .suggests-box-wrapper.has-rag-split > .unattested-empty-state {
+        grid-column: 1;
+        grid-row: 1;
+    }
+
+    .suggests-box-wrapper.has-rag-split > .unattested-footer-notice {
+        grid-column: 1;
+        grid-row: 2;
+    }
+
+    .suggests-box-wrapper.has-rag-split > .hitl-refinement-panel {
+        grid-column: 1;
+        grid-row: 3;
+    }
+
+    .suggests-box-wrapper.has-rag-split > .turn-status-bar {
+        grid-column: 1;
+        grid-row: 4;
+    }
+
+    .suggests-box-wrapper.has-rag-split > .rag-details-panel {
+        grid-column: 2;
+        grid-row: 1 / span 4;
+        margin-bottom: 0 !important;
+        position: sticky;
+        top: var(--rag-panel-sticky-top, 108px);
+        max-height: calc(100dvh - var(--rag-panel-sticky-top, 108px) - 96px);
+        overflow-y: auto;
+        scrollbar-width: thin;
+    }
+}

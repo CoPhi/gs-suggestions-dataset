@@ -490,6 +490,11 @@ describe('SuggestsBoxComponent', () => {
     const listIndex = wrapperChildren.findIndex(el => el.classList.contains('suggestions-list'));
     expect(ragIndex).toBeGreaterThanOrEqual(0);
     expect(listIndex).toBeGreaterThan(ragIndex);
+    expect(compiled.querySelector('.suggests-box-wrapper')?.classList.contains('has-rag-split')).toBeTrue();
+
+    fixture.componentRef.setInput('externalShowRagContext', false);
+    fixture.detectChanges();
+    expect(compiled.querySelector('.suggests-box-wrapper')?.classList.contains('has-rag-split')).toBeFalse();
 
     (compiled.querySelector('.show-unattested-footer-btn') as HTMLButtonElement).click();
     expect(filterChangeSpy).toHaveBeenCalledWith(false);

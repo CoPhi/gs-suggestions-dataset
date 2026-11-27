@@ -70,6 +70,7 @@ export class PromptBoxComponent {
   refinementRejectedCandidates = input<string[]>([]);
   dropdownDirection = input<'down' | 'up'>('down');
   textareaRows = input<number>(4);
+  compactMode = input<boolean>(false);
   // Opzioni di integrazione per la libreria: consente al consumatore di gestire la modale modelli via Output
   showExpandModelsButton = input<boolean>(true);
   modelsModalTarget = input<string | null>(null);
@@ -88,6 +89,20 @@ export class PromptBoxComponent {
   coupleBertWithRag = signal<boolean>(false);
   selectedModelIds = model<string[]>([]);
   isFocused = signal<boolean>(false);
+  // Mantiene espansa la dock durante interazioni interne (es. menu modelli o select) anche se la textarea perde il focus
+  isExpandedInteraction = signal<boolean>(false);
+  // Specchio reattivo del FormControl `text`: necessario con OnPush per ricalcolare `isCompactResting`
+  private readonly promptTextValue = signal<string>('');
+
+  hasPromptText = computed<boolean>(() => this.promptTextValue().trim().length > 0);
+  isCompactResting = computed<boolean>(() =>
+    this.compactMode()
+    && !this.isFocused()
+    && !this.isExpandedInteraction()
+    && !this.isRefinementMode()
+    && !this.hasPromptText()
+  );
+  effectiveTextareaRows = computed<number>(() => (this.isCompactResting() ? 1 : this.textareaRows()));
 
   effectiveSelectedIds = computed<string[]>(() => {
     if (this.isCompareMode()) {
@@ -305,6 +320,14 @@ export class PromptBoxComponent {
 
   closeDropdown() {
     this.isDropdownOpen.set(false);
+    // Se il focus è già fuori dal box e la textarea non è attiva, consente il collasso a riposo
+    if (!this.isFocused()) {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      const hostBox = this.elementRef.nativeElement.querySelector('.prompt-box') as HTMLElement | null;
+      if (!activeEl || !hostBox || !hostBox.contains(activeEl)) {
+        this.isExpandedInteraction.set(false);
+      }
+    }
   }
 
   handleExpandModels(event?: Event) {
@@ -364,6 +387,7 @@ export class PromptBoxComponent {
   setPromptText(value: string) {
     const control = this.form.controls['text'];
     control.setValue(value);
+    this.promptTextValue.set(value || '');
     control.markAsDirty();
     control.updateValueAndValidity();
     this.focusTextarea();
@@ -415,6 +439,10 @@ export class PromptBoxComponent {
       this.cdr.markForCheck();
     });
 
+    this.form.controls['text'].valueChanges.pipe(takeUntilDestroyed()).subscribe((val) => {
+      this.promptTextValue.set(typeof val === 'string' ? val : '');
+    });
+
     effect(() => {
       this.form.controls['modelID'].setValue(this.curr_id() || '');
     });
@@ -448,8 +476,18 @@ export class PromptBoxComponent {
     return rawText.replace(boundaryLacunaRegex, '$1*$2*$3');
   }
 
-  handleBlur() {
+  handleFocus() {
+    this.isFocused.set(true);
+    this.isExpandedInteraction.set(true);
+  }
+
+  handleBlur(event?: FocusEvent) {
     this.isFocused.set(false);
+    const nextFocused = event?.relatedTarget as Node | null;
+    const hostBox = this.elementRef.nativeElement.querySelector('.prompt-box') as HTMLElement | null;
+    if ((!nextFocused || !hostBox?.contains(nextFocused)) && !this.isDropdownOpen()) {
+      this.isExpandedInteraction.set(false);
+    }
     if (this.isRefinementMode()) {
       return;
     }
@@ -460,6 +498,24 @@ export class PromptBoxComponent {
         this.form.controls['text'].setValue(normalized);
       }
     }
+  }
+
+  handleBoxFocusOut(event: FocusEvent) {
+    const nextFocused = event.relatedTarget as Node | null;
+    const hostBox = this.elementRef.nativeElement.querySelector('.prompt-box') as HTMLElement | null;
+    if ((!nextFocused || !hostBox?.contains(nextFocused)) && !this.isFocused() && !this.isDropdownOpen()) {
+      this.isExpandedInteraction.set(false);
+    }
+  }
+
+  shouldShowHintsBar(): boolean {
+    if (!this.compactMode()) {
+      return true;
+    }
+    if (this.isRefinementMode()) {
+      return true;
+    }
+    return Boolean(this.form.controls['text'].dirty) && this.hasNonEmptyPromptText();
   }
 
   isContextValid = (c: AbstractControl): ValidationErrors | null => {
@@ -509,6 +565,7 @@ export class PromptBoxComponent {
 
   clearForm() {
     this.form.get('text')?.reset('');
+    this.promptTextValue.set('');
   }
 
   showAlert(message: string, type: 'success' | 'danger' | 'warning' | 'info') {
