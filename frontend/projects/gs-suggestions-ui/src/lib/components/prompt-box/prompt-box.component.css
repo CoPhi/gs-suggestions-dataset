@@ -1,0 +1,270 @@
+/* Auto-contenuto per i figli flex nella libreria anche senza styles.css globale */
+.min-w-0 {
+    min-width: 0 !important;
+}
+
+.prompt-box {
+    position: relative;
+    border: 1px solid #e0e0e0;
+    transition: all 0.3s ease;
+    cursor: text;
+}
+
+.prompt-box.focused {
+    border-color: #0d6efd;
+    box-shadow: 0 0 0 0.25rem rgba(13, 110, 253, 0.15) !important;
+}
+
+.prompt-box.refinement-active {
+    border-color: #93c5fd;
+    background-color: #fcfdff !important;
+}
+
+.refinement-mode-banner {
+    background-color: #eff6ff;
+    border: 1px solid #bfdbfe;
+}
+
+.refinement-context-preview {
+    max-width: 100%;
+}
+
+.prompt-textarea {
+    resize: none;
+    font-size: 1.05rem;
+    line-height: 1.5;
+    background-color: transparent !important;
+    padding: 0;
+}
+
+.prompt-textarea:focus {
+    box-shadow: none;
+    outline: none;
+}
+
+.prompt-textarea::placeholder {
+    color: #adb5bd;
+}
+
+.minimal-input-group {
+    background-color: #f8f9fa;
+    border: 1px solid #e9ecef;
+    border-radius: 50rem;
+    padding: 0.25rem 0.65rem;
+}
+
+/* Model Dropdown Control Group */
+.model-dropdown {
+    position: relative;
+    max-width: 100%;
+}
+
+.model-control-group {
+    border-radius: 50rem;
+    overflow: hidden;
+    background-color: #f8f9fa;
+    border: 1px solid #dee2e6;
+    max-width: 100%;
+    transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.model-control-group:hover {
+    border-color: #ced4da;
+}
+
+.model-dropdown-trigger {
+    border: none !important;
+    background: transparent !important;
+    font-size: 0.875rem;
+    font-weight: 500;
+    color: #334155;
+    padding: 0.35rem 0.75rem;
+    transition: background-color 0.2s, color 0.2s;
+    box-shadow: none !important;
+    outline: none !important;
+    max-width: 250px;
+}
+
+.model-dropdown-trigger:hover,
+.model-dropdown-trigger:focus {
+    background-color: #f1f5f9 !important;
+    color: #0f172a;
+}
+
+.model-name-text {
+    max-width: clamp(95px, 34vw, 165px);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    display: inline-block;
+    vertical-align: middle;
+}
+
+.model-expand-btn {
+    border: none !important;
+    border-left: 1px solid #dee2e6 !important;
+    background: transparent !important;
+    color: #64748b;
+    padding: 0.35rem 0.65rem;
+    transition: background-color 0.2s, color 0.2s;
+    box-shadow: none !important;
+    outline: none !important;
+}
+
+.model-expand-btn:hover {
+    background-color: #f1f5f9 !important;
+    color: #0d6efd;
+}
+
+.model-dropdown-menu {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    margin-top: 0.35rem;
+    min-width: 0;
+    width: min(360px, calc(100vw - 2rem));
+    max-width: calc(100vw - 2rem);
+    max-height: min(360px, 50dvh);
+    overflow-y: auto;
+    z-index: 1050;
+    border-radius: 0.75rem;
+    animation: fadeIn 0.15s ease-in-out;
+}
+
+.model-dropdown.dropup .model-dropdown-menu {
+    top: auto;
+    bottom: 100%;
+    margin-top: 0;
+    margin-bottom: 0.35rem;
+}
+
+@media (max-width: 575.98px) {
+    .prompt-toolbar-right {
+        flex: 1 1 auto;
+    }
+
+    /* Su smartphone ancora il menu alla larghezza di .prompt-box evitando tagli fuori schermo */
+    .model-dropdown {
+        position: static;
+    }
+
+    .model-dropdown-menu {
+        left: 0;
+        right: 0;
+        width: 100%;
+        max-width: 100%;
+    }
+
+    .model-dropdown-trigger {
+        max-width: 100%;
+    }
+}
+
+@keyframes fadeIn {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+.model-dropdown-item {
+    transition: background-color 0.15s;
+    font-size: 0.875rem;
+}
+
+.model-dropdown-item:hover {
+    background-color: #f1f5f9;
+}
+
+.model-dropdown-item.active-item {
+    background-color: #eff6ff;
+    color: #1d4ed8;
+}
+
+.expand-modal-item {
+    transition: background-color 0.15s;
+}
+
+.expand-modal-item:hover {
+    background-color: #f0f7ff;
+}
+
+.minimal-select, .minimal-input {
+    background: transparent;
+    border: none;
+    font-size: 0.9rem;
+    color: #495057;
+    outline: none;
+    width: auto;
+}
+
+.minimal-select {
+    cursor: pointer;
+}
+
+.minimal-input {
+    width: 40px;
+    text-align: center;
+}
+
+/* Hide arrows on number input */
+.minimal-input::-webkit-outer-spin-button,
+.minimal-input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+.minimal-input[type=number] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+}
+
+.send-btn {
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    transition: transform 0.2s;
+}
+
+.send-btn:not(:disabled):hover {
+    transform: scale(1.05);
+}
+
+.btn-icon {
+    background: transparent;
+    border: none;
+    font-size: 1.2rem;
+    padding: 0.25rem 0.5rem;
+    transition: color 0.2s;
+}
+
+.btn-icon:hover {
+    color: #dc3545 !important;
+}
+
+.cursor-pointer {
+    cursor: pointer;
+}
+
+.prompt-hints {
+    font-size: 0.85rem;
+}
+
+.prompt-manual-toggle-link {
+    font-size: inherit;
+    text-decoration: underline;
+    color: #0d6efd;
+}
+
+.prompt-manual-backdrop {
+    position: fixed;
+    inset: 0;
+    background-color: rgba(15, 23, 42, 0.55);
+    z-index: 1050;
+}
+
+.prompt-manual-modal {
+    z-index: 1055;
+}
+
+.manual-code-example code {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}

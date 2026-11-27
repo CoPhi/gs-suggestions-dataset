@@ -1,0 +1,27 @@
+.models-grid {
+    display: grid;
+    /* min(100%, 280px) evita l'overflow orizzontale su smartphone stretti (320px-360px) */
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+    gap: 1.25rem;
+    align-items: stretch;
+}
+
+@media (max-width: 575.98px) {
+    .models-grid {
+        gap: 0.85rem;
+    }
+}
+
+.rag-create-card {
+    background: linear-gradient(180deg, #ffffff 0%, #faf5ff 100%);
+    border: 1px solid #e9d5ff !important;
+}
+
+.preset-chip {
+    font-size: 0.76rem;
+    border-radius: 50rem;
+    padding: 0.2rem 0.65rem;
+    white-space: normal;
+    text-align: left;
+    max-width: 100%;
+}
