@@ -1,0 +1,32 @@
+<div class="toast-container position-fixed p-2 p-sm-3 alert-toast-container"
+     [class]="positionClass()"
+     aria-live="polite" aria-atomic="true">
+    @for (alert of effectiveAlerts(); track alert.id) {
+    <div class="toast show align-items-center border-0 shadow-lg mb-2"
+         [class.text-bg-success]="alert.type === 'success'"
+         [class.text-bg-danger]="alert.type === 'danger'"
+         [class.text-bg-warning]="alert.type === 'warning'"
+         [class.text-bg-info]="alert.type === 'info'"
+         role="alert" aria-live="assertive" aria-atomic="true">
+        <div class="d-flex align-items-center">
+            <div class="toast-body d-flex align-items-center gap-2 fw-medium flex-grow-1">
+                @if (alert.type === 'danger') {
+                <i class="bi bi-exclamation-octagon-fill fs-5 flex-shrink-0"></i>
+                } @else if (alert.type === 'success') {
+                <i class="bi bi-check-circle-fill fs-5 flex-shrink-0"></i>
+                } @else if (alert.type === 'warning') {
+                <i class="bi bi-exclamation-triangle-fill fs-5 flex-shrink-0"></i>
+                } @else {
+                <i class="bi bi-info-circle-fill fs-5 flex-shrink-0"></i>
+                }
+                <span>{{ alert.message }}</span>
+            </div>
+            <button type="button"
+                    class="btn-close me-2 m-auto flex-shrink-0"
+                    [class.btn-close-white]="alert.type === 'success' || alert.type === 'danger'"
+                    (click)="dismiss(alert.id)"
+                    aria-label="Chiudi notifica"></button>
+        </div>
+    </div>
+    }
+</div>

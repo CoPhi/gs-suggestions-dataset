@@ -11,9 +11,21 @@ export const GS_API_BASE_URL = new InjectionToken<string>('GS_API_BASE_URL');
  */
 export const GS_DEFAULT_RAG_PRESETS = new InjectionToken<SupportedRAGModelInterface[]>('GS_DEFAULT_RAG_PRESETS');
 
+/**
+ * Token opzionale per personalizzare il nome del database IndexedDB usato da `ChatHistoryService`.
+ */
+export const GS_CHAT_HISTORY_DB_NAME = new InjectionToken<string>('GS_CHAT_HISTORY_DB_NAME');
+
+/**
+ * Token opzionale per configurare la soglia di retention (in ms) dello storico chat locale.
+ */
+export const GS_CHAT_HISTORY_TTL_MS = new InjectionToken<number>('GS_CHAT_HISTORY_TTL_MS');
+
 export interface GreekSuggestionsUiConfig {
   apiUrl?: string;
   defaultRagPresets?: SupportedRAGModelInterface[];
+  chatHistoryDbName?: string;
+  chatHistoryTtlMs?: number;
 }
 
 /**
@@ -26,6 +38,12 @@ export function provideGreekSuggestionsUi(config: GreekSuggestionsUiConfig = {})
   }
   if (config.defaultRagPresets !== undefined) {
     providers.push({ provide: GS_DEFAULT_RAG_PRESETS, useValue: config.defaultRagPresets });
+  }
+  if (config.chatHistoryDbName !== undefined) {
+    providers.push({ provide: GS_CHAT_HISTORY_DB_NAME, useValue: config.chatHistoryDbName });
+  }
+  if (config.chatHistoryTtlMs !== undefined) {
+    providers.push({ provide: GS_CHAT_HISTORY_TTL_MS, useValue: config.chatHistoryTtlMs });
   }
   return makeEnvironmentProviders(providers);
 }

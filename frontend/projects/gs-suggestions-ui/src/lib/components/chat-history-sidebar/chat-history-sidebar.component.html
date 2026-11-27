@@ -1,0 +1,123 @@
+@if (isOpen()) {
+<div class="sidebar-backdrop d-lg-none" (click)="closeSidebar()"></div>
+<aside class="chat-history-sidebar d-flex flex-column bg-white border-end shadow-sm"
+    aria-label="Storico conversazioni">
+    <div
+        class="d-flex align-items-center justify-content-between gap-2 px-2 py-2 border-bottom sidebar-header sidebar-toolbar">
+        <button type="button" class="btn sidebar-icon-btn sidebar-toolbar-btn sidebar-close-btn"
+            (click)="closeSidebar()" [attr.aria-expanded]="isOpen()" title="Chiudi pannello storico"
+            aria-label="Chiudi storico">
+            <i class="bi bi-layout-sidebar"></i>
+        </button>
+        <div class="d-flex align-items-center gap-1 flex-shrink-0 sidebar-toolbar-actions">
+            @if (hasActiveConversation()) {
+            <button type="button" class="btn sidebar-icon-btn sidebar-toolbar-btn sidebar-new-chat-btn"
+                (click)="startNewChat()" title="Nuova conversazione" aria-label="Nuova conversazione">
+                <i class="bi bi-plus-lg"></i>
+            </button>
+            }
+
+            @if (chats().length !== 0) {
+            <button type="button" class="btn sidebar-icon-btn sidebar-toolbar-btn sidebar-filter-btn"
+                [class.active]="isFilterOpen()" (click)="toggleFilter()"
+                [attr.aria-expanded]="isFilterOpen()" [attr.aria-pressed]="isFilterOpen()"
+                title="Filtra conversazioni per testo o risposta" aria-label="Filtra conversazioni">
+                <i class="bi bi-funnel"></i>
+            </button>
+            <div class="dropdown sidebar-settings-dropdown" [class.show]="isSettingsOpen()">
+                <button type="button" class="btn sidebar-icon-btn sidebar-toolbar-btn sidebar-settings-btn"
+                    (click)="toggleSettingsMenu($event)" [attr.aria-expanded]="isSettingsOpen()"
+                    aria-haspopup="menu" title="Impostazioni storico" aria-label="Impostazioni storico">
+                    <i class="bi bi-three-dots-vertical"></i>
+                </button>
+                <ul class="dropdown-menu dropdown-menu-end shadow-sm border rounded-3 py-1 sidebar-settings-menu"
+                    [class.show]="isSettingsOpen()" role="menu" (click)="$event.stopPropagation()">
+                    <li role="none">
+                        <button type="button"
+                            class="dropdown-item d-flex align-items-center gap-2 text-danger small clear-history-btn"
+                            role="menuitem" [disabled]="chats().length === 0"
+                            (click)="clearAllHistory($event)"
+                            title="Svuota tutto lo storico salvato nel browser">
+                            <i class="bi bi-trash3"></i>
+                            <span>Svuota tutte le chat</span>
+                        </button>
+                    </li>
+                </ul>
+            </div>
+            }
+        </div>
+    </div>
+
+    @if (isFilterOpen() && chats().length > 0) {
+    <div class="px-2 py-2 border-bottom bg-light sidebar-filter-bar">
+        <div class="sidebar-filter-input-wrap position-relative d-flex align-items-center">
+            <i class="bi bi-search sidebar-filter-search-icon text-muted" aria-hidden="true"></i>
+            <input #chatFilterInput type="text" class="form-control form-control-sm sidebar-filter-input"
+                [value]="filterQuery()" (input)="onFilterInput($event)"
+                (keydown.escape)="closeFilter($event)" placeholder="Filtra per testo o risposta..."
+                aria-label="Filtra conversazioni per testo o risposta" />
+            @if (filterQuery().length > 0) {
+            <button type="button" class="btn btn-sm btn-link text-muted p-0 sidebar-filter-clear-btn"
+                (click)="clearFilter()" title="Azzera filtro" aria-label="Azzera filtro">
+                <i class="bi bi-x-lg"></i>
+            </button>
+            }
+        </div>
+    </div>
+    }
+
+    <div class="flex-grow-1 overflow-y-auto p-2 d-flex flex-column gap-1 sidebar-chat-list">
+        @if (chats().length === 0) {
+        <div class="text-center text-muted small py-4 px-2 sidebar-empty-state">
+            <i class="bi bi-chat-square-text fs-4 d-block mb-2 opacity-50"></i>
+            Nessuna conversazione salvata.
+        </div>
+        } @else if (filteredChats().length === 0) {
+        <div class="text-center text-muted small py-4 px-2 sidebar-filter-empty-state">
+            <i class="bi bi-search fs-4 d-block mb-2 opacity-50"></i>
+            Nessuna chat trovata per "{{ filterQuery().trim() }}".
+        </div>
+        } @else {
+        @for (item of filteredChats(); track item.chat.chatId) {
+        @let chat = item.chat;
+        @let match = item.match;
+        <div class="chat-history-item rounded-3 p-2 d-flex align-items-start justify-content-between gap-2"
+            [class.active]="activeChatId() === chat.chatId" role="button" tabindex="0"
+            (click)="selectChat(chat, match)" (keydown.enter)="selectChat(chat, match)"
+            [attr.aria-current]="activeChatId() === chat.chatId ? 'true' : null">
+            <div class="flex-grow-1 min-w-0">
+                <div class="fw-medium text-dark small text-truncate chat-history-title" [title]="chat.title">
+                    {{ chat.title }}
+                </div>
+                @if (match) {
+                <div class="chat-history-match-preview mt-1">
+                    <span class="chat-match-source fw-semibold text-primary">{{ match.sourceLabel }}:</span>
+                    <span class="chat-match-snippet text-secondary">
+                        @if (match.snippet.truncatedLeft) {…}{{ match.snippet.before }}<mark
+                            class="chat-match-highlight">{{ match.snippet.match }}</mark>{{ match.snippet.after }}@if (match.snippet.truncatedRight) {…}
+                    </span>
+                </div>
+                }
+                <div class="d-flex align-items-center gap-2 mt-1 text-muted chat-history-meta">
+                    <span>{{ chat.turns.length }} {{ chat.turns.length === 1 ? 'turno' : 'turni' }}</span>
+                    <span>·</span>
+                    <span>{{ formatTimestamp(chat.updatedAt) }}</span>
+                </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-link text-muted p-0 flex-shrink-0 delete-chat-btn"
+                (click)="deleteChat(chat.chatId, $event)" title="Elimina questa conversazione"
+                aria-label="Elimina conversazione">
+                <i class="bi bi-trash"></i>
+            </button>
+        </div>
+        }
+        }
+    </div>
+
+    @if (retentionLabel()) {
+    <div class="p-2 border-top bg-light d-flex align-items-center justify-content-between gap-2 sidebar-footer">
+        <small class="text-muted">{{ retentionLabel() }}</small>
+    </div>
+    }
+</aside>
+}

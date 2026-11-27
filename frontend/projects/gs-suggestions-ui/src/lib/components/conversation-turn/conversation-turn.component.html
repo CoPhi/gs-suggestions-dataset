@@ -1,0 +1,325 @@
+@let t = turn();
+@let excerpt = lacunaExcerpt();
+@let textExpanded = isTextExpanded();
+@let active = activeBox();
+<section class="conversation-turn" [attr.data-turn-id]="t.turnId"
+    [class.is-collapsed]="!!t.isCollapsed" tabindex="-1">
+    <!-- Intestazione compatta a 2 righe: sticky in cima quando i suggerimenti sono pronti ed espansi -->
+    <div class="turn-sticky-header d-flex align-items-start gap-2 py-2"
+        [class.is-sticky]="hasGeneratedSuggestions()">
+        <!-- Pulsante collapse/expand agganciato sul lato sinistro del turno -->
+        <button type="button"
+            class="btn btn-sm btn-outline-secondary rounded-circle d-flex align-items-center justify-content-center p-0 flex-shrink-0 turn-collapse-btn"
+            (click)="onToggleCollapse.emit()" [attr.aria-expanded]="!t.isCollapsed"
+            [attr.title]="t.isCollapsed ? 'Espandi turno' : 'Comprimi turno'"
+            [attr.aria-label]="t.isCollapsed ? 'Espandi turno' : 'Comprimi turno'">
+            <i class="bi" [class.bi-chevron-right]="t.isCollapsed"
+                [class.bi-chevron-down]="!t.isCollapsed"></i>
+        </button>
+
+        <div class="d-flex flex-column flex-grow-1 min-w-0 turn-header">
+            <!-- Riga 1: badge turno + passo lacunoso (o estratto centrato) + azioni -->
+            <div class="turn-header-primary d-flex justify-content-between align-items-start gap-2">
+                <div class="flex-grow-1 min-w-0">
+                    <div class="turn-lacuna-inline-group d-flex align-items-baseline flex-wrap gap-2">
+                        <span
+                            class="badge bg-secondary-subtle text-secondary border border-secondary-subtle rounded-pill px-2 py-1 fw-semibold flex-shrink-0 turn-number-badge"
+                            [attr.title]="turnTooltip()">
+                            Turno #{{ turnNumber() }}
+                        </span>
+                        @if (t.isRefinement) {
+                        <span
+                            class="badge bg-primary-subtle text-primary border border-primary-subtle rounded-pill px-2 py-1 flex-shrink-0 turn-refinement-badge">
+                            <i class="bi bi-arrow-return-right me-1"></i>Raffinamento{{
+                            parentTurnNumber() ? ' di #' + parentTurnNumber() : '' }}
+                        </span>
+                        }
+                        <div class="turn-lacuna-text fw-medium text-dark flex-grow-1 min-w-0"
+                            [class.is-expanded]="textExpanded">
+                            @if (!textExpanded && excerpt.truncatedLeft) {
+                            <span class="turn-excerpt-ellipsis" aria-hidden="true">… </span>
+                            }
+                            @for (seg of textSegments(); track $index) {
+                            @if (seg.isLacuna) {
+                            <span class="gap-highlight">{{ seg.text }}</span>
+                            } @else {
+                            <span>{{ seg.text }}</span>
+                            }
+                            }
+                            @if (!textExpanded && excerpt.truncatedRight) {
+                            <span class="turn-excerpt-ellipsis" aria-hidden="true"> …</span>
+                            }
+                            @if (excerpt.isTruncated) {
+                            <button type="button"
+                                class="btn btn-link btn-sm p-0 ms-2 align-baseline turn-text-expand-btn"
+                                (click)="toggleTextExpanded()"
+                                [attr.aria-expanded]="textExpanded">
+                                {{ textExpanded ? 'Riduci' : 'Mostra tutto' }}
+                            </button>
+                            }
+                        </div>
+                    </div>
+                    @if (t.isRefinement && (t.appliedHumanFeedback || t.appliedRejectedCandidates.length > 0)) {
+                    <div class="d-flex align-items-center flex-wrap gap-2 mt-1 turn-refinement-constraints">
+                        @if (t.appliedHumanFeedback) {
+                        <span class="small text-secondary fst-italic turn-applied-feedback">
+                            "{{ t.appliedHumanFeedback }}"
+                        </span>
+                        }
+                        @for (rej of t.appliedRejectedCandidates; track rej) {
+                        <span
+                            class="badge bg-danger-subtle text-danger border border-danger-subtle rounded-pill px-2 py-1">
+                            Escluso: {{ rej }}
+                        </span>
+                        }
+                    </div>
+                    }
+                </div>
+                <div class="turn-header-actions d-flex align-items-center gap-1 flex-shrink-0">
+                    <button type="button"
+                        class="btn btn-sm btn-outline-secondary rounded-pill px-2 py-1 reuse-turn-text-btn"
+                        (click)="onReuseText.emit()"
+                        title="Riutilizza o modifica questo testo lacunoso nella barra in basso">
+                        <i class="bi bi-pencil-square me-1"></i><span
+                            class="d-none d-sm-inline">Riutilizza</span>
+                    </button>
+                    <button type="button"
+                        class="btn btn-sm btn-outline-secondary rounded-circle d-flex align-items-center justify-content-center p-0 close-turn-btn"
+                        (click)="onCloseTurn.emit()" title="Rimuovi questo turno"
+                        aria-label="Rimuovi turno">
+                        <i class="bi bi-x-lg"></i>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Riga 2: modelli consultati a sinistra + controlli del turno a destra -->
+            @if (!t.isCollapsed && !isWaitingInitialResponse()) {
+            <div class="turn-header-toolbar d-flex align-items-center justify-content-between flex-wrap gap-2 mt-1">
+                @if (t.modelBoxes.length === 1) {
+                @let singleHeaderBox = t.modelBoxes[0];
+                <div class="turn-header-models d-flex align-items-center flex-wrap gap-2">
+                    <span
+                        class="badge bg-dark text-white rounded-pill px-3 py-1 fw-semibold model-origin-badge"
+                        title="Modello da cui provengono i suggerimenti">
+                        {{ singleHeaderBox.modelLabel }}
+                    </span>
+                    <span
+                        class="badge bg-light text-secondary border rounded-pill px-2 py-1 small fw-semibold model-type-origin-badge">
+                        {{ singleHeaderBox.modelType }}
+                    </span>
+                </div>
+                } @else if (t.modelBoxes.length > 1) {
+                <div class="turn-header-models">
+                    <div class="scrollable-models-bar d-flex flex-row flex-nowrap overflow-x-auto align-items-center gap-2 py-1"
+                        role="tablist" aria-label="Modelli consultati per il confronto">
+                        @for (box of t.modelBoxes; track box.modelId) {
+                        <div class="model-comparison-tab d-inline-flex align-items-center gap-2 rounded-pill px-3 py-1 flex-shrink-0"
+                            [class.active]="t.activeModelId === box.modelId"
+                            [class.pending]="box.pending" role="tab"
+                            [attr.aria-selected]="t.activeModelId === box.modelId">
+                            <button type="button"
+                                class="btn btn-link p-0 text-decoration-none d-inline-flex align-items-center gap-2 model-tab-select-btn"
+                                [disabled]="!!box.pending"
+                                (click)="onSelectModelTab.emit(box.modelId)"
+                                [attr.title]="box.pending ? 'Generazione in corso per ' + box.modelLabel : 'Visualizza suggerimenti di ' + box.modelLabel + (box.latencyMs != null ? ' (' + formatLatency(box.latencyMs) + ')' : '')">
+                                @if (box.pending) {
+                                <span
+                                    class="spinner-border spinner-border-sm text-primary model-tab-spinner"
+                                    role="status" aria-hidden="true"></span>
+                                }
+                                <span class="fw-semibold model-origin-badge">{{ box.modelLabel }}</span>
+                                <span
+                                    class="badge bg-light text-secondary border rounded-pill small model-type-origin-badge">{{
+                                    box.modelType }}</span>
+                                @if (!box.pending) {
+                                <span class="badge rounded-pill small model-tab-count"
+                                    [class.bg-primary]="t.activeModelId === box.modelId"
+                                    [class.text-white]="t.activeModelId === box.modelId"
+                                    [class.bg-secondary-subtle]="t.activeModelId !== box.modelId"
+                                    [class.text-secondary]="t.activeModelId !== box.modelId">
+                                    {{ box.suggestions.length }}
+                                </span>
+                                }
+                            </button>
+                            <button type="button"
+                                class="btn btn-sm btn-link p-0 text-muted d-inline-flex align-items-center justify-content-center close-btn close-model-tab-btn"
+                                (click)="onCloseModelBox.emit(box.modelId); $event.stopPropagation()"
+                                [attr.title]="box.pending ? 'Interrompi e rimuovi ' + box.modelLabel : 'Rimuovi ' + box.modelLabel + ' dal confronto'"
+                                [attr.aria-label]="'Chiudi modello ' + box.modelLabel">
+                                <i class="bi bi-x-lg" style="font-size: 0.75rem;"></i>
+                            </button>
+                        </div>
+                        }
+                    </div>
+                </div>
+                }
+
+                @if (canShowHeaderControls()) {
+                @let headerVisibleCount = visibleCount();
+                @let headerTotalCount = active?.suggestions?.length || 0;
+                @let headerHiddenUnattested = hiddenUnattestedCount();
+                <div class="turn-header-controls d-flex align-items-center flex-wrap gap-2 ms-auto">
+                    <button type="button"
+                        class="btn btn-sm rounded-pill d-flex align-items-center gap-1 px-2 py-1 hitl-toggle-btn"
+                        [disabled]="!isActiveBoxRefinementSupported()"
+                        [class.btn-primary]="isActiveBoxRefinementSupported() && isRefinementActive()"
+                        [class.btn-outline-secondary]="!isActiveBoxRefinementSupported() || !isRefinementActive()"
+                        (click)="onToggleRefinement.emit()"
+                        [attr.title]="isActiveBoxRefinementSupported() ? 'Attiva o disattiva la modalità raffinamento (Human-in-the-loop) nella barra in basso' : 'Il raffinamento del prompt è disponibile solo per i modelli LLM'"
+                        aria-label="Raffina suggerimenti">
+                        <i class="bi bi-sliders2"></i>
+                        <span class="small fw-semibold">Raffina</span>
+                        @if (t.turnRejectedCandidates.length > 0) {
+                        <span class="badge bg-danger rounded-pill hitl-rejected-count-badge" style="font-size: 0.65rem;">{{ t.turnRejectedCandidates.length }}</span>
+                        }
+                    </button>
+                    @if (hasActiveBoxRagDetails()) {
+                    <button type="button"
+                        class="btn btn-sm rounded-pill d-flex align-items-center gap-1 px-2 py-1 rag-toggle-btn"
+                        [class.btn-purple-active]="isRagContextOpen()"
+                        [class.btn-outline-purple]="!isRagContextOpen()"
+                        (click)="onToggleRagContext.emit()"
+                        title="Consulta ragionamento filologico (CoT) e passi paralleli del corpus (RAG)"
+                        aria-label="Analisi filologica e passi paralleli">
+                        <i class="bi bi-journal-bookmark-fill"></i>
+                        <span class="small fw-semibold">CoT</span>
+                    </button>
+                    }
+                    <button type="button"
+                        class="btn btn-sm rounded-pill d-flex align-items-center gap-1 px-2 py-1 attested-filter-toggle-btn"
+                        [class.btn-dark]="isOnlyAttested()"
+                        [class.btn-outline-secondary]="!isOnlyAttested()"
+                        (click)="onToggleOnlyAttested.emit()"
+                        [attr.title]="isOnlyAttested() ? 'Modalità Solo Attestati attiva (TLG o Corpus Retriever). Clicca per mostrare anche le congetture AI non attestate' : 'Mostra tutti i suggerimenti attivo. Clicca per visualizzare solo i suggerimenti attestati nel TLG o nel corpus'"
+                        aria-label="Filtra solo suggerimenti attestati nel TLG o nel corpus">
+                        <i class="bi" [class.bi-shield-check]="isOnlyAttested()" [class.bi-shield]="!isOnlyAttested()"></i>
+                        <span class="small fw-semibold">Solo attestati</span>
+                        @if (isOnlyAttested() && headerHiddenUnattested > 0) {
+                        <span class="badge bg-warning text-dark rounded-pill ms-1 hidden-ai-count-badge" style="font-size: 0.65rem;">
+                            -{{ headerHiddenUnattested }}
+                        </span>
+                        }
+                    </button>
+                    <span class="badge bg-light text-dark border fw-semibold rounded-pill px-2 py-1 predictions-count-badge">
+                        <i class="bi bi-check2-circle text-success me-1"></i>
+                        @if (isOnlyAttested() && headerHiddenUnattested > 0) {
+                        {{ headerVisibleCount }}/{{ headerTotalCount }} {{ headerVisibleCount === 1 ? 'attestata' : 'attestate' }}
+                        } @else {
+                        {{ headerTotalCount }} {{ headerTotalCount === 1 ? 'predizione pronta' : 'predizioni pronte' }}
+                        }
+                    </span>
+                </div>
+                }
+            </div>
+            }
+        </div>
+    </div>
+
+    <div class="turn-body-content mt-2" [attr.data-turn-body-id]="t.turnId" tabindex="-1">
+        @if (t.isCollapsed) {
+        <button type="button"
+            class="btn btn-sm btn-light border rounded-pill px-3 py-1 text-secondary small turn-collapsed-summary"
+            (click)="onToggleCollapse.emit()" title="Clicca per espandere il turno">
+            <i class="bi bi-arrows-expand me-1"></i>
+            <span>{{ collapsedSummary() }}</span>
+        </button>
+        } @else {
+        <!-- Stato 1: Schermata Attesa (nessun modello ha ancora risposto) -->
+        @if (isWaitingInitialResponse()) {
+        <div class="turn-loading-state py-4 d-flex flex-column gap-2" role="status">
+            <div class="d-flex align-items-center gap-2 text-muted">
+                <div class="spinner-border spinner-border-sm text-primary" aria-hidden="true"></div>
+                <span class="fw-medium">loading...</span>
+            </div>
+            @if (t.modelBoxes.length > 1) {
+            <div class="d-flex align-items-center flex-wrap gap-2 mt-1">
+                @for (box of t.modelBoxes; track box.modelId) {
+                <span
+                    class="badge bg-light text-secondary border rounded-pill px-2 py-1 d-inline-flex align-items-center gap-1">
+                    <span class="spinner-border spinner-border-sm"
+                        style="width: 0.65rem; height: 0.65rem;" aria-hidden="true"></span>
+                    <span>{{ box.modelLabel }}</span>
+                </span>
+                }
+            </div>
+            }
+        </div>
+        } @else if (t.modelBoxes.length === 1) {
+        <!-- Stato 2: Schermata con Suggerimenti (singolo modello) -->
+        @let singleBox = t.modelBoxes[0];
+        @if (singleBox.suggestions.length > 0) {
+        <gs-suggests-box [suggestions]="singleBox.suggestions" [lacunaContext]="t.normalizedText"
+            [modelId]="singleBox.modelId"
+            [modelLabel]="singleBox.modelLabel" [modelType]="singleBox.modelType"
+            [checkpoint]="singleBox.checkpoint" [useRag]="singleBox.use_rag"
+            [externalRefinementMode]="true" [canSupportRefinement]="isBoxRefinementSupported(singleBox)"
+            [isRefinementActive]="isRefinementActive()"
+            [externalRejectedCount]="t.turnRejectedCandidates.length" [hideModelBadgeInFooter]="true"
+            [hideFooter]="true" [showCloseButton]="false"
+            [externalOnlyAttested]="isOnlyAttested()"
+            [externalShowRagContext]="isRagContextOpen()"
+            [initialSubmittedFeedback]="singleBox.submittedFeedback ?? {}"
+            (onOnlyAttestedChange)="onOnlyAttestedChange.emit($event)"
+            (onToggleRefinement)="onToggleRefinement.emit()"
+            (onFeedback)="emitFeedback($event, singleBox)"
+            (onClose)="onCloseTurn.emit()" />
+        } @else {
+        <div class="turn-empty-state rounded-3 p-4 text-center text-muted bg-white border my-2">
+            <i class="bi bi-emoji-frown fs-3 mb-2 d-block text-warning"></i>
+            <h6 class="fw-bold text-dark mb-1">Nessun suggerimento trovato</h6>
+            @if (singleBox.error) {
+            <p class="small text-danger mb-0">{{ singleBox.error }}</p>
+            } @else {
+            <p class="small mb-0">Riprova con un’altra richiesta o scegli un altro modello.</p>
+            }
+        </div>
+        }
+        } @else {
+        <!-- Stato 3: Schermata Confronto (switcher compatto con tab nell'intestazione sticky) -->
+        <div class="turn-comparison-view">
+            @if (active) {
+            @if (active.pending) {
+            <div class="turn-loading-state py-4 d-flex align-items-center gap-2 text-muted"
+                role="status">
+                <div class="spinner-border spinner-border-sm text-primary" aria-hidden="true"></div>
+                <span>Generazione dei suggerimenti per {{ active.modelLabel }} in corso...</span>
+            </div>
+            } @else if (active.suggestions.length > 0) {
+            <gs-suggests-box [suggestions]="active.suggestions" [lacunaContext]="t.normalizedText"
+                [modelId]="active.modelId"
+                [modelLabel]="active.modelLabel" [modelType]="active.modelType"
+                [checkpoint]="active.checkpoint" [useRag]="active.use_rag"
+                [externalRefinementMode]="true"
+                [canSupportRefinement]="isBoxRefinementSupported(active)"
+                [isRefinementActive]="isRefinementActive()"
+                [externalRejectedCount]="t.turnRejectedCandidates.length"
+                [hideModelBadgeInFooter]="true" [hideFooter]="true" [showCloseButton]="false"
+                [externalOnlyAttested]="isOnlyAttested()"
+                [externalShowRagContext]="isRagContextOpen()"
+                [initialSubmittedFeedback]="active.submittedFeedback ?? {}"
+                (onOnlyAttestedChange)="onOnlyAttestedChange.emit($event)"
+                (onToggleRefinement)="onToggleRefinement.emit()"
+                (onFeedback)="emitFeedback($event, active)"
+                (onClose)="onCloseModelBox.emit(active.modelId)" />
+            } @else {
+            <div class="turn-empty-state rounded-3 p-4 text-center text-muted bg-white border my-2">
+                <i class="bi bi-emoji-frown fs-3 mb-2 d-block text-warning"></i>
+                <h6 class="fw-bold text-dark mb-1">Nessun suggerimento disponibile</h6>
+                @if (active.error) {
+                <p class="small text-danger mb-0">{{ active.error }}</p>
+                } @else {
+                <p class="small mb-0">Il modello {{ active.modelLabel }} non ha restituito candidati
+                    per questa lacuna.</p>
+                }
+            </div>
+            }
+            }
+        </div>
+        }
+        }
+    </div>
+
+    @if (showDivider()) {
+    <hr class="turn-divider mt-3 mb-0" />
+    }
+</section>
