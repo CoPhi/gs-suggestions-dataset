@@ -1171,4 +1171,83 @@ describe('AppComponent', () => {
     expect(lacunaEl.textContent).toContain('πολιτῶν');
     expect(expandBtn.textContent?.trim()).toBe('Riduci');
   });
+
+  it('should keep 860px max-width on initial prompt dock, expand to 1200px in conversation, and restore 860px on reset', () => {
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    const api = TestBed.inject(ApiService);
+
+    app.models.set([
+      { _id: 'm1', CHECKPOINT: 'Qwen/Qwen2.5-72B-Instruct', BACKEND: 'auto', TOP_K_PASSAGES: 5, TYPE: 'RAG' }
+    ]);
+    spyOn(api, 'generateSuggestion').and.returnValue(
+      of([{ sentence: 'τειχεσιβλῆτα', token_str: 'βλῆτα', score: 0.94, tlg_attested: true }])
+    );
+
+    fixture.detectChanges();
+    const compiled = fixture.nativeElement as HTMLElement;
+    const dockInner = compiled.querySelector('.prompt-dock-inner') as HTMLElement;
+    expect(compiled.querySelector('.initial-prompt-center')).not.toBeNull();
+    expect(window.getComputedStyle(dockInner).maxWidth).toBe('860px');
+
+    app.generateSuggestions({
+      text: 'τειχεσι*....*',
+      modelID: 'm1',
+      num_tokens: 1,
+      num_predictions: 5
+    });
+    fixture.detectChanges();
+
+    expect(compiled.querySelector('.bottom-prompt-dock')).not.toBeNull();
+    expect(window.getComputedStyle(dockInner).maxWidth).toBe('1200px');
+
+    app.closeSuggestions();
+    fixture.detectChanges();
+
+    expect(compiled.querySelector('.initial-prompt-center')).not.toBeNull();
+    expect(window.getComputedStyle(dockInner).maxWidth).toBe('860px');
+  });
+
+  it('should invoke FLIP Web Animation on promptBoxWrapper when transitioning from initial screen to first turn', fakeAsync(() => {
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    const api = TestBed.inject(ApiService);
+
+    app.models.set([
+      { _id: 'm1', CHECKPOINT: 'Qwen/Qwen2.5-72B-Instruct', BACKEND: 'auto', TOP_K_PASSAGES: 5, TYPE: 'RAG' }
+    ]);
+    spyOn(api, 'generateSuggestion').and.returnValue(
+      of([{ sentence: 'τειχεσιβλῆτα', token_str: 'βλῆτα', score: 0.94, tlg_attested: true }])
+    );
+
+    fixture.detectChanges();
+    const wrapperEl = fixture.nativeElement.querySelector('.prompt-box-transition-wrapper') as HTMLElement;
+    expect(wrapperEl).toBeTruthy();
+
+    let callCount = 0;
+    spyOn(wrapperEl, 'getBoundingClientRect').and.callFake(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new DOMRect(170, 220, 860, 180);
+      }
+      return new DOMRect(0, 740, 1200, 64);
+    });
+    const fakeAnim = { cancel: jasmine.createSpy('cancel'), onfinish: null, oncancel: null } as unknown as Animation;
+    const animateSpy = spyOn(wrapperEl, 'animate').and.returnValue(fakeAnim);
+
+    app.generateSuggestions({
+      text: 'τειχεσι*....*',
+      modelID: 'm1',
+      num_tokens: 1,
+      num_predictions: 5
+    });
+    fixture.detectChanges();
+    tick(0);
+
+    expect(animateSpy).toHaveBeenCalledTimes(1);
+    const [keyframes, options] = animateSpy.calls.mostRecent().args as [Keyframe[], KeyframeAnimationOptions];
+    expect(keyframes[0]).toEqual({ transform: 'translateY(-520px)', width: '860px' });
+    expect(keyframes[1]).toEqual({ transform: 'translateY(0)', width: '1200px' });
+    expect(options.duration).toBe(420);
+  }));
 });

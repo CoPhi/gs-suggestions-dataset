@@ -33,10 +33,41 @@
     max-width: 1200px;
 }
 
+/* Nella schermata iniziale mantiene la prompt box alla larghezza più raccolta (860px) per poi espanderla a 1200px in basso */
+.initial-prompt-center .prompt-dock-inner {
+    max-width: 860px;
+}
+
+.prompt-box-transition-wrapper {
+    width: 100%;
+}
+
 .app-main-title {
     color: #2d2d2d;
     font-size: clamp(1.45rem, 5vw, 2.35rem);
     letter-spacing: -0.03em;
+    animation: initialTitleEnter 0.28s ease-out;
+}
+
+.conversation-stream {
+    animation: conversationStreamEnter 0.28s ease-out;
+}
+
+@keyframes initialTitleEnter {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes conversationStreamEnter {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .app-main-title,
+    .conversation-stream {
+        animation: none;
+    }
 }
 
 .conversation-sidebar-fab {

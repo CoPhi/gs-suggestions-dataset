@@ -53,6 +53,7 @@ export class AppComponent {
   private destroyed = false;
 
   promptBox = viewChild(PromptBoxComponent);
+  promptBoxWrapper = viewChild<ElementRef<HTMLElement>>('promptBoxWrapper');
   conversationBottomAnchor = viewChild<ElementRef<HTMLElement>>('conversationBottomAnchor');
 
   // Segnale scrivibile condiviso in two-way binding tra menù a tendina e modale modelli
@@ -106,6 +107,7 @@ export class AppComponent {
   // l'interruzione selettiva di singoli modelli lenti o la rimozione di un intero turno
   private pendingModelSubscriptions = new Map<string, Subscription>();
   private lastHistoryUpdate: Promise<void> = Promise.resolve();
+  private activePromptDockAnimation: Animation | null = null;
   private readonly turnDateFormatter = new Intl.DateTimeFormat('it-IT', {
     day: '2-digit',
     month: 'short',
@@ -117,6 +119,8 @@ export class AppComponent {
   constructor() {
     this.destroyRef.onDestroy(() => {
       this.destroyed = true;
+      this.activePromptDockAnimation?.cancel();
+      this.activePromptDockAnimation = null;
       this.cancelAllRequests();
     });
     this.api.getModels().subscribe({
@@ -246,10 +250,16 @@ export class AppComponent {
       return;
     }
 
+    const hadTurns = this.conversationTurns().length > 0;
+    const firstRect = !hadTurns ? this.capturePromptBoxRect() : null;
+
     this.currentChatId.set(chat.chatId);
     this.currentChatCreatedAt.set(chat.createdAt || restoredTurns[0].createdAt);
     this.activeRefinementTurnId.set(null);
     this.conversationTurns.set(restoredTurns);
+    if (!hadTurns) {
+      this.animatePromptDockTransition(firstRect);
+    }
 
     const latest = restoredTurns[restoredTurns.length - 1];
     this.currentSessionId.set(latest.sessionId);
@@ -642,7 +652,76 @@ export class AppComponent {
     }
   }
 
+  private capturePromptBoxRect(): DOMRect | null {
+    return this.promptBoxWrapper()?.nativeElement?.getBoundingClientRect() ?? null;
+  }
+
+  /**
+   * Anima via FLIP (First-Last-Invert-Play) lo spostamento verticale e l'espansione orizzontale
+   * della PromptBox tra schermata iniziale (860px centrata) e dock inferiore (1200px in basso),
+   * superando il limite CSS sulle transizioni da `margin: auto 0`.
+   */
+  private animatePromptDockTransition(firstRect: DOMRect | null) {
+    if (!firstRect || firstRect.width <= 0 || this.destroyed) {
+      return;
+    }
+    if (
+      typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return;
+    }
+
+    let handled = false;
+    const runFlip = () => {
+      if (handled || this.destroyed) return;
+      const wrapperEl = this.promptBoxWrapper()?.nativeElement;
+      if (!wrapperEl || typeof wrapperEl.animate !== 'function') {
+        return;
+      }
+      handled = true;
+      const lastRect = wrapperEl.getBoundingClientRect();
+      if (lastRect.width <= 0) {
+        return;
+      }
+      const deltaY = firstRect.top - lastRect.top;
+      const deltaW = lastRect.width - firstRect.width;
+      if (Math.abs(deltaY) <= 4 && Math.abs(deltaW) <= 4) {
+        return;
+      }
+
+      this.activePromptDockAnimation?.cancel();
+      const anim = wrapperEl.animate(
+        [
+          { transform: `translateY(${deltaY}px)`, width: `${firstRect.width}px` },
+          { transform: 'translateY(0)', width: `${lastRect.width}px` },
+        ],
+        {
+          duration: 420,
+          easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+        }
+      );
+      this.activePromptDockAnimation = anim;
+      const clearAnim = () => {
+        if (this.activePromptDockAnimation === anim) {
+          this.activePromptDockAnimation = null;
+        }
+      };
+      anim.onfinish = clearAnim;
+      anim.oncancel = clearAnim;
+    };
+
+    afterNextRender(runFlip, { injector: this.injector });
+
+    // Fallback macrotask per cicli di test con fixture.detectChanges() che bypassano ApplicationRef.tick()
+    const fallbackTimer = setTimeout(runFlip, 0);
+    this.destroyRef.onDestroy(() => clearTimeout(fallbackTimer));
+  }
+
   closeSuggestions() {
+    const hadTurns = this.conversationTurns().length > 0;
+    const firstRect = hadTurns ? this.capturePromptBoxRect() : null;
     this.cancelAllRequests();
     this.isGenerating.set(false);
     this.conversationTurns.set([]);
@@ -657,6 +736,9 @@ export class AppComponent {
     this.currentChatId.set(null);
     this.currentChatCreatedAt.set(null);
     this.promptBox()?.clearForm();
+    if (hadTurns) {
+      this.animatePromptDockTransition(firstRect);
+    }
   }
 
   closeTurn(turnId: string) {
@@ -868,6 +950,9 @@ export class AppComponent {
     hitlOptions?: HitlRefinementOptions,
     parentTurnId?: string
   ) {
+    const isFirstTurn = this.conversationTurns().length === 0;
+    const firstRect = isFirstTurn ? this.capturePromptBoxRect() : null;
+
     const parentTurn = parentTurnId
       ? this.conversationTurns().find(t => t.turnId === parentTurnId) || null
       : null;
@@ -955,6 +1040,9 @@ export class AppComponent {
       ...turns.map(t => (t.isCollapsed ? t : { ...t, isCollapsed: true })),
       newTurn
     ]);
+    if (isFirstTurn) {
+      this.animatePromptDockTransition(firstRect);
+    }
     this.syncStateFromTurns(this.conversationTurns());
     // A ogni nuova richiesta rimuove le chat precedenti alla soglia di retention (7 giorni) e salva quella corrente
     this.persistCurrentChat(true);

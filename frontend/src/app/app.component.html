@@ -481,23 +481,25 @@
         <!-- Istanza unica del PromptBox: centrata nella schermata iniziale, ancorata in basso durante la conversazione -->
         <div class="prompt-dock-container w-100 px-3" [class.initial-prompt-center]="conversationTurns().length === 0"
             [class.bottom-prompt-dock]="conversationTurns().length > 0">
-            <div class="conversation-container mx-auto">
+            <div class="conversation-container prompt-dock-inner mx-auto">
                 @if (conversationTurns().length === 0) {
                 <h1 class="text-center mb-4 fw-bold app-main-title">Generatore di Suggerimenti</h1>
                 }
-                <app-prompt-box [models]="models()" [(curr_id)]="curr_id" [(isCompareMode)]="isCompareMode"
-                    [(selectedModelIds)]="selectedModelIds" [isGenerating]="isGenerating()"
-                    [isRefinementMode]="activeRefinementTurn() !== null"
-                    [refinementContextText]="activeRefinementTurn()?.normalizedText ?? null"
-                    [refinementRejectedCandidates]="activeRefinementTurn()?.turnRejectedCandidates ?? []"
-                    [dropdownDirection]="conversationTurns().length > 0 ? 'up' : 'down'"
-                    [textareaRows]="conversationTurns().length > 0 ? 2 : 4"
-                    [compactMode]="conversationTurns().length > 0"
-                    [modelsModalTarget]="'#modelsModal'"
-                    (onGenerate)="generateSuggestions($event)"
-                    (onRefineSubmit)="handlePromptRefineSubmit($event)" (onExitRefinement)="exitRefinementMode()"
-                    (onRemoveRejectedCandidate)="removeTurnRejectedCandidate($event)">
-                </app-prompt-box>
+                <div #promptBoxWrapper class="prompt-box-transition-wrapper mx-auto">
+                    <app-prompt-box [models]="models()" [(curr_id)]="curr_id" [(isCompareMode)]="isCompareMode"
+                        [(selectedModelIds)]="selectedModelIds" [isGenerating]="isGenerating()"
+                        [isRefinementMode]="activeRefinementTurn() !== null"
+                        [refinementContextText]="activeRefinementTurn()?.normalizedText ?? null"
+                        [refinementRejectedCandidates]="activeRefinementTurn()?.turnRejectedCandidates ?? []"
+                        [dropdownDirection]="conversationTurns().length > 0 ? 'up' : 'down'"
+                        [textareaRows]="conversationTurns().length > 0 ? 2 : 4"
+                        [compactMode]="conversationTurns().length > 0"
+                        [modelsModalTarget]="'#modelsModal'"
+                        (onGenerate)="generateSuggestions($event)"
+                        (onRefineSubmit)="handlePromptRefineSubmit($event)" (onExitRefinement)="exitRefinementMode()"
+                        (onRemoveRejectedCandidate)="removeTurnRejectedCandidate($event)">
+                    </app-prompt-box>
+                </div>
             </div>
         </div>
 
