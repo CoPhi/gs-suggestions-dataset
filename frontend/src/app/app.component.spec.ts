@@ -1043,4 +1043,47 @@ describe('AppComponent', () => {
     expect(toast).not.toBeNull();
     expect(toast.textContent).toContain('Operazione completata');
   });
+
+  it('should collapse any open turn when a new suggestion request is submitted from the prompt box', () => {
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    const api = TestBed.inject(ApiService);
+
+    const modelId = '67066928e4414eb1d8109bf1';
+    app.models.set([
+      { _id: modelId, CHECKPOINT: 'Qwen/Qwen2.5-72B-Instruct', BACKEND: 'auto', TOP_K_PASSAGES: 5, TYPE: 'RAG' }
+    ]);
+    app.curr_id.set(modelId);
+    spyOn(api, 'generateSuggestion').and.returnValue(
+      of([{ sentence: 'τειχεσιβλῆτα', token_str: 'βλῆτα', score: 0.94, tlg_attested: true }])
+    );
+
+    // Primo turno aperto
+    app.generateSuggestions({
+      text: 'τειχεσι*....*',
+      modelID: modelId,
+      num_tokens: 1,
+      num_predictions: 5
+    });
+    fixture.detectChanges();
+    expect(app.conversationTurns()[0].isCollapsed).toBeFalse();
+
+    // Secondo invio tramite prompt box -> il primo turno si collassa, il secondo rimane aperto
+    const promptBox = app.promptBox()!;
+    promptBox.form.controls['text'].setValue('ἄλλο *...* κείμενον');
+    promptBox.generateSuggestions();
+    fixture.detectChanges();
+
+    expect(app.conversationTurns().length).toBe(2);
+    expect(app.conversationTurns()[0].isCollapsed).toBeTrue();
+    expect(app.conversationTurns()[1].isCollapsed).toBeFalse();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    const turnEls = compiled.querySelectorAll('.conversation-turn');
+    expect(turnEls[0].classList.contains('is-collapsed')).toBeTrue();
+    expect(turnEls[0].querySelector('app-suggests-box')).toBeNull();
+    expect(turnEls[0].querySelector('.turn-collapsed-summary')).not.toBeNull();
+    expect(turnEls[1].classList.contains('is-collapsed')).toBeFalse();
+    expect(turnEls[1].querySelector('app-suggests-box')).not.toBeNull();
+  });
 });

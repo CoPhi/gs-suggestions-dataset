@@ -872,7 +872,11 @@ export class AppComponent {
       turnHumanFeedback: ''
     };
 
-    this.conversationTurns.update(turns => [...turns, newTurn]);
+    // Collassa eventuali turni precedenti aperti così da lasciare espanso solo il nuovo turno richiesto
+    this.conversationTurns.update(turns => [
+      ...turns.map(t => (t.isCollapsed ? t : { ...t, isCollapsed: true })),
+      newTurn
+    ]);
     this.syncStateFromTurns(this.conversationTurns());
     // A ogni nuova richiesta rimuove le chat precedenti alla soglia di retention (7 giorni) e salva quella corrente
     this.persistCurrentChat(true);
