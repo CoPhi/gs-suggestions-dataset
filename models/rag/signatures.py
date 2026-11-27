@@ -84,8 +84,12 @@ class GreekInfillingSignature(dspy.Signature):
     lessico tecnico, registro stilistico, coloritura dialettale e struttura metrica o prosastica del genere;
     se `text_category` indica `Non specificata`, mantieni un approccio filologico neutro guidato dal contesto.
     Articola il ragionamento su due livelli:
-    1) `philological_reasoning` (CoT di 1° livello): analisi logica e filologica di come interpreti il contesto,
-       l'eventuale genere letterario in `text_category` e le informazioni estratte dai documenti rilevanti del retriever;
+    1) `philological_reasoning` (CoT di 1° livello): analisi strutturata lungo gli assi filologici osservabili
+       pertinenti al caso: (a) Spazio e vincoli paleografico-testuali (conteggio in scriptio continua,
+       compatibilità con eventuali affissi/lettere superstiti, elisioni e crasi, senza inventare tracce
+       diplomatiche non presenti nell'input), (b) Grammatica e morfologia, (c) Sintassi e reggenze,
+       (d) Attestazioni e luoghi paralleli in `retrieved_passages`, (e) Contesto micro e macro dell'opera
+       e genere in `text_category`;
     2) `rationale` in ciascun `GreekCandidate` (CoT di 2° livello): spiegazione puntuale e concisa del perché
        quella singola integrazione è plausibile per colmare la lacuna.
     Restituisci in `supplement` esclusivamente i caratteri greci che sostituiscono `[...]`."""
@@ -116,8 +120,9 @@ class GreekInfillingSignature(dspy.Signature):
 
     philological_reasoning: str = dspy.OutputField(
         desc=(
-            "CoT di 1° livello (2-3 frasi): ragionamento logico e filologico su come vengono interpretate "
-            "le informazioni dei documenti rilevanti restituiti dal retriever e la sintassi del passo per colmare la lacuna."
+            "CoT di 1° livello (3-5 frasi concise): ragionamento filologico strutturato sugli assi osservabili "
+            "(spazio/affissi/ortografia, grammatica e morfologia, sintassi, attestazioni/luoghi paralleli nei "
+            "`retrieved_passages`, contesto micro e macro) prima di proporre i candidati."
         )
     )
     candidates: list[GreekCandidate] = dspy.OutputField(

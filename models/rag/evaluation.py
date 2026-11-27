@@ -42,11 +42,16 @@ from models.bert.evaluation.metrics import (
 )
 from models.rag.inference import fill_mask_rag, is_bert_checkpoint
 from models.rag.modules import _greek_char_len, extract_lacuna_metadata
-from models.rag.optimizer import compute_cer, score_philological_reasoning
+from models.rag.optimizer import (
+    compute_cer,
+    score_dataset_reasoning_alignment,
+    score_philological_reasoning,
+)
 from models.rag.rag_test_dataset import (
     RagTestCase,
     format_rag_test_audit_markdown,
     load_rag_test_dataset,
+    load_split_manifest,
     load_subset_manifest,
     sample_balanced_subset,
     save_subset_manifest,
@@ -1254,6 +1259,7 @@ def _compute_rag_test_bucket_metrics(
             "top1_grounded_passage_rate": 0.0,
             "top1_grounded_corpus_rate": 0.0,
             "mean_reasoning_score": 0.0,
+            "mean_reasoning_alignment_score": 0.0,
             "mean_latency_ms": 0.0,
             "fallback_rate": 0.0,
         }
@@ -1268,6 +1274,7 @@ def _compute_rag_test_bucket_metrics(
     grounded_passage_hits = 0
     grounded_corpus_hits = 0
     reasoning_scores: list[float] = []
+    alignment_scores: list[float] = []
     latencies: list[float] = []
     fallbacks = 0
 
@@ -1339,8 +1346,22 @@ def _compute_rag_test_bucket_metrics(
                 text_categories=case_obj.text_categories if case_obj is not None else None,
             )
             reasoning_scores.append(float(r_score) * 100.0)
+            if case_obj is not None:
+                align_score, _, _ = score_dataset_reasoning_alignment(
+                    reasoning=reasoning_txt,
+                    motivation_tags=case_obj.motivation_tags,
+                    reference_reasoning=case_obj.gold_reasoning,
+                    reference_parallels=case_obj.gold_parallels,
+                    reference_macro_context=case_obj.macro_context_note,
+                    space_note=case_obj.space_note,
+                    text_categories=case_obj.text_categories,
+                )
+                alignment_scores.append(float(align_score) * 100.0)
+            else:
+                alignment_scores.append(float(r_score) * 100.0)
         else:
             reasoning_scores.append(0.0)
+            alignment_scores.append(0.0)
 
         latencies.append(float(rec.get("latency_ms", 0.0) or 0.0))
         if rec.get("fallback_triggered"):
@@ -1369,6 +1390,7 @@ def _compute_rag_test_bucket_metrics(
         "top1_grounded_passage_rate": round((grounded_passage_hits / n_ok) * 100.0, 2),
         "top1_grounded_corpus_rate": round((grounded_corpus_hits / n_ok) * 100.0, 2),
         "mean_reasoning_score": round(float(np.mean(reasoning_scores)), 2),
+        "mean_reasoning_alignment_score": round(float(np.mean(alignment_scores)), 2),
         "mean_latency_ms": round(float(np.mean(latencies)), 1),
         "fallback_rate": round((fallbacks / n_ok) * 100.0, 2),
     }
@@ -1395,6 +1417,7 @@ def _compute_extended_delta(base_m: dict[str, float], target_m: dict[str, float]
         "top1_grounded_passage_rate",
         "top1_grounded_corpus_rate",
         "mean_reasoning_score",
+        "mean_reasoning_alignment_score",
     ):
         delta[k] = round(float(target_m.get(k, 0.0)) - float(base_m.get(k, 0.0)), 4)
     return delta
@@ -1675,11 +1698,13 @@ def evaluate_model_on_rag_test_cases(
     max_transient_retries: int | None = None,
     retry_base_delay: float = 5.0,
     recompute_only: bool = False,
+    include_no_rag: bool = True,
 ) -> dict[str, Any]:
     """
     Valuta un singolo modello su `RagTestCase` confrontando `no_rag` vs `with_rag`
     (e opzionalmente `with_rag_compiled`), con checkpointing JSONL incrementale.
-    Supporta esecuzione parallela tramite thread pool per modelli LLM remoti.
+    Supporta esecuzione parallela tramite thread pool per modelli LLM remoti e
+    valutazione mirata Baseline vs Compiled con `include_no_rag=False`.
     """
     is_local_model = is_bert_checkpoint(checkpoint) or backend == "local"
     requested_workers = max(1, int(workers))
@@ -1694,10 +1719,10 @@ def evaluate_model_on_rag_test_cases(
         else max(0, int(max_transient_retries))
     )
 
-    modes: list[tuple[str, str | Path | None]] = [
-        ("no_rag", None),
-        ("with_rag", None),
-    ]
+    modes: list[tuple[str, str | Path | None]] = []
+    if include_no_rag:
+        modes.append(("no_rag", None))
+    modes.append(("with_rag", None))
     if compiled_program_path and not is_bert_checkpoint(checkpoint):
         c_path = Path(compiled_program_path)
         if c_path.is_file():
@@ -1883,20 +1908,24 @@ def evaluate_model_on_rag_test_cases(
     }
 
     # Analisi attestati vs non attestati nel corpus RAG (retrocompatibile a 2 fasce)
+    has_no_rag = "no_rag" in records_by_mode
     att_analysis: dict[str, Any] = {
         "gold_attested_count": len(attested_ids),
         "gold_attested_rate": round((len(attested_ids) / len(cases)) * 100.0, 2) if cases else 0.0,
     }
     for att_key, cond in (("attested", True), ("unattested", False)):
-        no_sub = [r for r in records_by_mode["no_rag"] if (r["case_id"] in attested_ids) is cond]
         with_sub = [r for r in records_by_mode["with_rag"] if (r["case_id"] in attested_ids) is cond]
-        m_no = _compute_rag_test_bucket_metrics(no_sub, case_map=case_map, gap_len_mode=gap_len_mode)
         m_with = _compute_rag_test_bucket_metrics(with_sub, case_map=case_map, gap_len_mode=gap_len_mode)
-        att_analysis[att_key] = {
-            "no_rag": m_no,
-            "with_rag": m_with,
-            "delta": _compute_extended_delta(m_no, m_with),
-        }
+        if has_no_rag:
+            no_sub = [r for r in records_by_mode["no_rag"] if (r["case_id"] in attested_ids) is cond]
+            m_no = _compute_rag_test_bucket_metrics(no_sub, case_map=case_map, gap_len_mode=gap_len_mode)
+            att_analysis[att_key] = {
+                "no_rag": m_no,
+                "with_rag": m_with,
+                "delta": _compute_extended_delta(m_no, m_with),
+            }
+        else:
+            att_analysis[att_key] = {"with_rag": m_with}
 
     # Matrice di attribuzione a 3 fasce disgiunte: separa utilizzo dei Top-K passi dal boost di indice globale
     retrieval_attribution: dict[str, Any] = {
@@ -1912,23 +1941,26 @@ def evaluate_model_on_rag_test_cases(
         ("in_corpus_only", in_corpus_only_ids),
         ("unattested", unattested_ids),
     ):
-        no_sub = [r for r in records_by_mode["no_rag"] if r["case_id"] in id_set]
         with_sub = [r for r in records_by_mode["with_rag"] if r["case_id"] in id_set]
-        m_no = _compute_rag_test_bucket_metrics(no_sub, case_map=case_map, gap_len_mode=gap_len_mode)
         m_with = _compute_rag_test_bucket_metrics(with_sub, case_map=case_map, gap_len_mode=gap_len_mode)
-        retrieval_attribution[tier_key] = {
-            "no_rag": m_no,
-            "with_rag": m_with,
-            "delta": _compute_extended_delta(m_no, m_with),
-        }
+        if has_no_rag:
+            no_sub = [r for r in records_by_mode["no_rag"] if r["case_id"] in id_set]
+            m_no = _compute_rag_test_bucket_metrics(no_sub, case_map=case_map, gap_len_mode=gap_len_mode)
+            retrieval_attribution[tier_key] = {
+                "no_rag": m_no,
+                "with_rag": m_with,
+                "delta": _compute_extended_delta(m_no, m_with),
+            }
+        else:
+            retrieval_attribution[tier_key] = {"with_rag": m_with}
 
     # Test di significatività accoppiati (McNemar esatto + Bootstrap CI 95%)
-    statistical_analysis: dict[str, Any] = {
-        "no_rag_vs_with_rag": compute_paired_statistical_analysis(
+    statistical_analysis: dict[str, Any] = {}
+    if has_no_rag:
+        statistical_analysis["no_rag_vs_with_rag"] = compute_paired_statistical_analysis(
             records_by_mode["no_rag"],
             records_by_mode["with_rag"],
         )
-    }
     if "with_rag_compiled" in records_by_mode:
         statistical_analysis["with_rag_vs_compiled"] = compute_paired_statistical_analysis(
             records_by_mode["with_rag"],
@@ -1936,18 +1968,25 @@ def evaluate_model_on_rag_test_cases(
         )
 
     # Delta complessivi e per ciascuna stratificazione principale
-    delta_by_strat: dict[str, Any] = {
-        "overall": _compute_extended_delta(
+    delta_by_strat: dict[str, Any] = {}
+    if has_no_rag:
+        delta_by_strat["overall"] = _compute_extended_delta(
             mode_summaries["no_rag"]["overall"],
             mode_summaries["with_rag"]["overall"],
         )
-    }
-    for strat_key in ("by_difficulty", "by_word_structure", "by_gap_length", "by_papyrus", "by_policy"):
-        strat_delta: dict[str, dict[str, float]] = {}
-        for bucket_key, m_with in mode_summaries["with_rag"].get(strat_key, {}).items():
-            m_no = mode_summaries["no_rag"].get(strat_key, {}).get(bucket_key, {})
-            strat_delta[bucket_key] = _compute_extended_delta(m_no, m_with)
-        delta_by_strat[strat_key] = strat_delta
+        for strat_key in (
+            "by_difficulty",
+            "by_word_structure",
+            "by_gap_length",
+            "by_papyrus",
+            "by_policy",
+            "by_motivation",
+        ):
+            strat_delta: dict[str, dict[str, float]] = {}
+            for bucket_key, m_with in mode_summaries["with_rag"].get(strat_key, {}).items():
+                m_no = mode_summaries["no_rag"].get(strat_key, {}).get(bucket_key, {})
+                strat_delta[bucket_key] = _compute_extended_delta(m_no, m_with)
+            delta_by_strat[strat_key] = strat_delta
 
     delta_compiled: dict[str, Any] | None = None
     if "with_rag_compiled" in mode_summaries:
@@ -1957,9 +1996,22 @@ def evaluate_model_on_rag_test_cases(
                 mode_summaries["with_rag_compiled"]["overall"],
             )
         }
+        for strat_key in (
+            "by_difficulty",
+            "by_word_structure",
+            "by_gap_length",
+            "by_papyrus",
+            "by_policy",
+            "by_motivation",
+        ):
+            comp_strat_delta: dict[str, dict[str, float]] = {}
+            for bucket_key, m_comp in mode_summaries["with_rag_compiled"].get(strat_key, {}).items():
+                m_base = mode_summaries["with_rag"].get(strat_key, {}).get(bucket_key, {})
+                comp_strat_delta[bucket_key] = _compute_extended_delta(m_base, m_comp)
+            delta_compiled[strat_key] = comp_strat_delta
 
     # Costruisce record accoppiati per caso (per export CSV ed esempi qualitativi)
-    no_by_id = {r["case_id"]: r for r in records_by_mode["no_rag"]}
+    no_by_id = {r["case_id"]: r for r in records_by_mode.get("no_rag", [])}
     with_by_id = {r["case_id"]: r for r in records_by_mode["with_rag"]}
     comp_by_id = {r["case_id"]: r for r in records_by_mode.get("with_rag_compiled", [])}
 
@@ -1973,8 +2025,10 @@ def evaluate_model_on_rag_test_cases(
 
         no_preds = r_no.get("preds") or []
         with_preds = r_with.get("preds") or []
+        comp_preds = r_comp.get("preds") or []
         no_top1 = no_preds[0] if no_preds else ""
         with_top1 = with_preds[0] if with_preds else ""
+        comp_top1 = comp_preds[0] if comp_preds else ""
 
         case_records.append(
             {
@@ -1985,6 +2039,7 @@ def evaluate_model_on_rag_test_cases(
                 "location": case.location,
                 "policy": case.gap_type,
                 "is_multi_word": case.is_multi_word,
+                "motivation_tags": list(case.motivation_tags),
                 "context_with_gap": case.x,
                 "gold": " / ".join(case.y),
                 "alternatives": "; ".join(case.alternatives),
@@ -1997,14 +2052,20 @@ def evaluate_model_on_rag_test_cases(
                 "with_rag_hit_top5": any(_strict_norm(c) in gold_norms for c in with_preds[:5]),
                 "plausible_hit_top1": _strict_norm(with_top1) in plaus_norms if with_top1 else False,
                 "plausible_hit_top5": any(_strict_norm(c) in plaus_norms for c in with_preds[:5]),
-                "compiled_top1": (r_comp.get("preds") or [""])[0] if r_comp else "",
+                "compiled_top1": comp_top1,
+                "compiled_top5": comp_preds[:5],
+                "compiled_hit_top1": _strict_norm(comp_top1) in gold_norms if comp_top1 else False,
+                "compiled_hit_top5": any(_strict_norm(c) in gold_norms for c in comp_preds[:5]),
+                "compiled_plausible_hit_top1": _strict_norm(comp_top1) in plaus_norms if comp_top1 else False,
+                "compiled_plausible_hit_top5": any(_strict_norm(c) in plaus_norms for c in comp_preds[:5]),
+                "compiled_philological_reasoning": r_comp.get("philological_reasoning", "") if r_comp else "",
                 "gold_attested_in_corpus": case.case_id in attested_ids,
                 "gold_in_top_k_passages": case.case_id in in_top_k_ids,
                 "effective_backend": r_with.get("effective_backend", backend),
                 "effective_model": r_with.get("effective_model", checkpoint),
                 "fallback_triggered": bool(r_with.get("fallback_triggered", False)),
                 "latency_ms": r_with.get("latency_ms", 0.0),
-                "error": r_with.get("error") or r_no.get("error"),
+                "error": r_with.get("error") or r_no.get("error") or r_comp.get("error"),
                 "gold_reasoning": case.gold_reasoning,
                 "gold_parallels": case.gold_parallels,
                 "philological_reasoning": r_with.get("philological_reasoning", ""),
@@ -2036,6 +2097,9 @@ def evaluate_models_on_rag_test_dataset(
     subset_size: int = 250,
     subset_seed: int = 42,
     subset_manifest_path: str | Path | None = "eval/results/rag_test_subset_250.json",
+    split_manifest_path: str | Path | None = None,
+    eval_split: Literal["test", "train"] = "test",
+    include_no_rag: bool = True,
     audit_md_path: str | Path | None = "eval/results/rag_test_dataset_audit.md",
     gap_len_mode: Literal["dots_adaptive", "dots_strict", "gold_oracle"] = "dots_adaptive",
     use_tlg_categories: bool = True,
@@ -2050,25 +2114,46 @@ def evaluate_models_on_rag_test_dataset(
     recompute_only: bool = False,
 ) -> dict[str, Any]:
     """
-    Orchestra audit, campionamento riproducibile da 250 casi e valutazione multi-modello
-    No-RAG vs With-RAG (e opzionale With-RAG Compilato) su `rag-test-dataset.csv`.
+    Orchestra audit, campionamento riproducibile (o caricamento di uno split train/test
+    disgiunto tramite `split_manifest_path`) e valutazione multi-modello No-RAG vs
+    With-RAG vs With-RAG Compilato su `rag-test-dataset.csv`.
     """
     all_valid, audit_report = load_rag_test_dataset(
         csv_path=csv_path,
         include_quarantined=include_quarantined,
     )
 
-    manifest_path = Path(subset_manifest_path) if subset_manifest_path else None
-    if manifest_path is not None and manifest_path.is_file() and not include_quarantined:
-        eval_cases, subset_summary = load_subset_manifest(manifest_path)
+    split_meta: dict[str, Any] = {}
+    if split_manifest_path:
+        s_path = Path(split_manifest_path)
+        train_cases, test_cases, split_meta = load_split_manifest(s_path)
+        eval_cases = test_cases if eval_split == "test" else train_cases
+        split_summary_root = split_meta.get("split_summary", {})
+        bucket_sum = split_summary_root.get(eval_split, {})
+        subset_summary = {
+            "target_size": bucket_sum.get("size", len(eval_cases)),
+            "actual_size": len(eval_cases),
+            "seed": split_summary_root.get("seed", subset_seed),
+            "eval_split": eval_split,
+            "counts_by_difficulty": bucket_sum.get("counts_by_difficulty", {}),
+            "counts_by_papyrus": bucket_sum.get("counts_by_papyrus", {}),
+            "counts_by_gap_type": bucket_sum.get("counts_by_gap_type", {}),
+            "counts_by_motivation": bucket_sum.get("counts_by_motivation", {}),
+            "multi_word_count": bucket_sum.get("multi_word_count", 0),
+        }
+        manifest_path: Path | None = s_path
     else:
-        eval_cases, subset_summary = sample_balanced_subset(
-            all_valid,
-            target_size=subset_size,
-            seed=subset_seed,
-        )
-        if manifest_path is not None:
-            save_subset_manifest(manifest_path, eval_cases, subset_summary, audit_report=audit_report)
+        manifest_path = Path(subset_manifest_path) if subset_manifest_path else None
+        if manifest_path is not None and manifest_path.is_file() and not include_quarantined:
+            eval_cases, subset_summary = load_subset_manifest(manifest_path)
+        else:
+            eval_cases, subset_summary = sample_balanced_subset(
+                all_valid,
+                target_size=subset_size,
+                seed=subset_seed,
+            )
+            if manifest_path is not None:
+                save_subset_manifest(manifest_path, eval_cases, subset_summary, audit_report=audit_report)
 
     audit_md = format_rag_test_audit_markdown(audit_report, subset_summary=subset_summary)
     print("\n" + audit_md + "\n")
@@ -2083,6 +2168,8 @@ def evaluate_models_on_rag_test_dataset(
             "audit": audit_report,
             "subset_summary": subset_summary,
             "subset_manifest_path": str(manifest_path) if manifest_path else None,
+            "split_manifest_path": str(split_manifest_path) if split_manifest_path else None,
+            "eval_split": eval_split if split_manifest_path else None,
             "models": {},
         }
 
@@ -2099,7 +2186,6 @@ def evaluate_models_on_rag_test_dataset(
         ckpt_clean = ckpt.strip()
         if not ckpt_clean:
             continue
-        # Se non forzato a None, disabilita il fallback sui remoti solo se chiesto esplicitamente via `allow_local_fallback`
         eff_fallback = allow_local_fallback
         model_res = evaluate_model_on_rag_test_cases(
             cases=eval_cases,
@@ -2117,6 +2203,7 @@ def evaluate_models_on_rag_test_dataset(
             resume=resume,
             workers=workers,
             recompute_only=recompute_only,
+            include_no_rag=include_no_rag,
         )
         model_results[ckpt_clean] = model_res
 
@@ -2129,8 +2216,11 @@ def evaluate_models_on_rag_test_dataset(
         "allow_local_fallback": allow_local_fallback,
         "workers": max(1, int(workers)),
         "skip_compiled": bool(skip_compiled),
+        "include_no_rag": bool(include_no_rag),
         "recompute_only": bool(recompute_only),
         "subset_manifest_path": str(manifest_path) if manifest_path else None,
+        "split_manifest_path": str(split_manifest_path) if split_manifest_path else None,
+        "eval_split": eval_split if split_manifest_path else None,
         "subset_summary": subset_summary,
         "audit": audit_report,
         "models": model_results,
@@ -2138,33 +2228,35 @@ def evaluate_models_on_rag_test_dataset(
 
 
 def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
-    """Formatta in Markdown i risultati comparativi multi-modello No-RAG vs With-RAG."""
+    """Formatta in Markdown i risultati comparativi multi-modello No-RAG vs With-RAG / Compiled."""
     sub_sum = report.get("subset_summary", {})
     models_map = report.get("models", {})
     top_k = report.get("top_k_passages", RAG_TOP_K_PASSAGES)
+    split_lbl = (
+        f" | **Split**: `{report.get('eval_split')}` (`{report.get('split_manifest_path')}`)"
+        if report.get("split_manifest_path")
+        else ""
+    )
 
     lines = [
         f"# Valutazione Impatto RAG su `{report.get('dataset', 'rag-test-dataset.csv')}`",
         "",
-        f"- **Casi valutati**: `{sub_sum.get('actual_size', 0)}` (difficoltà: `{sub_sum.get('counts_by_difficulty', {})}`)",
+        f"- **Casi valutati**: `{sub_sum.get('actual_size', 0)}` (difficoltà: `{sub_sum.get('counts_by_difficulty', {})}`){split_lbl}",
         f"- **Corpus RAG indicizzato**: `{report.get('corpus_size', 0)}` passaggi (`top_k={top_k}`)",
         f"- **Vincolo lunghezza**: `{report.get('gap_len_mode', 'dots_adaptive')}` | **Categorie TLG**: `{report.get('use_tlg_categories', True)}`",
         "",
-        "## 1. Confronto Comparativo Multi-Modello (No-RAG vs With-RAG)",
+        "## 1. Confronto Comparativo Multi-Modello (No-RAG vs With-RAG / Compiled)",
         "",
-        "| Modello | Configurazione | Casi | Top-1 Strict (%) | Top-5 Strict (%) | Top-20 Strict (%) | Top-1 Plaus. (%) | Top-5 Plaus. (%) | Char Acc (%) | MRR (%) | Len@1 (%) | Ground@1 (%) | Fallback (%) |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Modello | Configurazione | Casi | Top-1 Strict (%) | Top-5 Strict (%) | Top-20 Strict (%) | Top-1 Plaus. (%) | Top-5 Plaus. (%) | Char Acc (%) | MRR (%) | Len@1 (%) | Ground@1 (%) | Reason. Align (%) | Fallback (%) |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     for ckpt, res in models_map.items():
         modes = res.get("modes", {})
-        delta = res.get("delta", {}).get("overall", {})
-        stat = (res.get("statistical_analysis") or {}).get("no_rag_vs_with_rag", {})
-        mc = stat.get("mcnemar") or {}
-        sig_t1 = str((mc.get("top1") or {}).get("significance", ""))
-        sig_t5 = str((mc.get("top5") or {}).get("significance", ""))
-        sig_p1 = str((mc.get("plausible_top1") or {}).get("significance", ""))
-        sig_p5 = str((mc.get("plausible_top5") or {}).get("significance", ""))
+        delta = (res.get("delta") or {}).get("overall", {})
+        delta_comp = ((res.get("delta_compiled") or {}).get("overall")) or {}
+        stat_rag = (res.get("statistical_analysis") or {}).get("no_rag_vs_with_rag", {})
+        stat_comp = (res.get("statistical_analysis") or {}).get("with_rag_vs_compiled", {})
         for mode_key, label in (
             ("no_rag", "No-RAG ($k=0$)"),
             ("with_rag", f"**With-RAG ($k={top_k}$)**"),
@@ -2179,42 +2271,73 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
                 f"| {m.get('plausible_top1', 0.0):.2f}% | {m.get('plausible_top5', 0.0):.2f}% "
                 f"| {m.get('char_accuracy', 0.0):.2f}% | {m.get('mrr', 0.0):.2f}% "
                 f"| {m.get('length_compliance_top1', 0.0):.1f}% | {m.get('top1_grounded_passage_rate', 0.0):.1f}% "
-                f"| {m.get('fallback_rate', 0.0):.1f}% |"
+                f"| {m.get('mean_reasoning_alignment_score', 0.0):.1f}% | {m.get('fallback_rate', 0.0):.1f}% |"
             )
-        t1_sfx = f" ({sig_t1})" if sig_t1 and sig_t1 != "ns" else (" (ns)" if sig_t1 == "ns" else "")
-        t5_sfx = f" ({sig_t5})" if sig_t5 and sig_t5 != "ns" else (" (ns)" if sig_t5 == "ns" else "")
-        p1_sfx = f" ({sig_p1})" if sig_p1 and sig_p1 != "ns" else ""
-        p5_sfx = f" ({sig_p5})" if sig_p5 and sig_p5 != "ns" else ""
-        lines.append(
-            f"| `{ckpt}` | *Delta ($\\Delta$ RAG)* | {int(delta.get('num_cases', 0))} "
-            f"| {delta.get('top1', 0.0):+.2f}%{t1_sfx} | {delta.get('top5', 0.0):+.2f}%{t5_sfx} | {delta.get('top20', 0.0):+.2f}% "
-            f"| {delta.get('plausible_top1', 0.0):+.2f}%{p1_sfx} | {delta.get('plausible_top5', 0.0):+.2f}%{p5_sfx} "
-            f"| {delta.get('char_accuracy', 0.0):+.2f}% | {delta.get('mrr', 0.0):+.2f}% "
-            f"| {delta.get('length_compliance_top1', 0.0):+.1f}% | {delta.get('top1_grounded_passage_rate', 0.0):+.1f}% | — |"
-        )
+
+        if delta:
+            mc = stat_rag.get("mcnemar") or {}
+            t1_s = str((mc.get("top1") or {}).get("significance", ""))
+            t5_s = str((mc.get("top5") or {}).get("significance", ""))
+            p1_s = str((mc.get("plausible_top1") or {}).get("significance", ""))
+            p5_s = str((mc.get("plausible_top5") or {}).get("significance", ""))
+            t1_sfx = f" ({t1_s})" if t1_s else ""
+            t5_sfx = f" ({t5_s})" if t5_s else ""
+            p1_sfx = f" ({p1_s})" if p1_s and p1_s != "ns" else ""
+            p5_sfx = f" ({p5_s})" if p5_s and p5_s != "ns" else ""
+            lines.append(
+                f"| `{ckpt}` | *Delta ($\\Delta$ RAG)* | {int(delta.get('num_cases', 0))} "
+                f"| {delta.get('top1', 0.0):+.2f}%{t1_sfx} | {delta.get('top5', 0.0):+.2f}%{t5_sfx} | {delta.get('top20', 0.0):+.2f}% "
+                f"| {delta.get('plausible_top1', 0.0):+.2f}%{p1_sfx} | {delta.get('plausible_top5', 0.0):+.2f}%{p5_sfx} "
+                f"| {delta.get('char_accuracy', 0.0):+.2f}% | {delta.get('mrr', 0.0):+.2f}% "
+                f"| {delta.get('length_compliance_top1', 0.0):+.1f}% | {delta.get('top1_grounded_passage_rate', 0.0):+.1f}% "
+                f"| {delta.get('mean_reasoning_alignment_score', 0.0):+.1f}% | — |"
+            )
+
+        if delta_comp:
+            mc_c = stat_comp.get("mcnemar") or {}
+            ct1 = str((mc_c.get("top1") or {}).get("significance", ""))
+            ct5 = str((mc_c.get("top5") or {}).get("significance", ""))
+            cp1 = str((mc_c.get("plausible_top1") or {}).get("significance", ""))
+            cp5 = str((mc_c.get("plausible_top5") or {}).get("significance", ""))
+            lines.append(
+                f"| `{ckpt}` | *Delta ($\\Delta$ Compiled vs RAG)* | {int(delta_comp.get('num_cases', 0))} "
+                f"| {delta_comp.get('top1', 0.0):+.2f}%{f' ({ct1})' if ct1 else ''} "
+                f"| {delta_comp.get('top5', 0.0):+.2f}%{f' ({ct5})' if ct5 else ''} "
+                f"| {delta_comp.get('top20', 0.0):+.2f}% "
+                f"| {delta_comp.get('plausible_top1', 0.0):+.2f}%{f' ({cp1})' if cp1 and cp1 != 'ns' else ''} "
+                f"| {delta_comp.get('plausible_top5', 0.0):+.2f}%{f' ({cp5})' if cp5 and cp5 != 'ns' else ''} "
+                f"| {delta_comp.get('char_accuracy', 0.0):+.2f}% | {delta_comp.get('mrr', 0.0):+.2f}% "
+                f"| {delta_comp.get('length_compliance_top1', 0.0):+.1f}% | {delta_comp.get('top1_grounded_passage_rate', 0.0):+.1f}% "
+                f"| {delta_comp.get('mean_reasoning_alignment_score', 0.0):+.1f}% | — |"
+            )
 
     lines.extend(
         [
             "",
             "## 2. Breakdown per Difficoltà (`1`, `2`, `3`)",
             "",
-            "| Modello | Diff. | Casi | No-RAG Top-1 | With-RAG Top-1 | $\\Delta$ Top-1 | No-RAG Top-5 | With-RAG Top-5 | $\\Delta$ Top-5 | With-RAG Plaus. Top-5 |",
+            "| Modello | Diff. | Casi | No-RAG Top-1 | With-RAG Top-1 | Compiled Top-1 | $\\Delta$ Top-1 | With-RAG Top-5 | Compiled Top-5 | With-RAG Plaus. Top-5 |",
             "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for ckpt, res in models_map.items():
         no_d = res.get("modes", {}).get("no_rag", {}).get("by_difficulty", {})
         w_d = res.get("modes", {}).get("with_rag", {}).get("by_difficulty", {})
-        d_d = res.get("delta", {}).get("by_difficulty", {})
+        c_d = res.get("modes", {}).get("with_rag_compiled", {}).get("by_difficulty", {})
+        d_d = (res.get("delta") or {}).get("by_difficulty", {})
+        dc_d = (res.get("delta_compiled") or {}).get("by_difficulty", {})
         for dk in ("1", "2", "3"):
             if dk not in w_d:
                 continue
-            mn, mw, md = no_d.get(dk, {}), w_d[dk], d_d.get(dk, {})
+            mn, mw, mc = no_d.get(dk, {}), w_d[dk], c_d.get(dk, {})
+            md = dc_d.get(dk, {}) if c_d else d_d.get(dk, {})
+            no_str = f"{mn.get('top1', 0.0):.2f}%" if mn else "—"
+            comp_t1 = f"**{mc.get('top1', 0.0):.2f}%**" if mc else "—"
+            comp_t5 = f"**{mc.get('top5', 0.0):.2f}%**" if mc else "—"
             lines.append(
                 f"| `{ckpt}` | {dk} | {int(mw.get('num_completed', 0))} "
-                f"| {mn.get('top1', 0.0):.2f}% | **{mw.get('top1', 0.0):.2f}%** | {md.get('top1', 0.0):+.2f}% "
-                f"| {mn.get('top5', 0.0):.2f}% | **{mw.get('top5', 0.0):.2f}%** | {md.get('top5', 0.0):+.2f}% "
-                f"| {mw.get('plausible_top5', 0.0):.2f}% |"
+                f"| {no_str} | **{mw.get('top1', 0.0):.2f}%** | {comp_t1} | {md.get('top1', 0.0):+.2f}% "
+                f"| **{mw.get('top5', 0.0):.2f}%** | {comp_t5} | {mw.get('plausible_top5', 0.0):.2f}% |"
             )
 
     lines.extend(
@@ -2222,21 +2345,23 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
             "",
             "## 3. Breakdown Single-Word vs Multi-Word",
             "",
-            "| Modello | Struttura | Casi | No-RAG Top-1 | With-RAG Top-1 | $\\Delta$ Top-1 | With-RAG Top-5 | With-RAG Char Acc |",
+            "| Modello | Struttura | Casi | No-RAG Top-1 | With-RAG Top-1 | Compiled Top-1 | With-RAG Top-5 | With-RAG Char Acc |",
             "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for ckpt, res in models_map.items():
         no_w = res.get("modes", {}).get("no_rag", {}).get("by_word_structure", {})
         w_w = res.get("modes", {}).get("with_rag", {}).get("by_word_structure", {})
-        d_w = res.get("delta", {}).get("by_word_structure", {})
+        c_w = res.get("modes", {}).get("with_rag_compiled", {}).get("by_word_structure", {})
         for wk in ("single_word", "multi_word"):
             if wk not in w_w:
                 continue
-            mn, mw, md = no_w.get(wk, {}), w_w[wk], d_w.get(wk, {})
+            mn, mw, mc = no_w.get(wk, {}), w_w[wk], c_w.get(wk, {})
+            no_str = f"{mn.get('top1', 0.0):.2f}%" if mn else "—"
+            comp_t1 = f"**{mc.get('top1', 0.0):.2f}%**" if mc else "—"
             lines.append(
                 f"| `{ckpt}` | `{wk}` | {int(mw.get('num_completed', 0))} "
-                f"| {mn.get('top1', 0.0):.2f}% | **{mw.get('top1', 0.0):.2f}%** | {md.get('top1', 0.0):+.2f}% "
+                f"| {no_str} | **{mw.get('top1', 0.0):.2f}%** | {comp_t1} "
                 f"| {mw.get('top5', 0.0):.2f}% | {mw.get('char_accuracy', 0.0):.2f}% |"
             )
 
@@ -2245,19 +2370,21 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
             "",
             "## 4. Breakdown per Papiro e Copertura nel Corpus RAG",
             "",
-            "| Modello | Papiro | Casi | No-RAG Top-1 | With-RAG Top-1 | $\\Delta$ Top-1 | With-RAG Top-5 |",
+            "| Modello | Papiro | Casi | No-RAG Top-1 | With-RAG Top-1 | Compiled Top-1 | With-RAG Top-5 |",
             "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for ckpt, res in models_map.items():
         no_p = res.get("modes", {}).get("no_rag", {}).get("by_papyrus", {})
         w_p = res.get("modes", {}).get("with_rag", {}).get("by_papyrus", {})
-        d_p = res.get("delta", {}).get("by_papyrus", {})
+        c_p = res.get("modes", {}).get("with_rag_compiled", {}).get("by_papyrus", {})
         for pap, mw in w_p.items():
-            mn, md = no_p.get(pap, {}), d_p.get(pap, {})
+            mn, mc = no_p.get(pap, {}), c_p.get(pap, {})
+            no_str = f"{mn.get('top1', 0.0):.2f}%" if mn else "—"
+            comp_t1 = f"**{mc.get('top1', 0.0):.2f}%**" if mc else "—"
             lines.append(
                 f"| `{ckpt}` | **{pap}** | {int(mw.get('num_completed', 0))} "
-                f"| {mn.get('top1', 0.0):.2f}% | **{mw.get('top1', 0.0):.2f}%** | {md.get('top1', 0.0):+.2f}% "
+                f"| {no_str} | **{mw.get('top1', 0.0):.2f}%** | {comp_t1} "
                 f"| {mw.get('top5', 0.0):.2f}% |"
             )
 
@@ -2276,9 +2403,11 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
         for key, lbl in (("attested", "Attestato nel Corpus"), ("unattested", "Non Attestato")):
             sub = att.get(key, {})
             mn, mw, md = sub.get("no_rag", {}), sub.get("with_rag", {}), sub.get("delta", {})
+            no_str = f"{mn.get('top1', 0.0):.2f}%" if mn else "—"
+            d_str = f"{md.get('top1', 0.0):+.2f}%" if md else "—"
             lines.append(
                 f"| `{ckpt}` | {rate:.1f}% | {lbl} | {int(mw.get('num_completed', 0))} "
-                f"| {mn.get('top1', 0.0):.2f}% | **{mw.get('top1', 0.0):.2f}%** | {md.get('top1', 0.0):+.2f}% "
+                f"| {no_str} | **{mw.get('top1', 0.0):.2f}%** | {d_str} "
                 f"| {mw.get('top5', 0.0):.2f}% |"
             )
 
@@ -2302,36 +2431,75 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
             if not sub:
                 continue
             mn, mw, md = sub.get("no_rag", {}), sub.get("with_rag", {}), sub.get("delta", {})
+            no_t1 = f"{mn.get('top1', 0.0):.2f}%" if mn else "—"
+            no_t5 = f"{mn.get('top5', 0.0):.2f}%" if mn else "—"
+            dt1 = f"{md.get('top1', 0.0):+.2f}%" if md else "—"
+            dt5 = f"{md.get('top5', 0.0):+.2f}%" if md else "—"
             lines.append(
                 f"| `{ckpt}` | {lbl} | {int(mw.get('num_completed', 0))} | {attr.get(rate_key, 0.0):.1f}% "
-                f"| {mn.get('top1', 0.0):.2f}% | **{mw.get('top1', 0.0):.2f}%** | {md.get('top1', 0.0):+.2f}% "
-                f"| {mn.get('top5', 0.0):.2f}% | **{mw.get('top5', 0.0):.2f}%** | {md.get('top5', 0.0):+.2f}% |"
+                f"| {no_t1} | **{mw.get('top1', 0.0):.2f}%** | {dt1} "
+                f"| {no_t5} | **{mw.get('top5', 0.0):.2f}%** | {dt5} |"
             )
 
     lines.extend(
         [
             "",
-            "## 6. Analisi Statistica Accoppiata (RAG Helped/Hurt, McNemar Esatto & Bootstrap CI 95%)",
+            "## 6. Analisi Statistica Accoppiata (Helped/Hurt, McNemar Esatto & Bootstrap CI 95%)",
             "",
-            "| Modello | Metrica | Casi | Both Right | RAG Helped ($b$) | RAG Hurt ($c$) | Both Wrong | $\\Delta$ [CI 95%] | McNemar $p$ | Sig. |",
-            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | :---: |",
+            "| Modello | Confronto | Metrica | Casi | Both Right | Helped ($b$) | Hurt ($c$) | Both Wrong | $\\Delta$ [CI 95%] | McNemar $p$ | Sig. |",
+            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | :---: |",
         ]
     )
     for ckpt, res in models_map.items():
-        stat = (res.get("statistical_analysis") or {}).get("no_rag_vs_with_rag") or {}
-        mc_map = stat.get("mcnemar") or {}
-        ci_map = stat.get("bootstrap_ci_95") or {}
-        for m_key, m_lbl in (("top1", "Top-1 Strict"), ("top5", "Top-5 Strict"), ("plausible_top5", "Top-5 Plaus.")):
-            mc = mc_map.get(m_key)
-            ci = ci_map.get(m_key)
-            if not mc or not ci:
+        stat_root = res.get("statistical_analysis") or {}
+        for stat_key, comp_lbl in (
+            ("no_rag_vs_with_rag", "No-RAG vs With-RAG"),
+            ("with_rag_vs_compiled", "With-RAG vs Compiled"),
+        ):
+            stat = stat_root.get(stat_key) or {}
+            mc_map = stat.get("mcnemar") or {}
+            ci_map = stat.get("bootstrap_ci_95") or {}
+            for m_key, m_lbl in (("top1", "Top-1 Strict"), ("top5", "Top-5 Strict"), ("plausible_top5", "Top-5 Plaus.")):
+                mc = mc_map.get(m_key)
+                ci = ci_map.get(m_key)
+                if not mc or not ci:
+                    continue
+                lines.append(
+                    f"| `{ckpt}` | {comp_lbl} | {m_lbl} | {int(mc.get('n_paired', 0))} "
+                    f"| {int(mc.get('both_correct', 0))} | {int(mc.get('rag_helped', 0))} "
+                    f"| {int(mc.get('rag_hurt', 0))} | {int(mc.get('both_wrong', 0))} "
+                    f"| {ci.get('delta', 0.0):+.2f}% [{ci.get('ci_low', 0.0):+.2f}, {ci.get('ci_high', 0.0):+.2f}] "
+                    f"| {mc.get('mcnemar_p', 1.0):.6f} | `{mc.get('significance', 'ns')}` |"
+                )
+
+    lines.extend(
+        [
+            "",
+            "## 7. Breakdown per Categoria/Tag di Ragionamento (`by_motivation`)",
+            "",
+            "| Modello | Tag Ragionamento | Casi | With-RAG Top-1 | Compiled Top-1 | $\\Delta$ Top-1 | With-RAG Top-5 | Compiled Top-5 | Reason. Align Base (%) | Reason. Align Comp (%) |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for ckpt, res in models_map.items():
+        w_m = res.get("modes", {}).get("with_rag", {}).get("by_motivation", {})
+        c_m = res.get("modes", {}).get("with_rag_compiled", {}).get("by_motivation", {})
+        dc_m = (res.get("delta_compiled") or {}).get("by_motivation", {})
+        for tag in ("spazio", "grammatica", "sintassi", "paleografia", "attestazioni", "contesto"):
+            if tag not in w_m:
                 continue
+            mw = w_m[tag]
+            mc = c_m.get(tag, {})
+            dm = dc_m.get(tag, {})
+            c_t1 = f"**{mc.get('top1', 0.0):.2f}%**" if mc else "—"
+            c_t5 = f"**{mc.get('top5', 0.0):.2f}%**" if mc else "—"
+            dt1 = f"{dm.get('top1', 0.0):+.2f}%" if dm else "—"
+            c_align = f"{mc.get('mean_reasoning_alignment_score', 0.0):.1f}%" if mc else "—"
             lines.append(
-                f"| `{ckpt}` | {m_lbl} | {int(mc.get('n_paired', 0))} "
-                f"| {int(mc.get('both_correct', 0))} | {int(mc.get('rag_helped', 0))} "
-                f"| {int(mc.get('rag_hurt', 0))} | {int(mc.get('both_wrong', 0))} "
-                f"| {ci.get('delta', 0.0):+.2f}% [{ci.get('ci_low', 0.0):+.2f}, {ci.get('ci_high', 0.0):+.2f}] "
-                f"| {mc.get('mcnemar_p', 1.0):.6f} | `{mc.get('significance', 'ns')}` |"
+                f"| `{ckpt}` | `{tag}` | {int(mw.get('num_completed', 0))} "
+                f"| {mw.get('top1', 0.0):.2f}% | {c_t1} | {dt1} "
+                f"| {mw.get('top5', 0.0):.2f}% | {c_t5} "
+                f"| {mw.get('mean_reasoning_alignment_score', 0.0):.1f}% | {c_align} |"
             )
 
     return "\n".join(lines)
@@ -2507,6 +2675,24 @@ def main() -> None:
         help="Percorso al manifest JSON fisso del subset campionato",
     )
     parser.add_argument(
+        "--split-manifest",
+        type=str,
+        default=None,
+        help="Percorso opzionale al manifest JSON di split train/test disgiunto",
+    )
+    parser.add_argument(
+        "--eval-split",
+        type=str,
+        default="test",
+        choices=["test", "train"],
+        help="Quale porzione dello --split-manifest valutare (default: test)",
+    )
+    parser.add_argument(
+        "--skip-no-rag",
+        action="store_true",
+        help="Salta la modalità no_rag e confronta direttamente With-RAG Baseline vs With-RAG Compiled",
+    )
+    parser.add_argument(
         "--audit-md",
         type=str,
         default="eval/results/rag_test_dataset_audit.md",
@@ -2594,6 +2780,9 @@ def main() -> None:
             subset_size=args.subset_size,
             subset_seed=args.subset_seed,
             subset_manifest_path=args.subset_manifest or None,
+            split_manifest_path=args.split_manifest or None,
+            eval_split=args.eval_split,
+            include_no_rag=not args.skip_no_rag,
             audit_md_path=args.audit_md or None,
             gap_len_mode=args.gap_len_mode,
             use_tlg_categories=not args.no_tlg_categories,

@@ -15,6 +15,7 @@ Gestisce le peculiarità del dataset papirologico:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
@@ -23,7 +24,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import pandas as pd
 
@@ -805,6 +806,300 @@ def load_subset_manifest(
     payload = json.loads(path.read_text(encoding="utf-8"))
     cases = [RagTestCase.from_dict(item) for item in payload.get("cases", [])]
     return cases, payload.get("subset_summary", {})
+
+
+def _compute_file_sha256(path: Path) -> str:
+    """Calcola l'impronta SHA-256 del file CSV sorgente per tracciare la versione dello split."""
+    if not path.is_file():
+        return ""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _build_split_bucket_summary(cases: Sequence[RagTestCase]) -> dict[str, Any]:
+    """Costruisce il riepilogo statistico di uno split (`train` o `test`)."""
+    motivation_counts = Counter(
+        tag for c in cases for tag in (c.motivation_tags or [])
+    )
+    return {
+        "size": len(cases),
+        "counts_by_difficulty": {
+            str(d): sum(1 for c in cases if c.difficulty == d)
+            for d in sorted({c.difficulty for c in cases if c.difficulty is not None})
+        },
+        "counts_by_papyrus": dict(sorted(Counter(c.papyrus for c in cases).items())),
+        "counts_by_gap_type": dict(sorted(Counter(c.gap_type for c in cases).items())),
+        "counts_by_motivation": dict(sorted(motivation_counts.items())),
+        "multi_word_count": sum(1 for c in cases if c.is_multi_word),
+        "with_alternatives_count": sum(1 for c in cases if c.alternatives),
+    }
+
+
+def _allocate_strata_quotas(
+    strata: dict[tuple[Any, ...], list[RagTestCase]],
+    target_n: int,
+    ensure_test_remainder: bool = False,
+) -> dict[tuple[Any, ...], int]:
+    """
+    Ripartisce `target_n` sui gruppi stratificati con il metodo Hamilton dei resti maggiori,
+    preservando almeno un elemento per il test set nei gruppi con >= 2 casi quando richiesto.
+    """
+    total = sum(len(items) for items in strata.values())
+    if target_n <= 0 or total == 0:
+        return {k: 0 for k in strata}
+
+    max_per_stratum = {
+        k: (max(0, len(items) - 1) if ensure_test_remainder and len(items) >= 2 else len(items))
+        for k, items in strata.items()
+    }
+    if sum(max_per_stratum.values()) < target_n:
+        max_per_stratum = {k: len(items) for k, items in strata.items()}
+
+    allocations: dict[tuple[Any, ...], int] = {}
+    remainders: list[tuple[float, tuple[Any, ...]]] = []
+    assigned = 0
+
+    for key in sorted(strata.keys(), key=lambda item: tuple(str(x) for x in item)):
+        cap = max_per_stratum[key]
+        exact = (len(strata[key]) / total) * target_n
+        base = min(cap, int(exact))
+        allocations[key] = base
+        assigned += base
+        remainders.append((exact - base, key))
+
+    remainders.sort(key=lambda item: (-item[0], tuple(str(x) for x in item[1])))
+    remaining = max(0, target_n - assigned)
+    while remaining > 0:
+        progressed = False
+        for _, key in remainders:
+            if remaining <= 0:
+                break
+            if allocations[key] < max_per_stratum[key]:
+                allocations[key] += 1
+                remaining -= 1
+                progressed = True
+        if not progressed:
+            break
+
+    return allocations
+
+
+def _select_stratum_with_tag_coverage(
+    pool: Sequence[RagTestCase],
+    quota: int,
+    rng: random.Random,
+    global_tag_counts: Counter[str],
+    train_tag_counts: Counter[str],
+) -> list[RagTestCase]:
+    """
+    Seleziona `quota` casi dallo strato privilegiando la copertura dei tag di ragionamento
+    sotto-rappresentati nel train set (mantenendo la casualità deterministica a parità).
+    """
+    if quota <= 0 or not pool:
+        return []
+    candidates = list(pool)
+    rng.shuffle(candidates)
+    if quota >= len(candidates):
+        for c in candidates:
+            for tag in c.motivation_tags or []:
+                train_tag_counts[tag] += 1
+        return candidates
+
+    selected: list[RagTestCase] = []
+    remaining = list(candidates)
+    for _ in range(quota):
+        best_idx = 0
+        best_score = (-1.0, 0)
+        for idx, cand in enumerate(remaining):
+            tags = cand.motivation_tags or []
+            # Premia i casi con tag rari o non ancora coperti nel train set
+            rarity_gain = sum(
+                1.0 / (1.0 + train_tag_counts[t]) + 0.25 / max(1, global_tag_counts[t])
+                for t in tags
+            )
+            score = (round(rarity_gain, 9), len(tags))
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+        chosen = remaining.pop(best_idx)
+        selected.append(chosen)
+        for tag in chosen.motivation_tags or []:
+            train_tag_counts[tag] += 1
+    return selected
+
+
+def split_rag_test_dataset(
+    cases: Sequence[RagTestCase],
+    train_ratio: float = 0.25,
+    train_size: int | None = None,
+    test_size: int | None = None,
+    seed: int = 42,
+) -> tuple[list[RagTestCase], list[RagTestCase], dict[str, Any]]:
+    """
+    Divide deterministicamente `cases` in `(train_cases, test_cases, split_summary)`
+    stratificando per `(difficoltà, papiro)` e massimizzando la copertura dei tag di
+    ragionamento (`motivation_tags`) nello split di training senza alcun overlap.
+    """
+    ordered_cases = sorted(cases, key=lambda c: (c.difficulty or 99, c.papyrus, c.case_id))
+    total = len(ordered_cases)
+    if total < 2:
+        raise ValueError("Servono almeno 2 casi validi per generare uno split train/test disgiunto.")
+
+    if train_size is not None:
+        n_train = int(train_size)
+    else:
+        clamped_ratio = max(0.01, min(0.95, float(train_ratio)))
+        n_train = int(round(total * clamped_ratio))
+    n_train = max(1, min(total - 1, n_train))
+
+    rng = random.Random(seed)
+    strata: dict[tuple[int, str], list[RagTestCase]] = defaultdict(list)
+    for c in ordered_cases:
+        strata[(int(c.difficulty or 99), str(c.papyrus or "PHerc."))].append(c)
+
+    quotas = _allocate_strata_quotas(strata, n_train, ensure_test_remainder=True)
+    global_tag_counts = Counter(tag for c in ordered_cases for tag in (c.motivation_tags or []))
+    train_tag_counts: Counter[str] = Counter()
+
+    train_selected: list[RagTestCase] = []
+    test_pool: list[RagTestCase] = []
+    for key in sorted(strata.keys()):
+        group = strata[key]
+        q = quotas[key]
+        chosen = _select_stratum_with_tag_coverage(
+            group,
+            quota=q,
+            rng=rng,
+            global_tag_counts=global_tag_counts,
+            train_tag_counts=train_tag_counts,
+        )
+        chosen_ids = {c.case_id for c in chosen}
+        train_selected.extend(chosen)
+        test_pool.extend(c for c in group if c.case_id not in chosen_ids)
+
+    if test_size is not None and 0 < int(test_size) < len(test_pool):
+        test_strata: dict[tuple[int, str], list[RagTestCase]] = defaultdict(list)
+        for c in test_pool:
+            test_strata[(int(c.difficulty or 99), str(c.papyrus or "PHerc."))].append(c)
+        test_quotas = _allocate_strata_quotas(test_strata, int(test_size), ensure_test_remainder=False)
+        test_selected: list[RagTestCase] = []
+        for key in sorted(test_strata.keys()):
+            grp = list(test_strata[key])
+            rng.shuffle(grp)
+            test_selected.extend(grp[: test_quotas[key]])
+    else:
+        test_selected = list(test_pool)
+
+    train_sorted = sorted(train_selected, key=lambda c: (c.difficulty or 99, c.case_id))
+    test_sorted = sorted(test_selected, key=lambda c: (c.difficulty or 99, c.case_id))
+
+    train_ids = {c.case_id for c in train_sorted}
+    test_ids = {c.case_id for c in test_sorted}
+    assert train_ids.isdisjoint(test_ids), "Rilevato overlap tra split train e test."
+
+    split_summary = {
+        "total_valid_cases": total,
+        "seed": seed,
+        "train_ratio": round(len(train_sorted) / total, 4),
+        "requested_train_ratio": float(train_ratio),
+        "requested_train_size": train_size,
+        "requested_test_size": test_size,
+        "train": _build_split_bucket_summary(train_sorted),
+        "test": _build_split_bucket_summary(test_sorted),
+    }
+    return train_sorted, test_sorted, split_summary
+
+
+def split_train_val_cases(
+    train_cases: Sequence[RagTestCase],
+    val_ratio: float = 0.25,
+    seed: int = 42,
+) -> tuple[list[RagTestCase], list[RagTestCase]]:
+    """
+    Suddivide il training set in `(inner_train, inner_val)` stratificati per difficoltà
+    per prevenire overfitting delle istruzioni durante l'ottimizzazione MIPROv2/GEPA.
+    """
+    ordered = sorted(train_cases, key=lambda c: (c.difficulty or 99, c.case_id))
+    if len(ordered) < 8 or val_ratio <= 0.0:
+        return ordered, []
+
+    clamped_val = max(0.1, min(0.5, float(val_ratio)))
+    inner_train, inner_val, _ = split_rag_test_dataset(
+        ordered,
+        train_ratio=1.0 - clamped_val,
+        seed=seed + 101,
+    )
+    return inner_train, inner_val
+
+
+def save_split_manifest(
+    manifest_path: str | Path,
+    train_cases: Sequence[RagTestCase],
+    test_cases: Sequence[RagTestCase],
+    split_summary: dict[str, Any],
+    audit_report: dict[str, Any] | None = None,
+    csv_path: str | Path | None = None,
+) -> Path:
+    """Persiste su JSON lo split train/test disgiunto con hash SHA-256 del CSV sorgente."""
+    train_ids = {c.case_id for c in train_cases}
+    test_ids = {c.case_id for c in test_cases}
+    if not train_ids.isdisjoint(test_ids):
+        raise ValueError("Impossibile salvare il manifest: train e test condividono alcuni case_id.")
+
+    out = Path(manifest_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    source_path = Path(csv_path) if csv_path else (
+        Path(audit_report["source_csv"]) if audit_report and audit_report.get("source_csv") else None
+    )
+    payload = {
+        "version": 1,
+        "source_csv": str(source_path) if source_path else None,
+        "csv_sha256": _compute_file_sha256(source_path) if source_path else "",
+        "split_summary": split_summary,
+        "audit_summary": {
+            k: audit_report[k]
+            for k in (
+                "source_csv",
+                "total_rows",
+                "skipped_empty_count",
+                "valid_count",
+                "sanitized_count",
+                "quarantined_count",
+            )
+            if audit_report and k in audit_report
+        },
+        "train_case_ids": [c.case_id for c in train_cases],
+        "test_case_ids": [c.case_id for c in test_cases],
+        "train_cases": [c.to_dict() for c in train_cases],
+        "test_cases": [c.to_dict() for c in test_cases],
+    }
+    out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return out
+
+
+def load_split_manifest(
+    manifest_path: str | Path,
+) -> tuple[list[RagTestCase], list[RagTestCase], dict[str, Any]]:
+    """Ricarica uno split train/test versionato da manifest JSON verificandone la disgiunzione."""
+    path = Path(manifest_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    train_cases = [RagTestCase.from_dict(item) for item in payload.get("train_cases", [])]
+    test_cases = [RagTestCase.from_dict(item) for item in payload.get("test_cases", [])]
+    train_ids = {c.case_id for c in train_cases}
+    test_ids = {c.case_id for c in test_cases}
+    if not train_ids.isdisjoint(test_ids):
+        raise ValueError(f"Manifest corrotto '{path}': overlap rilevato tra train e test.")
+    metadata = {
+        "version": payload.get("version", 1),
+        "source_csv": payload.get("source_csv"),
+        "csv_sha256": payload.get("csv_sha256", ""),
+        "split_summary": payload.get("split_summary", {}),
+        "audit_summary": payload.get("audit_summary", {}),
+    }
+    return train_cases, test_cases, metadata
 
 
 def format_rag_test_audit_markdown(

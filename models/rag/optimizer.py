@@ -1,17 +1,23 @@
 """
 Ottimizzazione e Compilazione Automatica del Programma DSPy (`GreekRAGInfiller`).
 
-Privilegia l'ottimizzazione zero-shot delle sole istruzioni di ragionamento filologico
-(0 esempi few-shot `demos`, tramite `MIPROv2`, `COPRO` e `GEPA`) guidata dalle categorie
-`<cla>` di `canon.xml` e dai relativi assi di ragionamento (`REASONING_CATEGORIES`),
-mantenendo `BootstrapFewShot` come opzione legacy opt-in.
+Supporta due modalità di ottimizzazione guidata:
+1. Dataset papirologico strutturato (`--rag-test-csv`, `MIPROv2` con few-shot CoT +
+   instruction steering di default, `GEPA` e `BootstrapFewShot`), utilizzando le
+   categorie/assi di ragionamento filologico (`spazio`, `grammatica`, `sintassi`,
+   `attestazioni`, `contesto`, `paleografia` osservabile) esclusivamente in fase di
+   training tramite `GuidedReasoningTeacher`, metrica di allineamento e sanitizzazione
+   dei `demos` per garantire zero data leakage a test/inference time.
+2. Ottimizzazione zero-shot sulle categorie TLG `<cla>` di `canon.xml` (`P.Herc.` + TLG).
 """
 
 from __future__ import annotations
 
 import argparse
+import inspect
 import random
 import re
+import threading
 from collections import Counter, defaultdict
 from dataclasses import replace
 from pathlib import Path
@@ -40,14 +46,24 @@ from models.rag.categories import (
 from models.rag.lm import build_dspy_lm
 from models.rag.modules import (
     GreekRAGInfiller,
+    _greek_char_len,
     coerce_dspy_candidates,
     extract_lacuna_metadata,
+)
+from models.rag.rag_test_dataset import (
+    RagTestCase,
+    load_rag_test_dataset,
+    load_split_manifest,
+    save_split_manifest,
+    split_rag_test_dataset,
+    split_train_val_cases,
 )
 from models.rag.retriever import (
     GreekHybridRetriever,
     get_or_build_default_retriever,
     load_rag_extra_blocks,
 )
+from models.rag.signatures import GreekCandidate, format_gap_constraints
 
 DEFAULT_CANON_XML_PATH = (
     Path(__file__).resolve().parent.parent.parent.parent
@@ -446,6 +462,825 @@ _GENERAL_PHILOLOGY_CUES = (
     "verb",
 )
 
+# Assi canonici di ragionamento filologico estratti dalle proprietà del dataset strutturato.
+# Nota: l'asse `paleografia` viene mappato rigorosamente su vincoli osservabili dal testo
+# (affissi superstiti, confini di parola, elisione, crasi, scriptio continua) senza
+# introdurre codici di tracce d'inchiostro diplomatiche assenti a test time.
+DATASET_REASONING_AXES: dict[str, dict[str, Any]] = {
+    "spazio": {
+        "label": "Spazio in lacuna",
+        "focus": "rispetto esatto del numero di lettere greche in scriptio continua nella lacuna",
+        "cues": ("spazi", "letter", "caratter", "lunghezz", "lacun", "mezz", "scriptio", "ampiezz"),
+    },
+    "grammatica": {
+        "label": "Grammatica e morfologia",
+        "focus": "flessione, caso, genere, numero, tempo, modo, persona, radice e suffissi",
+        "cues": (
+            "grammat",
+            "morfolog",
+            "nominativ",
+            "genitiv",
+            "dativ",
+            "accusativ",
+            "vocativ",
+            "particip",
+            "infinit",
+            "ottativ",
+            "congiuntiv",
+            "indicativ",
+            "imperativ",
+            "aorist",
+            "present",
+            "imperfett",
+            "futur",
+            "perfett",
+            "singolar",
+            "plural",
+            "maschil",
+            "femminil",
+            "neutr",
+            "concord",
+            "desinenz",
+            "radic",
+            "prefiss",
+            "suffiss",
+            "articol",
+            "pronom",
+            "avverbi",
+            "particell",
+            "preposiz",
+        ),
+    },
+    "sintassi": {
+        "label": "Sintassi",
+        "focus": "reggenze verbali/preposizionali, correlazioni, dipendenze e struttura del periodo",
+        "cues": (
+            "sintass",
+            "sintatt",
+            "regg",
+            "costruz",
+            "proposiz",
+            "period",
+            "correlaz",
+            "soggett",
+            "oggett",
+            "predicat",
+            "dipend",
+            "protasi",
+            "apodosi",
+            "subordinat",
+            "coordinat",
+            "relativ",
+            "condizional",
+            "negazion",
+            "incis",
+            "complement",
+        ),
+    },
+    "attestazioni": {
+        "label": "Attestazioni e luoghi paralleli",
+        "focus": "conferma lessicale o formulare tramite loci similes nei passi recuperati",
+        "cues": (
+            "attest",
+            "parallel",
+            "loci",
+            "locus",
+            "similes",
+            "corpus",
+            "font",
+            "pass",
+            "occorrenz",
+            "iunctur",
+            "citaz",
+            "esemp",
+        ),
+    },
+    "contesto": {
+        "label": "Contesto micro e macro",
+        "focus": "coerenza argomentativa, polemica, lessicale e dottrinale con l'opera e il genere",
+        "cues": (
+            "contest",
+            "micro",
+            "macro",
+            "argoment",
+            "dottrin",
+            "filosof",
+            "polemic",
+            "retoric",
+            "semantic",
+            "sens",
+            "concett",
+            "interlocut",
+            "gener",
+            "stil",
+        ),
+    },
+    "paleografia": {
+        "label": "Vincoli paleografico-testuali osservabili",
+        "focus": (
+            "compatibilità ortografica con le lettere superstiti adiacenti alla lacuna, "
+            "confini di parola, elisioni, crasi e scriptio continua"
+        ),
+        "cues": (
+            "paleograf",
+            "affiss",
+            "prefiss",
+            "suffiss",
+            "superstit",
+            "bord",
+            "elis",
+            "cras",
+            "ortograf",
+            "raddoppi",
+            "scriptio",
+            "confin",
+            "sequenz",
+            "terminaz",
+            "inizial",
+            "final",
+        ),
+    },
+}
+
+_ITALIAN_REF_STOPWORDS = frozenset(
+    {
+        "anche",
+        "alla",
+        "alle",
+        "allo",
+        "all",
+        "come",
+        "con",
+        "contesto",
+        "dalla",
+        "dalle",
+        "dallo",
+        "degli",
+        "dei",
+        "della",
+        "delle",
+        "dello",
+        "deve",
+        "dove",
+        "dunque",
+        "essere",
+        "forma",
+        "frase",
+        "gli",
+        "il",
+        "inoltre",
+        "integrazione",
+        "lacuna",
+        "lettera",
+        "lettere",
+        "nel",
+        "nella",
+        "nelle",
+        "nello",
+        "non",
+        "oppure",
+        "parola",
+        "parole",
+        "per",
+        "perche",
+        "però",
+        "più",
+        "prima",
+        "può",
+        "quale",
+        "quindi",
+        "restituisce",
+        "richiede",
+        "rispetto",
+        "secondo",
+        "segue",
+        "seguente",
+        "sequenza",
+        "solo",
+        "sono",
+        "sotto",
+        "stesso",
+        "sulla",
+        "tale",
+        "tra",
+        "una",
+        "uno",
+        "verso",
+    }
+)
+
+
+def _normalize_motivation_tag_list(raw_tags: Any) -> list[str]:
+    """Normalizza i tag di motivazione canonici accettando lista, stringa o `None`."""
+    if not raw_tags:
+        return []
+    if isinstance(raw_tags, str):
+        items = [tok.strip().lower() for tok in re.split(r"[,;/]+", raw_tags) if tok.strip()]
+    else:
+        items = [str(tok).strip().lower() for tok in raw_tags if tok and str(tok).strip()]
+    canonical: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item in DATASET_REASONING_AXES and item not in seen:
+            seen.add(item)
+            canonical.append(item)
+    return canonical
+
+
+def _resolve_rag_test_gap_bounds(
+    case: RagTestCase,
+    gap_len_mode: Literal["dots_adaptive", "dots_strict", "gold_oracle"] = "dots_adaptive",
+) -> tuple[int, int]:
+    """Determina `(n_chars, char_tolerance)` coerenti con `evaluation.py`."""
+    if gap_len_mode == "gold_oracle":
+        return max(1, int(case.gap_length_gold or case.gap_length_dots or 1)), 0
+    if gap_len_mode == "dots_strict":
+        return max(1, int(case.gap_length_dots or 1)), 0
+    return max(1, int(case.gap_length_dots or 1)), int(case.char_tolerance_hint or 0)
+
+
+def _build_observable_paleography_note(case: RagTestCase) -> str:
+    """
+    Traduce la presenza di vincoli paleografici in soli indizi osservabili dal testo
+    (affissi superstiti, elisioni, crasi, scriptio continua), escludendo codici diplomatici.
+    """
+    try:
+        meta = extract_lacuna_metadata(case.x)
+    except Exception:
+        return ""
+    w_pref = meta.get("word_prefix") or ""
+    w_suff = meta.get("word_suffix") or ""
+    parts: list[str] = []
+    if w_pref and w_suff:
+        parts.append(f"compatibilità con il prefisso '{w_pref}' e il suffisso '{w_suff}' in scriptio continua")
+    elif w_pref:
+        parts.append(f"continuità ortografica dopo il prefisso '{w_pref}'")
+    elif w_suff:
+        parts.append(f"continuità ortografica prima del suffisso '{w_suff}'")
+    else:
+        parts.append("confini di parola compatibili con i token adiacenti")
+    if "’" in case.x or "'" in case.x:
+        parts.append("verifica di eventuale elisione o crasi")
+    return "; ".join(parts)
+
+
+def synthesize_clean_gold_reasoning(case: RagTestCase) -> str:
+    """
+    Sintetizza una Chain-of-Thought filologica pulita e strutturata sugli assi osservabili
+    a partire dalle annotazioni del dataset (escludendo codici di tracce diplomatiche).
+    """
+    clauses: list[str] = []
+    if case.space_note:
+        clauses.append(f"Spazio: {case.space_note.strip().rstrip('.')}.")
+    elif case.gap_length_dots:
+        clauses.append(f"Spazio: lacuna stimata di {case.gap_length_dots} lettere.")
+
+    if "paleografia" in (case.motivation_tags or []) or case.paleography_note:
+        obs_paleo = _build_observable_paleography_note(case)
+        if obs_paleo:
+            clauses.append(f"Vincoli testuali: {obs_paleo}.")
+
+    if case.gold_reasoning:
+        clauses.append(f"Grammatica e sintassi: {case.gold_reasoning.strip().rstrip('.')}.")
+    if case.gold_parallels:
+        clauses.append(f"Attestazioni e luoghi paralleli: {case.gold_parallels.strip().rstrip('.')}.")
+    if case.macro_context_note:
+        clauses.append(f"Contesto: {case.macro_context_note.strip().rstrip('.')}.")
+
+    if not clauses:
+        clauses.append(
+            "Analisi filologica guidata da spazio in lacuna, morfologia, sintassi e riscontro nei passi paralleli."
+        )
+    return " ".join(clauses)
+
+
+def rag_test_cases_to_dspy_examples(
+    cases: Sequence[RagTestCase],
+    retriever: GreekHybridRetriever | None = None,
+    top_k_passages: int = RAG_TOP_K_PASSAGES,
+    gap_len_mode: Literal["dots_adaptive", "dots_strict", "gold_oracle"] = "dots_adaptive",
+    use_tlg_categories: bool = True,
+    demo_num_candidates: int = 5,
+) -> list[dspy.Example]:
+    """
+    Converte una sequenza di `RagTestCase` in `dspy.Example` pronti per l'ottimizzazione DSPy.
+    Gli input di runtime (`with_inputs`) includono esclusivamente campi disponibili in inferenza;
+    le annotazioni di ragionamento sono salvate solo come metadati di training.
+    """
+    examples: list[dspy.Example] = []
+    for case in cases:
+        if not case.x or not case.y:
+            continue
+
+        n_chars, char_tol = _resolve_rag_test_gap_bounds(case, gap_len_mode)
+        try:
+            meta = extract_lacuna_metadata(case.x, n_chars=n_chars, char_tolerance=char_tol)
+        except ValueError:
+            continue
+
+        norm_targets: list[str] = []
+        for raw_y in case.y:
+            y_norm = normalize_greek(raw_y, case_folding="fold", strip_diacritics_flag=True)
+            y_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", y_norm).strip()
+            if y_norm and y_norm not in norm_targets:
+                norm_targets.append(y_norm)
+        if not norm_targets:
+            continue
+
+        norm_alts: list[str] = []
+        for raw_alt in case.alternatives or []:
+            alt_norm = normalize_greek(raw_alt, case_folding="fold", strip_diacritics_flag=True)
+            alt_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", alt_norm).strip()
+            if alt_norm and alt_norm not in norm_targets and alt_norm not in norm_alts:
+                norm_alts.append(alt_norm)
+
+        effective_cats = (
+            normalize_text_categories(case.text_categories)
+            if use_tlg_categories and case.text_categories
+            else []
+        )
+        text_category_str = ", ".join(effective_cats)
+        gap_constraints_str = format_gap_constraints(
+            min_chars=meta["min_chars"],
+            max_chars=meta["max_chars"],
+            word_prefix=meta["word_prefix"],
+            word_suffix=meta["word_suffix"],
+        )
+
+        retrieved_passages: list[str] = []
+        if retriever is not None and top_k_passages > 0:
+            try:
+                ret_pred = retriever(
+                    query=meta["context_with_gap"],
+                    k=top_k_passages,
+                    word_prefix=meta["word_prefix"],
+                    word_suffix=meta["word_suffix"],
+                    exclude_query_overlap=True,
+                )
+                retrieved_passages = list(getattr(ret_pred, "passages", []) or [])
+            except Exception:
+                retrieved_passages = []
+
+        clean_cot = synthesize_clean_gold_reasoning(case)
+        gold_cands: list[GreekCandidate] = [
+            GreekCandidate(
+                supplement=tgt,
+                confidence=0.95 if idx == 0 else 0.85,
+                rationale=(
+                    case.gold_reasoning.strip()[:140]
+                    if case.gold_reasoning
+                    else "Integrazione conforme a spazio, sintassi e contesto."
+                ),
+            )
+            for idx, tgt in enumerate(norm_targets[:demo_num_candidates])
+        ]
+        for alt in norm_alts:
+            if len(gold_cands) >= demo_num_candidates:
+                break
+            if meta["min_chars"] <= _greek_char_len(alt) <= meta["max_chars"]:
+                gold_cands.append(
+                    GreekCandidate(
+                        supplement=alt,
+                        confidence=0.60,
+                        rationale="Alternativa filologicamente plausibile rispetto al contesto e allo spazio.",
+                    )
+                )
+
+        ex = dspy.Example(
+            context_with_gap=meta["context_with_gap"],
+            text_category=text_category_str,
+            min_chars=meta["min_chars"],
+            max_chars=meta["max_chars"],
+            word_prefix=meta["word_prefix"],
+            word_suffix=meta["word_suffix"],
+            gap_constraints=gap_constraints_str,
+            retrieved_passages=retrieved_passages,
+            num_candidates=demo_num_candidates,
+            philological_reasoning=clean_cot,
+            candidates=gold_cands,
+            # Campi solo-training esclusi rigorosamente da `.with_inputs(...)`
+            gold_supplement=norm_targets[0],
+            gold_targets=norm_targets,
+            gold_alternatives=norm_alts,
+            motivation_tags=_normalize_motivation_tag_list(case.motivation_tags),
+            space_note=case.space_note,
+            gold_reasoning=case.gold_reasoning,
+            gold_parallels=case.gold_parallels,
+            macro_context_note=case.macro_context_note,
+            has_paleography_note=bool(case.paleography_note),
+            difficulty=case.difficulty,
+            papyrus=case.papyrus,
+            case_id=case.case_id,
+        ).with_inputs(
+            "context_with_gap",
+            "text_category",
+            "min_chars",
+            "max_chars",
+            "word_prefix",
+            "word_suffix",
+        )
+        examples.append(ex)
+
+    return examples
+
+
+def _extract_reference_keywords(
+    reference_reasoning: str,
+    reference_parallels: str,
+    reference_macro_context: str,
+) -> tuple[set[str], set[str]]:
+    """Estrae termini greci normalizzati e parole chiave filologiche dalle note di riferimento."""
+    combined = " ".join(
+        p.strip()
+        for p in (reference_reasoning, reference_parallels, reference_macro_context)
+        if p and p.strip()
+    )
+    if not combined:
+        return set(), set()
+
+    greek_tokens: set[str] = set()
+    for tok in re.findall(r"[\u0370-\u03ff\u1f00-\u1fff]+", combined):
+        norm = normalize_greek(tok, case_folding="fold", strip_diacritics_flag=True)
+        norm = re.sub(r"[\s\u200B-\u200D\uFEFF]+", "", norm)
+        if len(norm) >= 3:
+            greek_tokens.add(norm)
+
+    latin_keywords: set[str] = set()
+    for tok in re.findall(r"[a-zA-ZàèéìòùÀÈÉÌÒÙ]{4,}", combined.lower()):
+        if tok not in _ITALIAN_REF_STOPWORDS:
+            latin_keywords.add(tok)
+
+    return greek_tokens, latin_keywords
+
+
+def score_dataset_reasoning_alignment(
+    reasoning: str,
+    motivation_tags: Sequence[str] | str | None = None,
+    reference_reasoning: str = "",
+    reference_parallels: str = "",
+    reference_macro_context: str = "",
+    space_note: str = "",
+    candidates: Sequence[Any] = (),
+    text_categories: Sequence[str] | str | None = None,
+) -> tuple[float, list[str], dict[str, float]]:
+    """
+    Valuta in modo deterministico l'allineamento della CoT (`philological_reasoning` +
+    `rationale` Top-3) alle categorie/assi di ragionamento del dataset strutturato:
+    - Sostanza del ragionamento (peso 0.20)
+    - Copertura degli assi attivi in `motivation_tags` (peso 0.40)
+    - Ancoraggio lessicale/filologico alle annotazioni di riferimento (peso 0.25)
+    - Copertura della CoT di 2° livello nei candidati Top-3 (peso 0.15)
+    Restituisce `(score in [0.0, 1.0], note_di_feedback, axis_breakdown)`.
+    """
+    clean_reasoning = (reasoning or "").strip()
+    lower_reasoning = clean_reasoning.lower()
+    feedback_notes: list[str] = []
+
+    rationale_texts = [
+        str(getattr(c, "rationale", "") or "").strip()
+        for c in (candidates or ())[:3]
+        if str(getattr(c, "rationale", "") or "").strip()
+    ]
+    combined_lower = f"{lower_reasoning} {' '.join(rationale_texts).lower()}".strip()
+    combined_greek_norm = normalize_greek(
+        f"{clean_reasoning} {' '.join(rationale_texts)}",
+        case_folding="fold",
+        strip_diacritics_flag=True,
+    )
+
+    # 1. Sostanza (peso 0.20)
+    if len(clean_reasoning) >= 60:
+        substance_score = 0.20
+    elif len(clean_reasoning) >= 25:
+        substance_score = 0.10
+        feedback_notes.append(
+            "Il ragionamento filologico di 1° livello è sintetico (<60 caratteri)."
+        )
+    else:
+        substance_score = 0.0
+        feedback_notes.append(
+            "Manca un ragionamento filologico articolato lungo gli assi richiesti."
+        )
+
+    # 2. Copertura degli assi attivi in motivation_tags (peso 0.40)
+    active_axes = _normalize_motivation_tag_list(motivation_tags)
+    if not active_axes:
+        active_axes = ["spazio", "grammatica", "sintassi"]
+
+    axis_breakdown: dict[str, float] = {}
+    missed_axes: list[str] = []
+    for axis in active_axes:
+        axis_meta = DATASET_REASONING_AXES[axis]
+        cues = axis_meta["cues"]
+        hits = sum(1 for cue in cues if cue in combined_lower)
+        label_hit = axis_meta["label"].split()[0].lower() in combined_lower
+        if hits >= 2 or (hits >= 1 and label_hit):
+            axis_breakdown[axis] = 1.0
+        elif hits == 1:
+            axis_breakdown[axis] = 0.6
+        else:
+            axis_breakdown[axis] = 0.0
+            missed_axes.append(f"'{axis_meta['label']}' ({axis_meta['focus']})")
+
+    axis_coverage_score = 0.40 * (
+        sum(axis_breakdown.values()) / max(1, len(active_axes))
+    )
+    if missed_axes:
+        feedback_notes.append(
+            f"Assi di ragionamento trascurati nella CoT: {'; '.join(missed_axes)}."
+        )
+
+    # 3. Ancoraggio alle note filologiche di riferimento (peso 0.25)
+    ref_greek, ref_latin = _extract_reference_keywords(
+        reference_reasoning=reference_reasoning,
+        reference_parallels=reference_parallels,
+        reference_macro_context=reference_macro_context,
+    )
+    if space_note:
+        for tok in re.findall(r"[a-zA-ZàèéìòùÀÈÉÌÒÙ]{4,}", space_note.lower()):
+            if tok not in _ITALIAN_REF_STOPWORDS:
+                ref_latin.add(tok)
+
+    if ref_greek or ref_latin:
+        pred_greek_tokens = set(re.findall(r"[\u0370-\u03ff\u1f00-\u1fff]+", combined_greek_norm))
+        greek_hits = sum(
+            1
+            for g in ref_greek
+            if g in pred_greek_tokens or g in combined_greek_norm
+        )
+        latin_hits = sum(1 for kw in ref_latin if kw[:5] in combined_lower)
+        total_ref_hits = greek_hits + latin_hits
+        if total_ref_hits >= 3:
+            ref_grounding_score = 0.25
+        elif total_ref_hits == 2:
+            ref_grounding_score = 0.18
+        elif total_ref_hits == 1:
+            ref_grounding_score = 0.10
+        else:
+            ref_grounding_score = 0.0
+            feedback_notes.append(
+                "La CoT non richiama i vincoli grammaticali, sintattici o i paralleli specifici del passo."
+            )
+    else:
+        base_score, _ = score_philological_reasoning(
+            reasoning=clean_reasoning,
+            text_categories=text_categories,
+            candidates=candidates,
+        )
+        ref_grounding_score = 0.25 * base_score
+
+    # 4. Copertura della CoT di 2° livello nei candidati Top-3 (peso 0.15)
+    top_slice = list((candidates or ())[:3])
+    if top_slice:
+        rationale_ratio = sum(
+            1 for c in top_slice if str(getattr(c, "rationale", "") or "").strip()
+        ) / len(top_slice)
+        rationale_score = 0.15 * rationale_ratio
+        if rationale_ratio < 1.0:
+            feedback_notes.append(
+                "Alcuni candidati Top-3 sono privi di `rationale` (CoT di 2° livello)."
+            )
+    else:
+        rationale_score = 0.0
+
+    total = min(
+        1.0,
+        max(0.0, substance_score + axis_coverage_score + ref_grounding_score + rationale_score),
+    )
+    return float(total), feedback_notes, axis_breakdown
+
+
+class ReasoningAlignmentJudgeSignature(dspy.Signature):
+    """Valuta in modo rigoroso quanto la Chain-of-Thought filologica prodotta dal modello
+    copra gli assi di ragionamento attesi e le annotazioni di riferimento."""
+
+    predicted_reasoning: str = dspy.InputField(
+        desc="Ragionamento filologico generato dal modello (CoT di 1° livello e rationale)."
+    )
+    active_axes: str = dspy.InputField(
+        desc="Assi di ragionamento filologico prioritari per il caso (es. spazio, grammatica, sintassi, attestazioni, contesto, paleografia)."
+    )
+    reference_notes: str = dspy.InputField(
+        desc="Annotazioni filologiche di riferimento per verificare coerenza e completezza."
+    )
+
+    alignment_score: float = dspy.OutputField(
+        desc="Punteggio numerico di allineamento compreso tra 0.0 e 1.0."
+    )
+    critique: str = dspy.OutputField(
+        desc="Breve critica in italiano sugli eventuali assi di ragionamento mancanti o imprecisi."
+    )
+
+
+def score_reasoning_with_llm_judge(
+    reasoning: str,
+    motivation_tags: Sequence[str] | str | None = None,
+    reference_reasoning: str = "",
+    reference_parallels: str = "",
+    reference_macro_context: str = "",
+    space_note: str = "",
+    judge_lm: dspy.BaseLM | None = None,
+) -> tuple[float | None, str]:
+    """Valutazione opzionale tramite LLM-as-a-Judge (opt-in con `--llm-judge`)."""
+    active_axes = _normalize_motivation_tag_list(motivation_tags)
+    axes_desc = ", ".join(
+        DATASET_REASONING_AXES[a]["label"] for a in active_axes
+    ) or "Spazio, Grammatica, Sintassi"
+    ref_parts = [
+        f"{lbl}: {txt.strip()}"
+        for lbl, txt in (
+            ("Spazio", space_note),
+            ("Grammatica/Sintassi", reference_reasoning),
+            ("Paralleli", reference_parallels),
+            ("Contesto", reference_macro_context),
+        )
+        if txt and txt.strip()
+    ]
+    if not ref_parts:
+        return None, ""
+
+    try:
+        predictor = dspy.Predict(ReasoningAlignmentJudgeSignature)
+        ctx = dspy.context(lm=judge_lm) if judge_lm is not None else dspy.context()
+        with ctx:
+            out = predictor(
+                predicted_reasoning=reasoning,
+                active_axes=axes_desc,
+                reference_notes=" | ".join(ref_parts),
+            )
+        raw_score = getattr(out, "alignment_score", None)
+        if isinstance(raw_score, str):
+            m = re.search(r"0?\.\d+|1(?:\.0+)?|0", raw_score)
+            raw_score = float(m.group(0)) if m else None
+        if raw_score is None:
+            return None, ""
+        score = min(1.0, max(0.0, float(raw_score)))
+        critique = str(getattr(out, "critique", "") or "").strip()
+        return score, critique
+    except Exception:
+        return None, ""
+
+
+class GuidedReasoningTeacher(GreekRAGInfiller):
+    """
+    Teacher usato esclusivamente durante la compilazione (`MIPROv2` / `BootstrapFewShot`)
+    per distillare dimostrazioni CoT allineate alle categorie di ragionamento del dataset
+    senza esporre campi extra nelle Signature né causare data leakage a inferenza/test.
+    """
+
+    def __init__(
+        self,
+        guidance_by_context: dict[str, dict[str, Any]] | None = None,
+        retriever: GreekHybridRetriever | None = None,
+        top_k_passages: int = 5,
+        enable_refinement: bool = True,
+        default_exclude_query_overlap: bool = True,
+    ) -> None:
+        super().__init__(
+            retriever=retriever,
+            top_k_passages=top_k_passages,
+            enable_refinement=enable_refinement,
+            default_exclude_query_overlap=default_exclude_query_overlap,
+        )
+        self._guidance_by_context: dict[str, dict[str, Any]] = dict(guidance_by_context or {})
+        self._sig_lock = threading.Lock()
+
+    @classmethod
+    def from_examples(
+        cls,
+        trainset: Sequence[dspy.Example],
+        retriever: GreekHybridRetriever | None = None,
+        top_k_passages: int = 5,
+        enable_refinement: bool = True,
+        default_exclude_query_overlap: bool = True,
+    ) -> GuidedReasoningTeacher:
+        """Indicizza esclusivamente gli esempi del `trainset` per fornire steering solo in training."""
+        guidance_map: dict[str, dict[str, Any]] = {}
+        for ex in trainset:
+            ctx = str(getattr(ex, "context_with_gap", "") or "").strip()
+            if not ctx:
+                continue
+            tags = _normalize_motivation_tag_list(getattr(ex, "motivation_tags", None))
+            guidance_map[ctx] = {
+                "motivation_tags": tags,
+                "space_note": str(getattr(ex, "space_note", "") or "").strip(),
+                "gold_reasoning": str(getattr(ex, "gold_reasoning", "") or "").strip(),
+                "gold_parallels": str(getattr(ex, "gold_parallels", "") or "").strip(),
+                "macro_context_note": str(getattr(ex, "macro_context_note", "") or "").strip(),
+                "has_paleography": bool(getattr(ex, "has_paleography_note", False)),
+            }
+        return cls(
+            guidance_by_context=guidance_map,
+            retriever=retriever,
+            top_k_passages=top_k_passages,
+            enable_refinement=enable_refinement,
+            default_exclude_query_overlap=default_exclude_query_overlap,
+        )
+
+    def _build_steering_addendum(self, guidance: dict[str, Any]) -> str:
+        """Costruisce un addendum di steering pulito basato sugli assi attivi dell'esempio."""
+        tags = guidance.get("motivation_tags") or []
+        axis_lines = [
+            f"- {DATASET_REASONING_AXES[t]['label']}: {DATASET_REASONING_AXES[t]['focus']}"
+            for t in tags
+            if t in DATASET_REASONING_AXES
+        ]
+        if not axis_lines:
+            axis_lines = [
+                f"- {DATASET_REASONING_AXES[t]['label']}: {DATASET_REASONING_AXES[t]['focus']}"
+                for t in ("spazio", "grammatica", "sintassi")
+            ]
+
+        cues_parts: list[str] = []
+        if guidance.get("space_note"):
+            cues_parts.append(f"Spazio atteso: {guidance['space_note'][:120]}")
+        if guidance.get("gold_reasoning"):
+            cues_parts.append(f"Snodo grammaticale/sintattico: {guidance['gold_reasoning'][:220]}")
+        if guidance.get("gold_parallels"):
+            cues_parts.append(f"Riferimenti paralleli: {guidance['gold_parallels'][:180]}")
+        if guidance.get("macro_context_note"):
+            cues_parts.append(f"Contesto dell'opera: {guidance['macro_context_note'][:180]}")
+
+        lines = [
+            "GUIDA DI RAGIONAMENTO PER QUESTO ESEMPIO DI TRAINING (distilla una CoT rigorosa "
+            "giustificandola solo con evidenze osservabili nel frammento, nei vincoli di lacuna "
+            "e nei passi paralleli, senza citare note esterne né codici diplomatici di tracce):",
+            *axis_lines,
+        ]
+        if cues_parts:
+            lines.append("Elementi filologici chiave da verificare ed esplicitare nella CoT:")
+            lines.extend(f"  * {p}" for p in cues_parts)
+        return "\n".join(lines)
+
+    def forward(
+        self,
+        context_with_gap: str,
+        min_chars: int | None = None,
+        max_chars: int | None = None,
+        word_prefix: str | None = None,
+        word_suffix: str | None = None,
+        num_candidates: int = 20,
+        exclude_query_overlap: bool | None = None,
+        human_feedback: str = "",
+        rejected_candidates: list[str] | None = None,
+        text_category: str | typing.Sequence[str] | None = None,
+    ) -> dspy.Prediction:
+        try:
+            clean_ctx = extract_lacuna_metadata(context_with_gap)["context_with_gap"]
+        except Exception:
+            clean_ctx = (context_with_gap or "").strip()
+
+        guidance = self._guidance_by_context.get(clean_ctx)
+        if not guidance:
+            return super().forward(
+                context_with_gap=context_with_gap,
+                min_chars=min_chars,
+                max_chars=max_chars,
+                word_prefix=word_prefix,
+                word_suffix=word_suffix,
+                num_candidates=num_candidates,
+                exclude_query_overlap=exclude_query_overlap,
+                human_feedback=human_feedback,
+                rejected_candidates=rejected_candidates,
+                text_category=text_category,
+            )
+
+        addendum = self._build_steering_addendum(guidance)
+        with self._sig_lock:
+            orig_sig = self.generate_infill.signature
+            try:
+                self.generate_infill.signature = orig_sig.with_instructions(
+                    f"{orig_sig.instructions}\n\n{addendum}"
+                )
+                return super().forward(
+                    context_with_gap=context_with_gap,
+                    min_chars=min_chars,
+                    max_chars=max_chars,
+                    word_prefix=word_prefix,
+                    word_suffix=word_suffix,
+                    num_candidates=num_candidates,
+                    exclude_query_overlap=exclude_query_overlap,
+                    human_feedback=human_feedback,
+                    rejected_candidates=rejected_candidates,
+                    text_category=text_category,
+                )
+            finally:
+                self.generate_infill.signature = orig_sig
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> GuidedReasoningTeacher:
+        copied = GuidedReasoningTeacher(
+            guidance_by_context={k: dict(v) for k, v in self._guidance_by_context.items()},
+            retriever=self.retriever,
+            top_k_passages=self.top_k_passages,
+            enable_refinement=self.enable_refinement,
+            default_exclude_query_overlap=self.default_exclude_query_overlap,
+        )
+        copied.generate_infill.signature = self.generate_infill.signature
+        copied.refine_infill.signature = self.refine_infill.signature
+        copied.generate_infill.demos = list(self.generate_infill.demos)
+        copied.refine_infill.demos = list(self.refine_infill.demos)
+        return copied
+
 
 def score_philological_reasoning(
     reasoning: str,
@@ -544,13 +1379,35 @@ def score_philological_reasoning(
 def _evaluate_prediction_components(
     example: dspy.Example,
     pred: dspy.Prediction,
+    use_llm_judge: bool = False,
+    judge_lm: dspy.BaseLM | None = None,
 ) -> dict[str, Any]:
     """Calcola tutte le sotto-metriche filologiche e di ragionamento per `example`/`pred`."""
-    gold = getattr(example, "gold_supplement", "") or ""
-    gold_norm = normalize_greek(gold, case_folding="fold", strip_diacritics_flag=True)
-    gold_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", gold_norm).strip()
-    if not gold_norm:
+    raw_targets = getattr(example, "gold_targets", None) or []
+    gold_norms: list[str] = []
+    for raw_t in raw_targets:
+        t_norm = normalize_greek(str(raw_t), case_folding="fold", strip_diacritics_flag=True)
+        t_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", t_norm).strip()
+        if t_norm and t_norm not in gold_norms:
+            gold_norms.append(t_norm)
+
+    if not gold_norms:
+        gold = getattr(example, "gold_supplement", "") or ""
+        gold_norm = normalize_greek(gold, case_folding="fold", strip_diacritics_flag=True)
+        gold_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", gold_norm).strip()
+        if gold_norm:
+            gold_norms.append(gold_norm)
+
+    if not gold_norms:
         return {"valid": False, "score": 0.0, "gold_norm": ""}
+
+    gold_norm = gold_norms[0]
+    alt_norms: list[str] = []
+    for raw_alt in getattr(example, "gold_alternatives", None) or []:
+        a_norm = normalize_greek(str(raw_alt), case_folding="fold", strip_diacritics_flag=True)
+        a_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", a_norm).strip()
+        if a_norm and a_norm not in gold_norms and a_norm not in alt_norms:
+            alt_norms.append(a_norm)
 
     raw_cands = coerce_dspy_candidates(getattr(pred, "candidates", []))
     if not raw_cands:
@@ -577,27 +1434,78 @@ def _evaluate_prediction_components(
     if not norm_supps:
         return {"valid": False, "score": 0.0, "gold_norm": gold_norm, "no_cands": True}
 
-    top1_em = 1.0 if norm_supps[0] == gold_norm else 0.0
-    top5_em = 1.0 if gold_norm in norm_supps[:5] else 0.0
-    cer_top1 = compute_cer(norm_supps[0], gold_norm)
+    gold_set = set(gold_norms)
+    alt_set = set(alt_norms)
+    top1_em = 1.0 if norm_supps[0] in gold_set else 0.0
+    top5_em = 1.0 if any(s in gold_set for s in norm_supps[:5]) else 0.0
+    plausible_top1 = 1.0 if (norm_supps[0] in gold_set or norm_supps[0] in alt_set) else 0.0
+    plausible_top5 = 1.0 if any((s in gold_set or s in alt_set) for s in norm_supps[:5]) else 0.0
+
+    cer_top1 = min(compute_cer(norm_supps[0], g) for g in gold_norms)
     char_acc = max(0.0, 1.0 - cer_top1)
     valid_len_ratio = valid_len_count / len(norm_supps)
 
     reasoning_text = str(getattr(pred, "philological_reasoning", "") or "")
     example_cats = normalize_text_categories(getattr(example, "text_category", None))
-    reasoning_score, reasoning_notes = score_philological_reasoning(
-        reasoning=reasoning_text,
-        text_categories=example_cats,
-        candidates=raw_cands,
-    )
 
-    total_score = float(
-        0.40 * top1_em
-        + 0.15 * top5_em
-        + 0.15 * char_acc
-        + 0.10 * valid_len_ratio
-        + 0.20 * reasoning_score
-    )
+    motivation_tags = _normalize_motivation_tag_list(getattr(example, "motivation_tags", None))
+    ref_reasoning = str(getattr(example, "gold_reasoning", "") or "").strip()
+    ref_parallels = str(getattr(example, "gold_parallels", "") or "").strip()
+    ref_macro = str(getattr(example, "macro_context_note", "") or "").strip()
+    space_note = str(getattr(example, "space_note", "") or "").strip()
+    has_dataset_reasoning = bool(motivation_tags or ref_reasoning or ref_parallels or ref_macro)
+
+    axis_breakdown: dict[str, float] = {}
+    if has_dataset_reasoning:
+        reasoning_score, reasoning_notes, axis_breakdown = score_dataset_reasoning_alignment(
+            reasoning=reasoning_text,
+            motivation_tags=motivation_tags,
+            reference_reasoning=ref_reasoning,
+            reference_parallels=ref_parallels,
+            reference_macro_context=ref_macro,
+            space_note=space_note,
+            candidates=raw_cands,
+            text_categories=example_cats,
+        )
+        if use_llm_judge:
+            judge_score, judge_critique = score_reasoning_with_llm_judge(
+                reasoning=reasoning_text,
+                motivation_tags=motivation_tags,
+                reference_reasoning=ref_reasoning,
+                reference_parallels=ref_parallels,
+                reference_macro_context=ref_macro,
+                space_note=space_note,
+                judge_lm=judge_lm,
+            )
+            if judge_score is not None:
+                reasoning_score = 0.5 * reasoning_score + 0.5 * judge_score
+                if judge_critique:
+                    reasoning_notes.append(f"Giudice LLM: {judge_critique}")
+
+        # Credito parziale (0.5) per le alternative plausibili annotate nel dataset
+        eff_top1 = 1.0 if top1_em >= 1.0 else (0.5 if plausible_top1 >= 1.0 else 0.0)
+        eff_top5 = 1.0 if top5_em >= 1.0 else (0.5 if plausible_top5 >= 1.0 else 0.0)
+        total_score = float(
+            0.35 * eff_top1
+            + 0.15 * eff_top5
+            + 0.15 * char_acc
+            + 0.10 * valid_len_ratio
+            + 0.25 * reasoning_score
+        )
+    else:
+        reasoning_score, reasoning_notes = score_philological_reasoning(
+            reasoning=reasoning_text,
+            text_categories=example_cats,
+            candidates=raw_cands,
+        )
+        total_score = float(
+            0.40 * top1_em
+            + 0.15 * top5_em
+            + 0.15 * char_acc
+            + 0.10 * valid_len_ratio
+            + 0.20 * reasoning_score
+        )
+
     return {
         "valid": True,
         "score": total_score,
@@ -605,11 +1513,16 @@ def _evaluate_prediction_components(
         "top1_supp": norm_supps[0],
         "top1_em": top1_em,
         "top5_em": top5_em,
+        "plausible_top1": plausible_top1,
+        "plausible_top5": plausible_top5,
         "char_acc": char_acc,
         "valid_len_ratio": valid_len_ratio,
         "min_chars": min_chars,
         "max_chars": max_chars,
         "example_cats": example_cats,
+        "has_dataset_reasoning": has_dataset_reasoning,
+        "motivation_tags": motivation_tags,
+        "axis_breakdown": axis_breakdown,
         "reasoning_score": reasoning_score,
         "reasoning_notes": reasoning_notes,
     }
@@ -619,30 +1532,61 @@ def greek_infilling_dspy_metric(
     example: dspy.Example,
     pred: dspy.Prediction,
     trace: Any = None,
+    *,
+    use_llm_judge: bool = False,
+    judge_lm: dspy.BaseLM | None = None,
 ) -> float | bool:
     """
-    Metrica filologica multi-criterio per l'ottimizzazione delle istruzioni DSPy:
-    - Top-1 Exact Match (peso 0.40)
-    - Top-5 Exact Match (peso 0.15)
-    - Character Accuracy `1 - CER` sul candidato Top-1 (peso 0.15)
-    - Rispetto della lunghezza della lacuna `min_chars..max_chars` (peso 0.10)
-    - Qualità del ragionamento filologico e aderenza alla categoria `<cla>` (peso 0.20)
+    Metrica filologica multi-criterio per l'ottimizzazione DSPy:
+    - Su esempi da dataset strutturato: combina Top-1/Top-5 Strict + credito parziale su
+      alternative plausibili, Character Accuracy `1 - CER`, rispetto lunghezza lacuna
+      e allineamento della CoT agli assi di ragionamento in `motivation_tags` (peso 0.25).
+    - Su esempi legacy (`DevCase` / `<cla>`): mantiene la formula storica con peso 0.20
+      su `score_philological_reasoning`.
 
-    Quando `trace is not None` (opzione legacy `BootstrapFewShot`), restituisce `True` solo se
-    la predizione contiene la gold label nella Top-5 oppure raggiunge Character Accuracy >= 0.60
-    rispettando la lunghezza della lacuna.
+    Quando `trace is not None` (bootstrapping few-shot), filtra le tracce imponendo anche
+    una soglia minima di qualità del ragionamento (`>= 0.45`) per esempi del dataset strutturato.
     """
-    comp = _evaluate_prediction_components(example, pred)
+    comp = _evaluate_prediction_components(
+        example,
+        pred,
+        use_llm_judge=use_llm_judge,
+        judge_lm=judge_lm,
+    )
     if not comp["valid"]:
         return False if trace is not None else 0.0
 
     if trace is not None:
-        return bool(
+        supp_ok = bool(
             comp["top5_em"] > 0.0
+            or comp.get("plausible_top5", 0.0) > 0.0
             or (comp["char_acc"] >= 0.60 and comp["valid_len_ratio"] >= 0.5)
         )
+        if comp.get("has_dataset_reasoning"):
+            return bool(supp_ok and comp["reasoning_score"] >= 0.45)
+        return supp_ok
 
     return float(comp["score"])
+
+
+def make_reasoning_dspy_metric(
+    use_llm_judge: bool = False,
+    judge_lm: dspy.BaseLM | None = None,
+):
+    """Restituisce una funzione metrica compatibile con i teleprompter DSPy configurata per il judge."""
+    if not use_llm_judge:
+        return greek_infilling_dspy_metric
+
+    def _metric(example: dspy.Example, pred: dspy.Prediction, trace: Any = None) -> float | bool:
+        return greek_infilling_dspy_metric(
+            example,
+            pred,
+            trace=trace,
+            use_llm_judge=True,
+            judge_lm=judge_lm,
+        )
+
+    return _metric
 
 
 def greek_infilling_gepa_metric(
@@ -651,12 +1595,20 @@ def greek_infilling_gepa_metric(
     trace: Any = None,
     pred_name: str | None = None,
     pred_trace: Any = None,
+    *,
+    use_llm_judge: bool = False,
+    judge_lm: dspy.BaseLM | None = None,
 ) -> dspy.Prediction:
     """
     Metrica con feedback testuale strutturato per `dspy.GEPA`, pensata per raffinare
-    le istruzioni di ragionamento filologico rispetto alla categoria `<cla>`.
+    le istruzioni di ragionamento filologico rispetto alle categorie `<cla>` e agli assi del dataset.
     """
-    comp = _evaluate_prediction_components(gold, pred)
+    comp = _evaluate_prediction_components(
+        gold,
+        pred,
+        use_llm_judge=use_llm_judge,
+        judge_lm=judge_lm,
+    )
     if not comp["valid"]:
         reason = (
             "Nessun candidato greco valido generato per la lacuna."
@@ -668,10 +1620,19 @@ def greek_infilling_gepa_metric(
     feedback_parts: list[str] = []
     if comp["top1_em"] >= 1.0:
         feedback_parts.append(f"Top-1 esatto ('{comp['gold_norm']}').")
+    elif comp.get("plausible_top1", 0.0) >= 1.0:
+        feedback_parts.append(
+            f"Top-1 è un'alternativa plausibile ('{comp['top1_supp']}') ma non il gold canonico ('{comp['gold_norm']}')."
+        )
     elif comp["top5_em"] >= 1.0:
         feedback_parts.append(
             f"Target '{comp['gold_norm']}' presente in Top-5 ma non in prima posizione "
             f"(Top-1 proposto: '{comp['top1_supp']}', char_acc={comp['char_acc']:.2f})."
+        )
+    elif comp.get("plausible_top5", 0.0) >= 1.0:
+        feedback_parts.append(
+            f"Alternativa plausibile in Top-5, ma gold '{comp['gold_norm']}' mancato "
+            f"(Top-1: '{comp['top1_supp']}', char_acc={comp['char_acc']:.2f})."
         )
     else:
         feedback_parts.append(
@@ -687,6 +1648,12 @@ def greek_infilling_gepa_metric(
 
     if comp["reasoning_notes"]:
         feedback_parts.extend(comp["reasoning_notes"])
+    elif comp.get("has_dataset_reasoning") and comp.get("motivation_tags"):
+        labels = [DATASET_REASONING_AXES[t]["label"] for t in comp["motivation_tags"] if t in DATASET_REASONING_AXES]
+        feedback_parts.append(
+            f"Ragionamento ben allineato agli assi '{', '.join(labels)}' "
+            f"(score={comp['reasoning_score']:.2f})."
+        )
     elif comp["example_cats"]:
         profile = get_reasoning_profile(comp["example_cats"])
         feedback_parts.append(
@@ -700,11 +1667,66 @@ def greek_infilling_gepa_metric(
     )
 
 
+def make_reasoning_gepa_metric(
+    use_llm_judge: bool = False,
+    judge_lm: dspy.BaseLM | None = None,
+):
+    """Restituisce una metrica `GEPA` configurata per l'eventuale LLM judge."""
+    if not use_llm_judge:
+        return greek_infilling_gepa_metric
+
+    def _gepa_metric(
+        gold: dspy.Example,
+        pred: dspy.Prediction,
+        trace: Any = None,
+        pred_name: str | None = None,
+        pred_trace: Any = None,
+    ) -> dspy.Prediction:
+        return greek_infilling_gepa_metric(
+            gold,
+            pred,
+            trace=trace,
+            pred_name=pred_name,
+            pred_trace=pred_trace,
+            use_llm_judge=True,
+            judge_lm=judge_lm,
+        )
+
+    return _gepa_metric
+
+
 def _clear_predictor_demos(program: dspy.Module) -> None:
     """Garantisce un programma puramente zero-shot azzerando eventuali `demos` residui."""
     for predictor in program.predictors():
         if hasattr(predictor, "demos"):
             predictor.demos = []
+
+
+def _sanitize_predictor_demos(program: dspy.Module) -> None:
+    """
+    Rimuove dai `demos` salvati nei predittori qualsiasi campo solo-training estraneo alla
+    Signature (`motivation_tags`, `gold_supplement`, `gold_reasoning`, ecc.) per prevenire
+    ogni data leakage nei checkpoint JSON serializzati.
+    """
+    for predictor in program.predictors():
+        demos = getattr(predictor, "demos", None)
+        if not demos:
+            continue
+        sig_fields = set(getattr(predictor.signature, "fields", {}).keys())
+        if not sig_fields:
+            continue
+        cleaned_demos: list[dict[str, Any]] = []
+        for demo in demos:
+            if isinstance(demo, dspy.Example):
+                raw_dict = dict(demo.toDict())
+            elif isinstance(demo, dict):
+                raw_dict = dict(demo)
+            else:
+                continue
+            filtered = {k: v for k, v in raw_dict.items() if k in sig_fields}
+            if filtered:
+                cleaned_demos.append(filtered)
+        predictor.demos = cleaned_demos
 
 
 def compile_greek_rag_infiller(
@@ -720,17 +1742,24 @@ def compile_greek_rag_infiller(
     mipro_auto: Literal["light", "medium", "heavy"] = "light",
     copro_breadth: int = 6,
     copro_depth: int = 2,
+    valset: Sequence[dspy.Example] | None = None,
+    teacher: dspy.Module | None = None,
+    use_guided_teacher: bool = False,
+    use_llm_judge: bool = False,
+    judge_lm: dspy.BaseLM | None = None,
+    mipro_num_trials: int | None = None,
+    mipro_num_candidates: int | None = None,
 ) -> GreekRAGInfiller:
     """
-    Compila `GreekRAGInfiller` ottimizzando in modalità zero-shot le istruzioni di
-    ragionamento filologico (`miprov2` con 0 demos di default, `copro` o `gepa`;
-    `bootstrap` resta disponibile solo come opzione legacy opt-in) e salva su disco il JSON.
+    Compila `GreekRAGInfiller` ottimizzando istruzioni di ragionamento filologico e/o
+    esempi few-shot CoT (`miprov2`, `copro`, `gepa`, `bootstrap`) e salva su disco il JSON
+    sanitizzato (privo di campi solo-training nei `demos`).
     """
     if not trainset:
         raise ValueError("Il trainset per la compilazione DSPy non può essere vuoto.")
 
     # Attiva sempre il filtro anti-data-leakage durante la compilazione per impedire che
-    # eventuali lacune sintetiche TLG recuperino il proprio passo sorgente non mascherato.
+    # eventuali lacune sintetiche o passi paralleli recuperino la soluzione non mascherata.
     student = GreekRAGInfiller(
         retriever=retriever,
         top_k_passages=top_k_passages,
@@ -738,31 +1767,67 @@ def compile_greek_rag_infiller(
         default_exclude_query_overlap=True,
     )
 
+    effective_teacher = teacher
+    if (
+        effective_teacher is None
+        and use_guided_teacher
+        and optimizer_type in {"miprov2", "bootstrap"}
+    ):
+        effective_teacher = GuidedReasoningTeacher.from_examples(
+            trainset,
+            retriever=retriever,
+            top_k_passages=top_k_passages,
+            enable_refinement=True,
+            default_exclude_query_overlap=True,
+        )
+
+    dspy_metric = make_reasoning_dspy_metric(use_llm_judge=use_llm_judge, judge_lm=judge_lm)
+    gepa_metric = make_reasoning_gepa_metric(use_llm_judge=use_llm_judge, judge_lm=judge_lm)
+    val_list = list(valset) if valset else None
+
     instruction_lm = prompt_lm or lm
     with dspy.context(lm=lm):
         if optimizer_type == "miprov2":
             zeroshot_only = (max_bootstrapped_demos == 0 and max_labeled_demos == 0)
-            teleprompter = dspy.MIPROv2(
-                metric=greek_infilling_dspy_metric,
-                prompt_model=instruction_lm,
-                task_model=lm,
-                auto=mipro_auto,
-                max_bootstrapped_demos=max_bootstrapped_demos,
-                max_labeled_demos=max_labeled_demos,
+            # In DSPy 3.4 `auto` e `num_trials`/`num_candidates` sono mutuamente esclusivi
+            use_explicit_budget = (
+                mipro_num_trials is not None or mipro_num_candidates is not None
             )
-            compiled_program = teleprompter.compile(
-                student,
-                trainset=list(trainset),
-                max_bootstrapped_demos=max_bootstrapped_demos,
-                max_labeled_demos=max_labeled_demos,
-                minibatch=len(trainset) >= 35,
-                fewshot_aware_proposer=not zeroshot_only,
-            )
+            mipro_init_kwargs: dict[str, Any] = {
+                "metric": dspy_metric,
+                "prompt_model": instruction_lm,
+                "task_model": lm,
+                "auto": None if use_explicit_budget else mipro_auto,
+                "max_bootstrapped_demos": max_bootstrapped_demos,
+                "max_labeled_demos": max_labeled_demos,
+            }
+            if mipro_num_candidates is not None:
+                mipro_init_kwargs["num_candidates"] = int(mipro_num_candidates)
+
+            teleprompter = dspy.MIPROv2(**mipro_init_kwargs)
+            eval_pool_size = len(val_list) if val_list else len(trainset)
+            compile_kwargs: dict[str, Any] = {
+                "trainset": list(trainset),
+                "max_bootstrapped_demos": max_bootstrapped_demos,
+                "max_labeled_demos": max_labeled_demos,
+                "minibatch": eval_pool_size >= 35,
+                "fewshot_aware_proposer": not zeroshot_only,
+            }
+            if val_list is not None:
+                compile_kwargs["valset"] = val_list
+            if effective_teacher is not None:
+                compile_kwargs["teacher"] = effective_teacher
+            if mipro_num_trials is not None:
+                compile_kwargs["num_trials"] = int(mipro_num_trials)
+
+            compiled_program = teleprompter.compile(student, **compile_kwargs)
             if zeroshot_only:
                 _clear_predictor_demos(compiled_program)
+            else:
+                _sanitize_predictor_demos(compiled_program)
         elif optimizer_type == "copro":
             teleprompter = dspy.COPRO(
-                metric=greek_infilling_dspy_metric,
+                metric=dspy_metric,
                 prompt_model=instruction_lm,
                 breadth=copro_breadth,
                 depth=copro_depth,
@@ -775,29 +1840,34 @@ def compile_greek_rag_infiller(
             _clear_predictor_demos(compiled_program)
         elif optimizer_type == "gepa":
             teleprompter = dspy.GEPA(
-                metric=greek_infilling_gepa_metric,
+                metric=gepa_metric,
                 auto=mipro_auto,
                 reflection_lm=instruction_lm,
             )
-            compiled_program = teleprompter.compile(
-                student,
-                trainset=list(trainset),
+            gepa_compile_kwargs: dict[str, Any] = {"trainset": list(trainset)}
+            gepa_sig = inspect.signature(teleprompter.compile)
+            accepts_valset = (
+                "valset" in gepa_sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gepa_sig.parameters.values())
             )
+            if val_list is not None and accepts_valset:
+                gepa_compile_kwargs["valset"] = val_list
+            compiled_program = teleprompter.compile(student, **gepa_compile_kwargs)
             _clear_predictor_demos(compiled_program)
         else:
-            # Opzione legacy few-shot (esplicitamente richiesta con optimizer_type='bootstrap')
             boot_demos = max_bootstrapped_demos if max_bootstrapped_demos > 0 else 3
             label_demos = max_labeled_demos if max_labeled_demos > 0 else 3
             teleprompter = dspy.BootstrapFewShot(
-                metric=greek_infilling_dspy_metric,
+                metric=dspy_metric,
                 max_bootstrapped_demos=boot_demos,
                 max_labeled_demos=label_demos,
                 max_rounds=1,
             )
-            compiled_program = teleprompter.compile(
-                student,
-                trainset=list(trainset),
-            )
+            boot_kwargs: dict[str, Any] = {"trainset": list(trainset)}
+            if effective_teacher is not None:
+                boot_kwargs["teacher"] = effective_teacher
+            compiled_program = teleprompter.compile(student, **boot_kwargs)
+            _sanitize_predictor_demos(compiled_program)
 
     if output_path is not None:
         out = Path(output_path)
@@ -829,31 +1899,108 @@ def main() -> None:
         type=str,
         default="miprov2",
         choices=["miprov2", "copro", "gepa", "bootstrap"],
-        help="Teleprompter DSPy da utilizzare (default: 'miprov2' zero-shot sulle istruzioni; supporta 'copro', 'gepa' e legacy 'bootstrap')",
+        help="Teleprompter DSPy da utilizzare (default: 'miprov2'; supporta 'copro', 'gepa', 'bootstrap')",
     )
     parser.add_argument(
         "--max-bootstrapped-demos",
         type=int,
-        default=0,
-        help="Numero di demo bootstrapped nel prompt (default: 0 = ottimizzazione zero-shot delle sole istruzioni)",
+        default=None,
+        help=(
+            "Numero di demo bootstrapped nel prompt (default: 3 con --rag-test-csv per ICL CoT, "
+            "0 in modalità zero-shot P.Herc.+TLG)"
+        ),
     )
     parser.add_argument(
         "--max-labeled-demos",
         type=int,
-        default=0,
-        help="Numero di demo etichettate nel prompt (default: 0 = ottimizzazione zero-shot delle sole istruzioni)",
+        default=None,
+        help=(
+            "Numero di demo etichettate nel prompt (default: 2 con --rag-test-csv per ICL CoT, "
+            "0 in modalità zero-shot P.Herc.+TLG)"
+        ),
     )
     parser.add_argument(
         "--max-train-cases",
         type=int,
-        default=40,
-        help="Numero massimo di casi del dev set da usare per la compilazione (default: 40)",
+        default=None,
+        help="Numero massimo di casi di training da usare per la compilazione (default: tutti i train del split su --rag-test-csv, 40 altrimenti)",
     )
     parser.add_argument(
         "--output",
         type=str,
         default=None,
         help="Percorso file JSON dove salvare il programma DSPy compilato",
+    )
+    parser.add_argument(
+        "--rag-test-csv",
+        type=str,
+        default=None,
+        help="Percorso a rag-test-dataset.csv per ottimizzazione ICL + steering su categorie di ragionamento",
+    )
+    parser.add_argument(
+        "--split-manifest",
+        type=str,
+        default="eval/results/rag_test_split_25_75.json",
+        help="Percorso al manifest JSON dello split train/test disgiunto (creato se assente)",
+    )
+    parser.add_argument(
+        "--train-ratio",
+        type=float,
+        default=0.25,
+        help="Quota (0.0-1.0) di training per lo split stratificato di --rag-test-csv (default: 0.25)",
+    )
+    parser.add_argument(
+        "--train-size",
+        type=int,
+        default=None,
+        help="Numero esatto opzionale di casi di training (sovrascrive --train-ratio)",
+    )
+    parser.add_argument(
+        "--test-size",
+        type=int,
+        default=None,
+        help="Numero esatto opzionale di casi di test campionati dal complemento del train",
+    )
+    parser.add_argument(
+        "--val-ratio",
+        type=float,
+        default=0.25,
+        help="Quota interna del train da riservare come valset per MIPROv2/GEPA (default: 0.25)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Seed deterministico per lo split train/test/val (default: 42)",
+    )
+    parser.add_argument(
+        "--gap-len-mode",
+        type=str,
+        default="dots_adaptive",
+        choices=["dots_adaptive", "dots_strict", "gold_oracle"],
+        help="Strategia vincolo lunghezza lacuna in compilazione su --rag-test-csv (default: dots_adaptive)",
+    )
+    parser.add_argument(
+        "--no-tlg-categories",
+        action="store_true",
+        help="Disattiva l'invio delle categorie TLG (<cla>) durante la compilazione su --rag-test-csv",
+    )
+    parser.add_argument(
+        "--mipro-auto",
+        type=str,
+        default="light",
+        choices=["light", "medium", "heavy"],
+        help="Livello budget automatico per MIPROv2/GEPA (default: light)",
+    )
+    parser.add_argument(
+        "--no-guided-teacher",
+        action="store_true",
+        help="Disattiva il teacher solo-training GuidedReasoningTeacher durante il bootstrapping",
+    )
+    parser.add_argument(
+        "--llm-judge",
+        action="store_true",
+        help="Abilita l'LLM-as-a-Judge aggiuntivo nella metrica di allineamento del ragionamento",
     )
     parser.add_argument(
         "--canon-xml",
@@ -882,6 +2029,119 @@ def main() -> None:
     args = parser.parse_args()
 
     slug = re.sub(r"[^a-zA-Z0-9_]+", "_", args.lm.split("/")[-1]).lower()
+    retriever = get_or_build_default_retriever(
+        index_dir=RAG_INDEX_DIR,
+        embedder_checkpoint=RAG_DEFAULT_EMBEDDER,
+    )
+    lm = build_dspy_lm(checkpoint=args.lm, backend=args.backend)
+
+    if args.rag_test_csv:
+        boot_demos = 3 if args.max_bootstrapped_demos is None else int(args.max_bootstrapped_demos)
+        label_demos = 2 if args.max_labeled_demos is None else int(args.max_labeled_demos)
+        out_path = (
+            Path(args.output)
+            if args.output
+            else (RAG_COMPILED_DIR / f"compiled_rag_icl_{slug}.json")
+        )
+
+        manifest_path = Path(args.split_manifest)
+        if manifest_path.is_file():
+            train_cases, test_cases, split_meta = load_split_manifest(manifest_path)
+            print(
+                f"[DSPy Optimizer] Caricato split manifest esistente '{manifest_path}' "
+                f"(train={len(train_cases)}, test={len(test_cases)})."
+            )
+        else:
+            all_valid, audit_report = load_rag_test_dataset(args.rag_test_csv)
+            train_cases, test_cases, split_summary = split_rag_test_dataset(
+                all_valid,
+                train_ratio=args.train_ratio,
+                train_size=args.train_size,
+                test_size=args.test_size,
+                seed=args.seed,
+            )
+            save_split_manifest(
+                manifest_path,
+                train_cases=train_cases,
+                test_cases=test_cases,
+                split_summary=split_summary,
+                audit_report=audit_report,
+                csv_path=args.rag_test_csv,
+            )
+            print(
+                f"[DSPy Optimizer] Generato nuovo split stratificato in '{manifest_path}' "
+                f"(validi={len(all_valid)}, train={len(train_cases)}, test={len(test_cases)})."
+            )
+
+        selected_train = list(train_cases)
+        if args.max_train_cases is not None and 0 < int(args.max_train_cases) < len(selected_train):
+            rng = random.Random(args.seed)
+            rng.shuffle(selected_train)
+            selected_train = selected_train[: int(args.max_train_cases)]
+
+        inner_train_cases, inner_val_cases = split_train_val_cases(
+            selected_train,
+            val_ratio=args.val_ratio,
+            seed=args.seed,
+        )
+        print("[DSPy Optimizer] Conversione split di training con retrieval controllato (anti-leakage)...")
+        trainset = rag_test_cases_to_dspy_examples(
+            inner_train_cases,
+            retriever=retriever,
+            top_k_passages=RAG_TOP_K_PASSAGES,
+            gap_len_mode=args.gap_len_mode,
+            use_tlg_categories=not args.no_tlg_categories,
+        )
+        valset = (
+            rag_test_cases_to_dspy_examples(
+                inner_val_cases,
+                retriever=retriever,
+                top_k_passages=RAG_TOP_K_PASSAGES,
+                gap_len_mode=args.gap_len_mode,
+                use_tlg_categories=not args.no_tlg_categories,
+            )
+            if inner_val_cases
+            else []
+        )
+
+        mot_dist = Counter(
+            tag
+            for ex in (trainset + valset)
+            for tag in (getattr(ex, "motivation_tags", None) or [])
+        )
+        print(
+            f"[DSPy Optimizer] Avvio compilazione ({args.optimizer}, auto={args.mipro_auto}, "
+            f"inner_train={len(trainset)}, inner_val={len(valset)}, "
+            f"bootstrapped_demos={boot_demos}, labeled_demos={label_demos}, "
+            f"guided_teacher={not args.no_guided_teacher}, llm_judge={args.llm_judge}) "
+            f"per '{args.lm}' (tag_ragionamento={dict(mot_dist)})."
+        )
+        compile_greek_rag_infiller(
+            trainset=trainset,
+            valset=valset or None,
+            lm=lm,
+            retriever=retriever,
+            optimizer_type=args.optimizer,
+            max_bootstrapped_demos=boot_demos,
+            max_labeled_demos=label_demos,
+            output_path=out_path,
+            mipro_auto=args.mipro_auto,
+            use_guided_teacher=not args.no_guided_teacher,
+            use_llm_judge=args.llm_judge,
+        )
+        print(f"[DSPy Optimizer] Programma compilato salvato in '{out_path}'.")
+        print(
+            "[DSPy Optimizer] Comando pronto per valutare Baseline vs Compiled sul Test split:\n"
+            f"  uv run --no-sync python -m models.rag.evaluation "
+            f"--rag-test-csv {args.rag_test_csv} --split-manifest {manifest_path} "
+            f"--eval-split test --skip-no-rag --models {args.lm} "
+            f"--compiled-map {args.lm}={out_path} --backend {args.backend} --no-fallback"
+        )
+        return
+
+    boot_demos = 0 if args.max_bootstrapped_demos is None else int(args.max_bootstrapped_demos)
+    label_demos = 0 if args.max_labeled_demos is None else int(args.max_labeled_demos)
+    max_train = 40 if args.max_train_cases is None else int(args.max_train_cases)
     out_path = Path(args.output) if args.output else (RAG_COMPILED_DIR / f"compiled_rag_{slug}.json")
 
     print("[DSPy Optimizer] Caricamento casi di sviluppo P.Herc. e corpora TLG...")
@@ -894,7 +2154,7 @@ def main() -> None:
     )
     mixed_cases = build_mixed_optimization_cases(
         herc_cases=herc_cases,
-        max_total_cases=args.max_train_cases,
+        max_total_cases=max_train,
         tlg_ratio=args.tlg_ratio,
         herc_default_categories=herc_cats,
         neutral_ratio=args.neutral_ratio,
@@ -915,25 +2175,20 @@ def main() -> None:
         f"assi_ragionamento={dict(rc_dist)})."
     )
 
-    retriever = get_or_build_default_retriever(
-        index_dir=RAG_INDEX_DIR,
-        embedder_checkpoint=RAG_DEFAULT_EMBEDDER,
-    )
-    lm = build_dspy_lm(checkpoint=args.lm, backend=args.backend)
-
     print(
         f"[DSPy Optimizer] Avvio compilazione ({args.optimizer}, "
-        f"bootstrapped_demos={args.max_bootstrapped_demos}, "
-        f"labeled_demos={args.max_labeled_demos}) per '{args.lm}'..."
+        f"bootstrapped_demos={boot_demos}, "
+        f"labeled_demos={label_demos}) per '{args.lm}'..."
     )
     compile_greek_rag_infiller(
         trainset=trainset,
         lm=lm,
         retriever=retriever,
         optimizer_type=args.optimizer,
-        max_bootstrapped_demos=args.max_bootstrapped_demos,
-        max_labeled_demos=args.max_labeled_demos,
+        max_bootstrapped_demos=boot_demos,
+        max_labeled_demos=label_demos,
         output_path=out_path,
+        mipro_auto=args.mipro_auto,
     )
     print(f"[DSPy Optimizer] Programma compilato salvato in '{out_path}'.")
 
