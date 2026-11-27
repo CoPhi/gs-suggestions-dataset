@@ -18,6 +18,8 @@ export class SuggestsBoxComponent {
   readonly suggestionsListId = `${this.instanceId}-list`;
 
   suggestions = input.required<SuggestionInterface[]>();
+  // Contesto originale con marcatore di lacuna per evidenziare solo la posizione integrata
+  lacunaContext = input<string | null>(null);
   modelId = input<string | null | undefined>(null);
   modelLabel = input<string | null | undefined>(null);
   modelType = input<string | null | undefined>(null);

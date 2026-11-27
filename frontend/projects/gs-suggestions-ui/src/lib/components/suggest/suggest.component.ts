@@ -11,10 +11,16 @@ import {
   isSuggestionAttested,
   normalizeGreekForMatch,
   parseHighlightedSegments,
+  parseSentenceLacunaSegments,
 } from '../../utils/greek';
 
 export type { HighlightSegment } from '../../utils/greek';
-export { isSuggestionAttested, normalizeGreekForMatch, parseHighlightedSegments } from '../../utils/greek';
+export {
+  isSuggestionAttested,
+  normalizeGreekForMatch,
+  parseHighlightedSegments,
+  parseSentenceLacunaSegments,
+} from '../../utils/greek';
 
 export interface SuggestionFeedbackEvent {
   token_str: string;
@@ -45,6 +51,8 @@ export interface SuggestionFeedbackEvent {
 })
 export class SuggestComponent {
   suggest = input.required<SuggestionInterface>();
+  // Contesto originale con marcatore di lacuna per evidenziare solo la parola nella posizione integrata
+  lacunaContext = input<string | null>(null);
   // Ragionamento CoT di 1° livello condiviso a livello di risposta RAG (usato come fallback)
   philologicalReasoning = input<string | null>(null);
   // Stato feedback persistito dal contenitore padre per evitare ri-invii al cambio filtro/render
@@ -86,7 +94,7 @@ export class SuggestComponent {
     const explicitWord = this.suggest().reconstructed_word?.trim();
     const target = explicitWord || this.token()?.trim();
     const targets = target ? [target] : [];
-    return parseHighlightedSegments(sent, targets);
+    return parseSentenceLacunaSegments(sent, this.lacunaContext(), targets);
   });
 
   isTlgAttested = computed<boolean>(

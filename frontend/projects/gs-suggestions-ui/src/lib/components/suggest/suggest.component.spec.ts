@@ -255,4 +255,50 @@ describe('SuggestComponent', () => {
     expect(metaActionsRow.querySelector('.suggestion-meta .score-bar-wrapper')).toBeTruthy();
     expect(metaActionsRow.querySelector('.suggestion-actions .copy-btn')).toBeTruthy();
   });
+
+  it('should highlight only the lacuna position when lacunaContext is provided even if the word repeats earlier', () => {
+    fixture.componentRef.setInput(
+      'lacunaContext',
+      'οὐθὲν ἡμῖν ἀμφοτέροις διοίcει· τοῦ μὲν ὑπὲρ αὐτῶν ἀμφοτέροι [.] ταῦτα'
+    );
+    fixture.componentRef.setInput('suggest', {
+      sentence: 'οὐθὲν ἡμῖν ἀμφοτέροις διοίcει· τοῦ μὲν ὑπὲρ αὐτῶν ἀμφοτέροις ταῦτα',
+      token_str: 'ς',
+      score: 0.91,
+      reconstructed_word: 'ἀμφοτέροις',
+    });
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    const highlighted = compiled.querySelectorAll('p strong.attestation-highlight');
+    expect(highlighted.length).toBe(1);
+    expect(highlighted[0].textContent?.trim()).toBe('ἀμφοτέροις');
+
+    const segments = component.sentenceSegments();
+    expect(segments.length).toBe(3);
+    expect(segments[0]).toEqual({
+      text: 'οὐθὲν ἡμῖν ἀμφοτέροις διοίcει· τοῦ μὲν ὑπὲρ αὐτῶν ',
+      bold: false,
+    });
+    expect(segments[1]).toEqual({ text: 'ἀμφοτέροις', bold: true });
+    expect(segments[2]).toEqual({ text: ' ταῦτα', bold: false });
+  });
+
+  it('should highlight only the filled word for standalone or infix lacunae when lacunaContext is provided', () => {
+    fixture.componentRef.setInput('lacunaContext', 'ὁ ἀγαθὸς [....] καὶ ὁ ἀγαθὸς ἀνήρ');
+    fixture.componentRef.setInput('suggest', {
+      sentence: 'ὁ ἀγαθὸς ἀνήρ καὶ ὁ ἀγαθὸς ἀνήρ',
+      token_str: 'ἀνήρ',
+      score: 0.87,
+      reconstructed_word: 'ἀνήρ',
+    });
+    fixture.detectChanges();
+
+    const segments = component.sentenceSegments();
+    expect(segments).toEqual([
+      { text: 'ὁ ἀγαθὸς ', bold: false },
+      { text: 'ἀνήρ', bold: true },
+      { text: ' καὶ ὁ ἀγαθὸς ἀνήρ', bold: false },
+    ]);
+  });
 });

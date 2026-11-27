@@ -53,6 +53,12 @@
                 }
 
                 @if (savedChats().length !== 0) {
+                <button type="button" class="btn sidebar-icon-btn sidebar-toolbar-btn sidebar-filter-btn"
+                    [class.active]="isChatFilterOpen()" (click)="toggleChatFilter()"
+                    [attr.aria-expanded]="isChatFilterOpen()" [attr.aria-pressed]="isChatFilterOpen()"
+                    title="Filtra conversazioni per testo o risposta" aria-label="Filtra conversazioni">
+                    <i class="bi bi-funnel"></i>
+                </button>
                 <div class="dropdown sidebar-settings-dropdown" [class.show]="isSidebarSettingsOpen()">
                     <button type="button" class="btn sidebar-icon-btn sidebar-toolbar-btn sidebar-settings-btn"
                         (click)="toggleSidebarSettingsMenu($event)" [attr.aria-expanded]="isSidebarSettingsOpen()"
@@ -77,22 +83,56 @@
             </div>
         </div>
 
+        @if (isChatFilterOpen() && savedChats().length > 0) {
+        <div class="px-2 py-2 border-bottom bg-light sidebar-filter-bar">
+            <div class="sidebar-filter-input-wrap position-relative d-flex align-items-center">
+                <i class="bi bi-search sidebar-filter-search-icon text-muted" aria-hidden="true"></i>
+                <input #chatFilterInput type="text" class="form-control form-control-sm sidebar-filter-input"
+                    [value]="chatFilterQuery()" (input)="onChatFilterInput($event)"
+                    (keydown.escape)="closeChatFilter($event)" placeholder="Filtra per testo o risposta..."
+                    aria-label="Filtra conversazioni per testo o risposta" />
+                @if (chatFilterQuery().length > 0) {
+                <button type="button" class="btn btn-sm btn-link text-muted p-0 sidebar-filter-clear-btn"
+                    (click)="clearChatFilter()" title="Azzera filtro" aria-label="Azzera filtro">
+                    <i class="bi bi-x-lg"></i>
+                </button>
+                }
+            </div>
+        </div>
+        }
+
         <div class="flex-grow-1 overflow-y-auto p-2 d-flex flex-column gap-1 sidebar-chat-list">
             @if (savedChats().length === 0) {
             <div class="text-center text-muted small py-4 px-2 sidebar-empty-state">
                 <i class="bi bi-chat-square-text fs-4 d-block mb-2 opacity-50"></i>
                 Nessuna conversazione salvata.
             </div>
+            } @else if (filteredSavedChats().length === 0) {
+            <div class="text-center text-muted small py-4 px-2 sidebar-filter-empty-state">
+                <i class="bi bi-search fs-4 d-block mb-2 opacity-50"></i>
+                Nessuna chat trovata per "{{ chatFilterQuery().trim() }}".
+            </div>
             } @else {
-            @for (chat of savedChats(); track chat.chatId) {
+            @for (item of filteredSavedChats(); track item.chat.chatId) {
+            @let chat = item.chat;
+            @let match = item.match;
             <div class="chat-history-item rounded-3 p-2 d-flex align-items-start justify-content-between gap-2"
                 [class.active]="currentChatId() === chat.chatId" role="button" tabindex="0"
-                (click)="loadChatFromHistory(chat)" (keydown.enter)="loadChatFromHistory(chat)"
+                (click)="loadChatFromHistory(chat, match)" (keydown.enter)="loadChatFromHistory(chat, match)"
                 [attr.aria-current]="currentChatId() === chat.chatId ? 'true' : null">
                 <div class="flex-grow-1 min-w-0">
                     <div class="fw-medium text-dark small text-truncate chat-history-title" [title]="chat.title">
                         {{ chat.title }}
                     </div>
+                    @if (match) {
+                    <div class="chat-history-match-preview mt-1">
+                        <span class="chat-match-source fw-semibold text-primary">{{ match.sourceLabel }}:</span>
+                        <span class="chat-match-snippet text-secondary">
+                            @if (match.snippet.truncatedLeft) {…}{{ match.snippet.before }}<mark
+                                class="chat-match-highlight">{{ match.snippet.match }}</mark>{{ match.snippet.after }}@if (match.snippet.truncatedRight) {…}
+                        </span>
+                    </div>
+                    }
                     <div class="d-flex align-items-center gap-2 mt-1 text-muted chat-history-meta">
                         <span>{{ chat.turns.length }} {{ chat.turns.length === 1 ? 'turno' : 'turni' }}</span>
                         <span>·</span>
@@ -400,7 +440,8 @@
                         <!-- Stato 2: Schermata con Suggerimenti (singolo modello) -->
                         @let singleBox = turn.modelBoxes[0];
                         @if (singleBox.suggestions.length > 0) {
-                        <app-suggests-box [suggestions]="singleBox.suggestions" [modelId]="singleBox.modelId"
+                        <app-suggests-box [suggestions]="singleBox.suggestions" [lacunaContext]="turn.normalizedText"
+                            [modelId]="singleBox.modelId"
                             [modelLabel]="singleBox.modelLabel" [modelType]="singleBox.modelType"
                             [checkpoint]="singleBox.checkpoint" [useRag]="singleBox.use_rag"
                             [externalRefinementMode]="true" [canSupportRefinement]="isBoxRefinementSupported(singleBox)"
@@ -437,7 +478,8 @@
                                 <span>Generazione dei suggerimenti per {{ activeBox.modelLabel }} in corso...</span>
                             </div>
                             } @else if (activeBox.suggestions.length > 0) {
-                            <app-suggests-box [suggestions]="activeBox.suggestions" [modelId]="activeBox.modelId"
+                            <app-suggests-box [suggestions]="activeBox.suggestions" [lacunaContext]="turn.normalizedText"
+                                [modelId]="activeBox.modelId"
                                 [modelLabel]="activeBox.modelLabel" [modelType]="activeBox.modelType"
                                 [checkpoint]="activeBox.checkpoint" [useRag]="activeBox.use_rag"
                                 [externalRefinementMode]="true"

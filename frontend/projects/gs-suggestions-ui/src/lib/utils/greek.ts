@@ -148,3 +148,75 @@ export function parseHighlightedSegments(
 
   return segments;
 }
+
+const LACUNA_MARKER_REGEX = /\[[.\s…×]+\]|\*[^*]+\*/u;
+const GREEK_WORD_CHAR_REGEX = /[\p{L}\p{M}]/u;
+
+/**
+ * Suddivide la frase ricostruita in segmenti normali ed evidenziati sfruttando la posizione
+ * della lacuna nel contesto originale (`lacunaContext`), così da evidenziare solo l'integrazione
+ * effettiva ed evitare falsi positivi su parole identiche presenti altrove nel contesto.
+ */
+export function parseSentenceLacunaSegments(
+  sentence: string | null | undefined,
+  lacunaContext: string | null | undefined,
+  fallbackForms: string[] = []
+): HighlightSegment[] {
+  if (!sentence) {
+    return [];
+  }
+
+  if (!lacunaContext || /\*\*[^*]+\*\*/.test(sentence)) {
+    return parseHighlightedSegments(sentence, fallbackForms);
+  }
+
+  const trimmedContext = lacunaContext.trim();
+  const lacunaMatch = LACUNA_MARKER_REGEX.exec(trimmedContext);
+  if (!lacunaMatch || lacunaMatch.index === undefined) {
+    return parseHighlightedSegments(sentence, fallbackForms);
+  }
+
+  const prefixTrimmed = trimmedContext.slice(0, lacunaMatch.index).trimEnd();
+  const suffixTrimmed = trimmedContext.slice(lacunaMatch.index + lacunaMatch[0].length).trimStart();
+
+  if (
+    !sentence.startsWith(prefixTrimmed) ||
+    !sentence.endsWith(suffixTrimmed) ||
+    sentence.length < prefixTrimmed.length + suffixTrimmed.length
+  ) {
+    return parseHighlightedSegments(sentence, fallbackForms);
+  }
+
+  let hlStart = prefixTrimmed.length;
+  let hlEnd = sentence.length - suffixTrimmed.length;
+
+  // Rimuove gli eventuali spazi ai margini dell'inserimento per isolare i token effettivamente integrati
+  while (hlStart < hlEnd && /\s/u.test(sentence[hlStart])) {
+    hlStart++;
+  }
+  while (hlEnd > hlStart && /\s/u.test(sentence[hlEnd - 1])) {
+    hlEnd--;
+  }
+
+  if (hlStart >= hlEnd) {
+    return parseHighlightedSegments(sentence, fallbackForms);
+  }
+
+  // Espande ai confini di parola per evidenziare l'intera parola ricostruita anche in caso di lacune parziali
+  while (hlStart > 0 && GREEK_WORD_CHAR_REGEX.test(sentence[hlStart - 1])) {
+    hlStart--;
+  }
+  while (hlEnd < sentence.length && GREEK_WORD_CHAR_REGEX.test(sentence[hlEnd])) {
+    hlEnd++;
+  }
+
+  const segments: HighlightSegment[] = [];
+  if (hlStart > 0) {
+    segments.push({ text: sentence.slice(0, hlStart), bold: false });
+  }
+  segments.push({ text: sentence.slice(hlStart, hlEnd), bold: true });
+  if (hlEnd < sentence.length) {
+    segments.push({ text: sentence.slice(hlEnd), bold: false });
+  }
+  return segments;
+}

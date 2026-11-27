@@ -89,6 +89,7 @@
         <div class="d-flex flex-column suggestions-list" [id]="suggestionsListId">
             @for (suggest of visibleSuggestions(); track $index) {
                 <gs-suggest [suggest]="suggest"
+                            [lacunaContext]="lacunaContext()"
                             [philologicalReasoning]="philologicalReasoning()"
                             [initialFeedbackStatus]="submittedFeedback()[suggest.token_str] ?? null"
                             (onFeedback)="handleSuggestionFeedback($event)" />
