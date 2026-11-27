@@ -2,8 +2,16 @@
     background-color: #f9f9f9;
 }
 
+.app-workspace {
+    min-height: 100vh;
+    min-height: 100dvh;
+}
+
 .app-shell {
     width: 100%;
+    min-height: 100vh;
+    min-height: 100dvh;
+    overflow-x: clip;
     --conversation-header-height: 49px;
 }
 
@@ -27,7 +35,7 @@
 
 .app-main-title {
     color: #2d2d2d;
-    font-size: 2.35rem;
+    font-size: clamp(1.45rem, 5vw, 2.35rem);
     letter-spacing: -0.03em;
 }
 
@@ -58,11 +66,12 @@
 
 /* Sidebar storico conversazioni */
 .chat-history-sidebar {
-    width: 280px;
+    width: min(280px, 85vw);
     flex-shrink: 0;
     position: sticky;
     top: 0;
     height: 100vh;
+    height: 100dvh;
     z-index: 1040;
 }
 
@@ -208,10 +217,35 @@
     scrollbar-width: thin;
 }
 
+.turn-header,
+.turn-header-models {
+    min-width: 0;
+    max-width: 100%;
+}
+
 .turn-body-content {
     padding-left: calc(28px + 0.5rem);
     scroll-margin-top: calc(var(--conversation-header-height, 49px) + 140px);
     outline: none;
+}
+
+@media (max-width: 575.98px) {
+    .turn-body-content {
+        padding-left: 0;
+    }
+}
+
+/* Su smartphone e viewport bassi evita che header sticky + dock inferiore comprimano lo scroll */
+@media (max-width: 767.98px), (max-height: 680px) {
+    .turn-sticky-header.is-sticky {
+        position: static;
+        backdrop-filter: none;
+    }
+
+    .turn-sticky-header.is-sticky .turn-lacuna-text {
+        max-height: none;
+        overflow-y: visible;
+    }
 }
 
 .close-turn-btn {

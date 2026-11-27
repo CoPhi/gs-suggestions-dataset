@@ -1,5 +1,5 @@
 <!-- Contenitore unificato Bootstrap Toast in alto a destra per tutte le notifiche -->
-<div class="toast-container position-fixed top-0 end-0 p-3 alert-toast-container"
+<div class="toast-container position-fixed top-0 end-0 p-2 p-sm-3 alert-toast-container"
      aria-live="polite" aria-atomic="true">
     @for (alert of notifications.alerts(); track alert.id) {
     <div class="toast show align-items-center border-0 shadow-lg mb-2"
@@ -483,7 +483,9 @@
                     [refinementContextText]="activeRefinementTurn()?.normalizedText ?? null"
                     [refinementRejectedCandidates]="activeRefinementTurn()?.turnRejectedCandidates ?? []"
                     [dropdownDirection]="conversationTurns().length > 0 ? 'up' : 'down'"
-                    [textareaRows]="conversationTurns().length > 0 ? 2 : 4" (onGenerate)="generateSuggestions($event)"
+                    [textareaRows]="conversationTurns().length > 0 ? 2 : 4"
+                    [modelsModalTarget]="'#modelsModal'"
+                    (onGenerate)="generateSuggestions($event)"
                     (onRefineSubmit)="handlePromptRefineSubmit($event)" (onExitRefinement)="exitRefinementMode()"
                     (onRemoveRejectedCandidate)="removeTurnRejectedCandidate($event)">
                 </app-prompt-box>
@@ -493,24 +495,26 @@
         @if (!isGenerating()) {
         <!-- Models Modal -->
         <div class="modal fade" id="modelsModal" tabindex="-1" aria-labelledby="modelsModalLabel" aria-hidden="true">
-            <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable">
+            <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable modal-fullscreen-sm-down">
                 <div class="modal-content rounded-4 border-0 shadow-lg overflow-hidden">
-                    <div class="modal-header bg-dark text-white px-4 py-3 border-0">
-                        <div class="d-flex align-items-center gap-2">
-                            <i class="bi bi-boxes fs-4 text-primary"></i>
-                            <div>
+                    <div class="modal-header bg-dark text-white px-3 px-sm-4 py-3 border-0">
+                        <div class="d-flex align-items-center gap-2 min-w-0">
+                            <i class="bi bi-boxes fs-4 text-primary flex-shrink-0"></i>
+                            <div class="min-w-0">
                                 <h5 class="modal-title fw-bold mb-0" id="modelsModalLabel">Dettagli Modelli di
                                     Linguaggio</h5>
                                 <small class="text-white-50">{{ models().length }} modelli disponibili per
                                     l'inferenza</small>
                             </div>
                         </div>
-                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"
+                        <button type="button" class="btn-close btn-close-white flex-shrink-0" data-bs-dismiss="modal"
                             aria-label="Chiudi"></button>
                     </div>
-                    <div class="modal-body p-4 bg-light">
+                    <div class="modal-body p-3 p-sm-4 bg-light">
                         <app-models-box [(models)]="models" [(curr_id)]="curr_id" [(isCompareMode)]="isCompareMode"
-                            [(selectedModelIds)]="selectedModelIds" />
+                            [(selectedModelIds)]="selectedModelIds"
+                            (onSelectSingle)="closeModelsModal()"
+                            (onApplyCompare)="closeModelsModal()" />
                     </div>
                 </div>
             </div>

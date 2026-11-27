@@ -1,5 +1,5 @@
 import { Injectable } from '@angular/core';
-import { SuggestionInterface } from './api.service';
+import { SuggestionInterface } from 'gs-suggestions-ui';
 
 export interface ModelSuggestionBoxItem {
   modelId: string;

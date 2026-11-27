@@ -3,7 +3,7 @@ import { provideHttpClient, withXhr } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { of, Subject } from 'rxjs';
 import { AppComponent } from './app.component';
-import { ApiService, SuggestionInterface } from './services/api.service';
+import { ApiService, SuggestionInterface } from 'gs-suggestions-ui';
 import { CHAT_HISTORY_TTL_MS, ChatHistoryService } from './services/chat-history.service';
 
 describe('AppComponent', () => {
@@ -84,7 +84,7 @@ describe('AppComponent', () => {
     fixture.detectChanges();
 
     expect(compiled.querySelector('.turn-loading-state')).toBeNull();
-    expect(compiled.querySelectorAll('app-suggest').length).toBe(1);
+    expect(compiled.querySelectorAll('gs-suggest, app-suggest').length).toBe(1);
     expect(compiled.querySelector('.model-origin-badge')?.textContent).toContain('gs-GreBerta + RAG');
   });
 
@@ -959,13 +959,13 @@ describe('AppComponent', () => {
     (controlsRow.querySelector('.attested-filter-toggle-btn') as HTMLButtonElement).click();
     fixture.detectChanges();
     expect(compiled.querySelector('.rag-details-panel')?.textContent).toContain('CoT M1');
-    expect(compiled.querySelectorAll('app-suggest').length).toBe(2);
+    expect(compiled.querySelectorAll('gs-suggest, app-suggest').length).toBe(2);
 
     // Cambiando tab modello, CoT resta aperto e Solo attestati resta disattivato
     (compiled.querySelectorAll('.model-tab-select-btn')[1] as HTMLButtonElement).click();
     fixture.detectChanges();
     expect(compiled.querySelector('.rag-details-panel')?.textContent).toContain('CoT M2');
-    expect(compiled.querySelectorAll('app-suggest').length).toBe(2);
+    expect(compiled.querySelectorAll('gs-suggest, app-suggest').length).toBe(2);
   });
 
   it('should sort comparison model tabs left-to-right by ascending latency with errors after successes and pending on the right', fakeAsync(() => {

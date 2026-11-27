@@ -6,21 +6,6 @@
     font-weight: bold;
 }
 
-.suggestion-card {
-    transition: all 0.2s;
-}
-
-.suggestion-card:hover {
-    background-color: #f8f9fa;
-    transform: translateY(-2px);
-    box-shadow: 0 .5rem 1rem rgba(0,0,0,.15)!important;
-}
-
-.suggestion-card.selected {
-    border-left: 5px solid #0d6efd;
-    background-color: #e7f1ff;
-}
-
 .toast-container {
     z-index: 1100;
     max-width: min(420px, calc(100vw - 1.5rem));

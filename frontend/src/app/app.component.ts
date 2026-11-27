@@ -1,10 +1,22 @@
 import { afterNextRender, Component, DestroyRef, ElementRef, Injector, computed, inject, signal, viewChild, ChangeDetectionStrategy } from '@angular/core';
-import { ApiService, HitlRefinementOptions, isBertCheckpoint, isLlmRefinementSupported, modelType, SuggestionInterface } from './services/api.service';
-import { SuggestsBoxComponent } from './components/suggests-box/suggests-box.component';
-import { isSuggestionAttested, SuggestionFeedbackEvent } from './components/suggest/suggest.component';
-import { ModelsBoxComponent } from "./components/models-box/models-box.component";
-import { NotificationService } from './services/notification.service';
-import { PromptBoxComponent, PromptRefineSubmitEvent } from './components/prompt-box/prompt-box.component';
+import {
+  ApiService,
+  formatNormalizedLacunaForPrompt,
+  HitlRefinementOptions,
+  isBertCheckpoint,
+  isLlmRefinementSupported,
+  isSuggestionAttested,
+  ModelsBoxComponent,
+  modelType,
+  normalizeLacunaeForApi,
+  NotificationService,
+  PromptBoxComponent,
+  PromptRefineSubmitEvent,
+  splitLacunaHighlightSegments,
+  SuggestionFeedbackEvent,
+  SuggestionInterface,
+  SuggestsBoxComponent,
+} from 'gs-suggestions-ui';
 import {
   CHAT_HISTORY_TTL_MS,
   ChatHistoryService,
@@ -12,11 +24,6 @@ import {
   ConversationTurn,
   ModelSuggestionBoxItem,
 } from './services/chat-history.service';
-import {
-  formatNormalizedLacunaForPrompt,
-  normalizeLacunaeForApi,
-  splitLacunaHighlightSegments
-} from './utils/lacuna';
 
 import { catchError, map, Observable, of, Subscription } from 'rxjs';
 
@@ -195,6 +202,20 @@ export class AppComponent {
     if (this.isSidebarSettingsOpen()) {
       this.isSidebarSettingsOpen.set(false);
     }
+  }
+
+  /**
+   * Chiude programmaticamente la modale Bootstrap `#modelsModal` quando la libreria
+   * emette una selezione singola o conferma un confronto multi-modello.
+   */
+  closeModelsModal() {
+    if (typeof document === 'undefined') return;
+    const modalEl = document.getElementById('modelsModal');
+    if (!modalEl) return;
+    const bsModal = (globalThis as {
+      bootstrap?: { Modal?: { getOrCreateInstance?: (el: Element) => { hide?: () => void } } };
+    }).bootstrap?.Modal;
+    bsModal?.getOrCreateInstance?.(modalEl)?.hide?.();
   }
 
   loadChatFromHistory(chat: ChatHistorySession) {
