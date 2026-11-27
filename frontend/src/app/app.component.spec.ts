@@ -1250,4 +1250,321 @@ describe('AppComponent', () => {
     expect(keyframes[1]).toEqual({ transform: 'translateY(0)', width: '1200px' });
     expect(options.duration).toBe(420);
   }));
+
+  it('should toggle sidebar filter input, match chats by Greek text or model suggestions with highlighted snippet, and handle empty results', async () => {
+    const historyService = TestBed.inject(ChatHistoryService);
+    const nowIso = new Date().toISOString();
+
+    await historyService.saveChat({
+      chatId: 'chat-a',
+      title: 'πρῶτος [....] λόγος',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      turns: [
+        {
+          turnId: 'a-t1',
+          sessionId: 'a-s1',
+          createdAt: nowIso,
+          rawText: 'πρῶτος *....* λόγος',
+          normalizedText: 'πρῶτος [....] λόγος',
+          numTokens: 1,
+          numPredictions: 5,
+          isRefinement: false,
+          parentTurnId: null,
+          appliedHumanFeedback: '',
+          appliedRejectedCandidates: [],
+          modelBoxes: [
+            {
+              modelId: 'm1',
+              modelLabel: 'aristoBERTo',
+              modelType: 'BERT',
+              suggestions: [{ sentence: 'πρῶτος ἀληθὴς λόγος', token_str: 'ἀληθὴς', reconstructed_word: 'ἀληθὴς', score: 0.9 }],
+              pending: false,
+              error: null,
+              submittedFeedback: {},
+            },
+          ],
+          activeModelId: 'm1',
+          userSelectedTab: false,
+          isCollapsed: false,
+          turnRejectedCandidates: [],
+          turnHumanFeedback: '',
+        },
+      ],
+    });
+
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    await app.flushHistoryPersistence();
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    (compiled.querySelector('.sidebar-toggle-btn') as HTMLButtonElement).click();
+    fixture.detectChanges();
+
+    const filterBtn = compiled.querySelector('.sidebar-filter-btn') as HTMLButtonElement;
+    expect(filterBtn).not.toBeNull();
+    expect(window.getComputedStyle(filterBtn).borderTopWidth).toBe('0px');
+    expect(compiled.querySelector('.sidebar-filter-bar')).toBeNull();
+
+    // Apre la textbox di filtro
+    filterBtn.click();
+    fixture.detectChanges();
+    const filterInput = compiled.querySelector('.sidebar-filter-input') as HTMLInputElement;
+    expect(filterInput).not.toBeNull();
+
+    // Cerca una risposta del modello senza accenti né spiriti
+    filterInput.value = 'αληθης';
+    filterInput.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+
+    const items = compiled.querySelectorAll('.chat-history-item');
+    expect(items.length).toBe(1);
+    const preview = items[0].querySelector('.chat-history-match-preview') as HTMLElement;
+    expect(preview).not.toBeNull();
+    expect(preview.textContent).toContain('Turno #1 · Suggerimento:');
+    expect(preview.querySelector('.chat-match-highlight')?.textContent).toBe('ἀληθὴς');
+
+    // Nessun risultato -> stato vuoto dedicato
+    filterInput.value = 'ανυπαρκτηλεξις';
+    filterInput.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+
+    expect(compiled.querySelectorAll('.chat-history-item').length).toBe(0);
+    expect(compiled.querySelector('.sidebar-filter-empty-state')?.textContent).toContain('Nessuna chat trovata');
+  });
+
+  it('should open filtered chat directly on the matching collapsed turn and model tab, and manage filter lifecycle', async () => {
+    const historyService = TestBed.inject(ChatHistoryService);
+    const nowIso = new Date().toISOString();
+
+    await historyService.saveChat({
+      chatId: 'chat-multi',
+      title: 'ἄλφα [....] βῆτα',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      turns: [
+        {
+          turnId: 'm-t1',
+          sessionId: 'm-s1',
+          createdAt: nowIso,
+          rawText: 'ἄλφα *....* βῆτα',
+          normalizedText: 'ἄλφα [....] βῆτα',
+          numTokens: 1,
+          numPredictions: 5,
+          isRefinement: false,
+          parentTurnId: null,
+          appliedHumanFeedback: '',
+          appliedRejectedCandidates: [],
+          modelBoxes: [
+            {
+              modelId: 'm1',
+              modelLabel: 'aristoBERTo',
+              modelType: 'BERT',
+              suggestions: [{ sentence: 'ἄλφα πρῶτον βῆτα', token_str: 'πρῶτον', score: 0.8 }],
+              pending: false,
+              error: null,
+              submittedFeedback: {},
+            },
+            {
+              modelId: 'm2',
+              modelLabel: 'Qwen2.5',
+              modelType: 'RAG',
+              suggestions: [{ sentence: 'ἄλφα φιλοσοφίας βῆτα', token_str: 'φιλοσοφίας', reconstructed_word: 'φιλοσοφίας', score: 0.95 }],
+              pending: false,
+              error: null,
+              submittedFeedback: {},
+            },
+          ],
+          activeModelId: 'm1',
+          userSelectedTab: false,
+          isCollapsed: true,
+          turnRejectedCandidates: [],
+          turnHumanFeedback: '',
+        },
+        {
+          turnId: 'm-t2',
+          sessionId: 'm-s2',
+          createdAt: nowIso,
+          rawText: 'γάμμα *...* δέλτα',
+          normalizedText: 'γάμμα [...] δέλτα',
+          numTokens: 1,
+          numPredictions: 5,
+          isRefinement: false,
+          parentTurnId: null,
+          appliedHumanFeedback: '',
+          appliedRejectedCandidates: [],
+          modelBoxes: [
+            {
+              modelId: 'm1',
+              modelLabel: 'aristoBERTo',
+              modelType: 'BERT',
+              suggestions: [{ sentence: 'γάμμα ἕτερον δέλτα', token_str: 'ἕτερον', score: 0.7 }],
+              pending: false,
+              error: null,
+              submittedFeedback: {},
+            },
+          ],
+          activeModelId: 'm1',
+          userSelectedTab: false,
+          isCollapsed: false,
+          turnRejectedCandidates: [],
+          turnHumanFeedback: '',
+        },
+      ],
+    });
+
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    await app.flushHistoryPersistence();
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    (compiled.querySelector('.sidebar-toggle-btn') as HTMLButtonElement).click();
+    fixture.detectChanges();
+
+    // Attiva filtro e cerca la risposta nel Turno #1 su m2
+    (compiled.querySelector('.sidebar-filter-btn') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    const filterInput = compiled.querySelector('.sidebar-filter-input') as HTMLInputElement;
+    filterInput.value = 'φιλοσοφιας';
+    filterInput.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+
+    // Chiudere e riaprire la sidebar mantiene il filtro attivo
+    app.closeSidebar();
+    fixture.detectChanges();
+    expect(app.chatFilterQuery()).toBe('φιλοσοφιας');
+    app.toggleSidebar();
+    fixture.detectChanges();
+    expect(app.isChatFilterOpen()).toBeTrue();
+
+    // Click sulla chat filtrata -> espande il turno #1 e seleziona m2
+    const chatCard = compiled.querySelector('.chat-history-item') as HTMLElement;
+    chatCard.click();
+    fixture.detectChanges();
+
+    expect(app.currentChatId()).toBe('chat-multi');
+    const firstTurn = app.conversationTurns().find(t => t.turnId === 'm-t1')!;
+    expect(firstTurn.isCollapsed).toBeFalse();
+    expect(firstTurn.activeModelId).toBe('m2');
+    expect(firstTurn.userSelectedTab).toBeTrue();
+
+    // Riapre la sidebar su viewport stretti e chiude il filtro con Escape -> query azzerata
+    if (!app.isSidebarOpen()) {
+      app.toggleSidebar();
+      fixture.detectChanges();
+    }
+    const reopenedInput = compiled.querySelector('.sidebar-filter-input') as HTMLInputElement;
+    reopenedInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    fixture.detectChanges();
+    expect(app.isChatFilterOpen()).toBeFalse();
+    expect(app.chatFilterQuery()).toBe('');
+
+    // Svuotando tutte le chat scompare anche il pulsante filtro e lo stato si resetta
+    app.toggleChatFilter();
+    fixture.detectChanges();
+    expect(compiled.querySelector('.sidebar-filter-bar')).not.toBeNull();
+    app.clearAllChatHistory();
+    await app.flushHistoryPersistence();
+    fixture.detectChanges();
+
+    expect(app.savedChats().length).toBe(0);
+    expect(app.isChatFilterOpen()).toBeFalse();
+    expect(compiled.querySelector('.sidebar-filter-btn')).toBeNull();
+  });
+
+  it('should purge expired chats (> 7 days) lazily only when creating a new chat, not on follow-up turns', async () => {
+    const historyService = TestBed.inject(ChatHistoryService);
+    const oldUpdatedAt = new Date(Date.now() - CHAT_HISTORY_TTL_MS - 3600_000).toISOString();
+    const activeUpdatedAt = new Date(Date.now() - 1800_000).toISOString();
+
+    await historyService.saveChat({
+      chatId: 'expired-lazy-chat',
+      title: 'παλαιός [....] λόγος',
+      createdAt: oldUpdatedAt,
+      updatedAt: oldUpdatedAt,
+      turns: [],
+    });
+    await historyService.saveChat({
+      chatId: 'active-chat',
+      title: 'νέος [....] λόγος',
+      createdAt: activeUpdatedAt,
+      updatedAt: activeUpdatedAt,
+      turns: [
+        {
+          turnId: 'ac-t1',
+          sessionId: 'ac-s1',
+          createdAt: activeUpdatedAt,
+          rawText: 'νέος *....* λόγος',
+          normalizedText: 'νέος [....] λόγος',
+          numTokens: 1,
+          numPredictions: 5,
+          isRefinement: false,
+          parentTurnId: null,
+          appliedHumanFeedback: '',
+          appliedRejectedCandidates: [],
+          modelBoxes: [
+            {
+              modelId: 'm1',
+              modelLabel: 'Qwen2.5',
+              modelType: 'RAG',
+              suggestions: [{ sentence: 'νέος καλὸς λόγος', token_str: 'καλὸς', score: 0.9 }],
+              pending: false,
+              error: null,
+              submittedFeedback: {},
+            },
+          ],
+          activeModelId: 'm1',
+          userSelectedTab: false,
+          isCollapsed: false,
+          turnRejectedCandidates: [],
+          turnHumanFeedback: '',
+        },
+      ],
+    });
+
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    const api = TestBed.inject(ApiService);
+    app.models.set([
+      { _id: 'm1', CHECKPOINT: 'Qwen/Qwen2.5-72B-Instruct', BACKEND: 'auto', TOP_K_PASSAGES: 5, TYPE: 'RAG' }
+    ]);
+    spyOn(api, 'generateSuggestion').and.returnValue(
+      of([{ sentence: 'νέος ἀγαθὸς λόγος', token_str: 'ἀγαθὸς', score: 0.95 }])
+    );
+
+    await app.flushHistoryPersistence();
+    fixture.detectChanges();
+
+    // Carica la chat attiva ed esegue un turno successivo nella stessa chat: nessun purge
+    const activeChat = app.savedChats().find(c => c.chatId === 'active-chat')!;
+    app.loadChatFromHistory(activeChat);
+    fixture.detectChanges();
+
+    app.generateSuggestions({
+      text: 'δεύτερος *...* λόγος',
+      modelID: 'm1',
+      num_tokens: 1,
+      num_predictions: 5,
+    });
+    await app.flushHistoryPersistence();
+    fixture.detectChanges();
+
+    expect(app.savedChats().some(c => c.chatId === 'expired-lazy-chat')).toBeTrue();
+
+    // Avvia una nuova chat -> scatta il purge lazy della chat scaduta
+    app.closeSuggestions();
+    fixture.detectChanges();
+    app.generateSuggestions({
+      text: 'νέα *...* ἀρχή',
+      modelID: 'm1',
+      num_tokens: 1,
+      num_predictions: 5,
+    });
+    await app.flushHistoryPersistence();
+    fixture.detectChanges();
+
+    expect(app.savedChats().some(c => c.chatId === 'expired-lazy-chat')).toBeFalse();
+  });
 });

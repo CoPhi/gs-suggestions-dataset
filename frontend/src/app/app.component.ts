@@ -26,6 +26,12 @@ import {
   ConversationTurn,
   ModelSuggestionBoxItem,
 } from './services/chat-history.service';
+import {
+  ChatFilterMatch,
+  FilteredChatHistoryItem,
+  filterChatHistorySessions,
+  normalizeFilterQuery,
+} from './utils/chat-history-filter';
 
 import { catchError, map, Observable, of, Subscription } from 'rxjs';
 
@@ -55,6 +61,7 @@ export class AppComponent {
   promptBox = viewChild(PromptBoxComponent);
   promptBoxWrapper = viewChild<ElementRef<HTMLElement>>('promptBoxWrapper');
   conversationBottomAnchor = viewChild<ElementRef<HTMLElement>>('conversationBottomAnchor');
+  chatFilterInput = viewChild<ElementRef<HTMLInputElement>>('chatFilterInput');
 
   // Segnale scrivibile condiviso in two-way binding tra menù a tendina e modale modelli
   models = signal<modelType[]>([]);
@@ -79,6 +86,12 @@ export class AppComponent {
   savedChats = signal<ChatHistorySession[]>([]);
   isSidebarOpen = signal<boolean>(false);
   isSidebarSettingsOpen = signal<boolean>(false);
+  isChatFilterOpen = signal<boolean>(false);
+  chatFilterQuery = signal<string>('');
+  hasActiveChatFilter = computed(() => normalizeFilterQuery(this.chatFilterQuery()).length > 0);
+  filteredSavedChats = computed<FilteredChatHistoryItem[]>(() =>
+    filterChatHistorySessions(this.savedChats(), this.chatFilterQuery())
+  );
 
   activeRefinementTurn = computed<ConversationTurn | null>(() => {
     const id = this.activeRefinementTurnId();
@@ -143,10 +156,18 @@ export class AppComponent {
     return this.chatHistory.flushQueue().then(() => this.lastHistoryUpdate);
   }
 
+  private setSavedChats(chats: ChatHistorySession[]): void {
+    this.savedChats.set(chats);
+    if (chats.length === 0) {
+      this.isChatFilterOpen.set(false);
+      this.chatFilterQuery.set('');
+    }
+  }
+
   private async refreshSavedChats(): Promise<void> {
     const chats = await this.chatHistory.getAllChats();
     if (!this.destroyed) {
-      this.savedChats.set(chats);
+      this.setSavedChats(chats);
     }
   }
 
@@ -180,10 +201,58 @@ export class AppComponent {
         .syncSessionAndPurge(snapshot, purgeExpired, CHAT_HISTORY_TTL_MS)
         .then((chats) => {
           if (!this.destroyed) {
-            this.savedChats.set(chats);
+            this.setSavedChats(chats);
           }
         })
     );
+  }
+
+  private focusChatFilterInput(): void {
+    let focused = false;
+    const tryFocus = (): boolean => {
+      if (focused || this.destroyed) return true;
+      const input = this.chatFilterInput()?.nativeElement;
+      if (!input) return false;
+      focused = true;
+      input.focus();
+      return true;
+    };
+
+    afterNextRender(
+      () => {
+        tryFocus();
+      },
+      { injector: this.injector }
+    );
+    queueMicrotask(() => {
+      tryFocus();
+    });
+  }
+
+  toggleChatFilter(): void {
+    if (this.isChatFilterOpen()) {
+      this.closeChatFilter();
+      return;
+    }
+    this.isSidebarSettingsOpen.set(false);
+    this.isChatFilterOpen.set(true);
+    this.focusChatFilterInput();
+  }
+
+  closeChatFilter(event?: Event): void {
+    event?.stopPropagation();
+    this.isChatFilterOpen.set(false);
+    this.chatFilterQuery.set('');
+  }
+
+  clearChatFilter(): void {
+    this.chatFilterQuery.set('');
+    this.focusChatFilterInput();
+  }
+
+  onChatFilterInput(event: Event): void {
+    const target = event.target as HTMLInputElement | null;
+    this.chatFilterQuery.set(target?.value ?? '');
   }
 
   toggleSidebar() {
@@ -226,12 +295,12 @@ export class AppComponent {
     bsModal?.getOrCreateInstance?.(modalEl)?.hide?.();
   }
 
-  loadChatFromHistory(chat: ChatHistorySession) {
+  loadChatFromHistory(chat: ChatHistorySession, matchTarget?: ChatFilterMatch | null) {
     this.cancelAllRequests();
     this.isGenerating.set(false);
 
     // Eventuali richieste interrotte da un reload vengono marcate come non pendenti
-    const restoredTurns: ConversationTurn[] = (chat.turns || []).map(t => ({
+    let restoredTurns: ConversationTurn[] = (chat.turns || []).map(t => ({
       ...t,
       createdAt: t.createdAt || chat.createdAt || new Date().toISOString(),
       modelBoxes: (t.modelBoxes || []).map(b =>
@@ -248,6 +317,29 @@ export class AppComponent {
     if (restoredTurns.length === 0) {
       this.closeSuggestions();
       return;
+    }
+
+    // Quando la chat viene aperta da un filtro attivo, espande direttamente il turno
+    // corrispondente e seleziona l'eventuale tab modello che contiene il suggerimento trovato.
+    let targetScrollTurnId = restoredTurns[restoredTurns.length - 1].turnId;
+    if (matchTarget?.turnId) {
+      const matchedTurn = restoredTurns.find(t => t.turnId === matchTarget.turnId);
+      if (matchedTurn) {
+        targetScrollTurnId = matchedTurn.turnId;
+        restoredTurns = restoredTurns.map(t => {
+          if (t.turnId !== matchedTurn.turnId) return t;
+          const canSelectMatchedModel =
+            !!matchTarget.modelId &&
+            t.modelBoxes.some(b => b.modelId === matchTarget.modelId && !b.pending);
+          return {
+            ...t,
+            isCollapsed: false,
+            ...(canSelectMatchedModel
+              ? { activeModelId: matchTarget.modelId as string, userSelectedTab: true }
+              : {}),
+          };
+        });
+      }
     }
 
     const hadTurns = this.conversationTurns().length > 0;
@@ -274,7 +366,7 @@ export class AppComponent {
       ...(latest.useRag ? { use_rag: true } : {})
     });
     this.syncStateFromTurns(restoredTurns);
-    this.focusAndScrollToTurn(latest.turnId);
+    this.focusAndScrollToTurn(targetScrollTurnId);
 
     if (typeof window !== 'undefined' && window.innerWidth < 992) {
       this.isSidebarOpen.set(false);
@@ -975,7 +1067,8 @@ export class AppComponent {
     }
 
     const nowIso = new Date().toISOString();
-    if (!this.currentChatId()) {
+    const isNewChat = !this.currentChatId();
+    if (isNewChat) {
       this.currentChatId.set(this.createUniqueId('chat'));
       this.currentChatCreatedAt.set(nowIso);
     }
@@ -1044,8 +1137,8 @@ export class AppComponent {
       this.animatePromptDockTransition(firstRect);
     }
     this.syncStateFromTurns(this.conversationTurns());
-    // A ogni nuova richiesta rimuove le chat precedenti alla soglia di retention (7 giorni) e salva quella corrente
-    this.persistCurrentChat(true);
+    // Esegue il purge lazy delle chat scadute (> 7 giorni) solo alla creazione di una nuova chat
+    this.persistCurrentChat(isNewChat);
     this.focusAndScrollToTurn(turnId);
 
     // Timestamp condiviso di avvio batch (compatibile con fakeAsync/tick e deterministico anche con Observable sincroni)
