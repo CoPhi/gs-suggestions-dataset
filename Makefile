@@ -109,7 +109,7 @@ endif
         sweep sweep-agent sweep-best \
         dataset-herc dataset-eval dataset-train dataset-tlg dataset-all dataset-dry-run \
         ithaca ithaca-setup ithaca-data ithaca-train ithaca-hpo-nsga2 ithaca-pareto ithaca-pareto-train ithaca-compare ithaca-publish \
-        rag rag-import-selection rag-index rag-compile rag-eval rag-eval-abs rag-audit-dataset rag-eval-retrieval rag-eval-dataset rag-recompute-dataset rag-eval-dataset-llm rag-plot-dataset rag-predict rag-logs \
+        rag rag-import-selection rag-index rag-compile rag-compile-dataset rag-eval rag-eval-abs rag-audit-dataset rag-eval-retrieval rag-eval-dataset rag-recompute-dataset rag-eval-dataset-llm rag-eval-split rag-plot-dataset rag-predict rag-logs \
         export-ngrams tlg-wordlist
 
 # ---------------------------------------------------------
@@ -768,6 +768,18 @@ RAG_TEST_CSV ?= rag-test-dataset.csv
 RAG_TEST_SUBSET_SIZE ?= 250
 RAG_TEST_SEED ?= 42
 RAG_TEST_SUBSET_MANIFEST ?= eval/results/rag_test_subset_250.json
+RAG_SPLIT_MANIFEST ?= eval/results/rag_test_split_25_75.json
+RAG_TRAIN_RATIO ?= 0.25
+RAG_VAL_RATIO ?= 0.25
+RAG_MIPRO_AUTO ?= light
+RAG_ICL_BOOTSTRAPPED_DEMOS ?= 3
+RAG_ICL_LABELED_DEMOS ?= 2
+RAG_COMPILED_ICL_PATH ?= models/rag/checkpoints/compiled_rag_icl_qwen2_5_72b_instruct.json
+RAG_EVAL_SPLIT ?= test
+RAG_SKIP_NO_RAG ?= true
+RAG_SPLIT_OUTPUT_MD ?= eval/results/rag_test_split_evaluation.md
+RAG_SPLIT_OUTPUT_JSON ?= eval/results/rag_test_split_evaluation.json
+RAG_SPLIT_OUTPUT_CSV ?= eval/results/rag_test_split_predictions.csv
 RAG_TEST_AUDIT_MD ?= eval/results/rag_test_dataset_audit.md
 RAG_TEST_GAP_LEN_MODE ?= dots_adaptive
 RAG_TEST_MODELS ?= CNR-ILC/gs-GreBerta,CNR-ILC/gs-aristoBERTo,CNR-ILC/gs-Logion
@@ -804,8 +816,9 @@ rag:
 	@echo "1. Costruzione dell'indice ibrido (BM25 + Dense Embeddings BERT) da data/:"
 	@echo "   make rag-index [RAG_MAX_PASSAGES=$(RAG_MAX_PASSAGES) RAG_EMBEDDER=$(RAG_EMBEDDER)]"
 	@echo ""
-	@echo "2. Compilazione zero-shot delle istruzioni di ragionamento DSPy (0 demos):"
+	@echo "2. Compilazione delle istruzioni e ICL CoT del modulo DSPy:"
 	@echo "   make rag-compile [RAG_LM=$(RAG_LM) RAG_OPTIMIZER=miprov2|copro|gepa]"
+	@echo "   make rag-compile-dataset [RAG_LM=$(RAG_LM) RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_TRAIN_RATIO=$(RAG_TRAIN_RATIO) RAG_MIPRO_AUTO=$(RAG_MIPRO_AUTO)]"
 	@echo ""
 	@echo "3. Valutazione su benchmark stratificati (default, word, suffix):"
 	@echo "   make rag-eval [RAG_LM=$(RAG_LM) EVAL_DATASET=$(EVAL_DATASET) POLICY=$(POLICY) RAG_COMPILED_PATH=... RAG_COMPARE_COMPILED=true]"
@@ -815,6 +828,7 @@ rag:
 	@echo "   make rag-eval-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_TEST_GAP_LEN_MODE=$(RAG_TEST_GAP_LEN_MODE)]"
 	@echo "   make rag-recompute-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS)]"
 	@echo "   make rag-eval-dataset-llm [RAG_TEST_LLM_MODELS=$(RAG_TEST_LLM_MODELS) RAG_TEST_LLM_WORKERS=$(RAG_TEST_LLM_WORKERS) RAG_TEST_SKIP_COMPILED=$(RAG_TEST_SKIP_COMPILED)]"
+	@echo "   make rag-eval-split [RAG_LM=$(RAG_LM) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST) RAG_COMPILED_ICL_PATH=$(RAG_COMPILED_ICL_PATH)]"
 	@echo "   make rag-plot-dataset [RAG_PLOT_DIR=$(RAG_PLOT_DIR)]"
 	@echo ""
 	@echo "4. Test di inferenza interattiva da terminale:"
@@ -852,6 +866,23 @@ rag-compile:
 		--herc-default-category "$(RAG_HERC_DEFAULT_CATEGORY)" \
 		--neutral-ratio $(RAG_NEUTRAL_RATIO) \
 		$(if $(strip $(RAG_COMPILED_PATH)),--output "$(RAG_COMPILED_PATH)",)
+
+rag-compile-dataset:
+	@echo "=== Compilazione ICL + Steering CoT su [$(RAG_TEST_CSV)] per [$(RAG_LM)] ==="
+	uv run --no-sync python -m models.rag.optimizer \
+		--rag-test-csv "$(RAG_TEST_CSV)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--train-ratio $(RAG_TRAIN_RATIO) \
+		--val-ratio $(RAG_VAL_RATIO) \
+		--seed $(RAG_TEST_SEED) \
+		--lm "$(RAG_LM)" \
+		--backend "$(RAG_BACKEND)" \
+		--optimizer "$(RAG_OPTIMIZER)" \
+		--mipro-auto "$(RAG_MIPRO_AUTO)" \
+		--max-bootstrapped-demos $(RAG_ICL_BOOTSTRAPPED_DEMOS) \
+		--max-labeled-demos $(RAG_ICL_LABELED_DEMOS) \
+		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
+		$(if $(strip $(RAG_COMPILED_ICL_PATH)),--output "$(RAG_COMPILED_ICL_PATH)",)
 
 rag-eval:
 	@echo "=== Valutazione Benchmark DSPy RAG per [$(RAG_LM)] su [$(EVAL_DATASET)] ==="
@@ -954,6 +985,25 @@ rag-eval-dataset-llm:
 		--output-md "$(RAG_TEST_LLM_OUTPUT_MD)" \
 		--output-csv "$(RAG_TEST_LLM_OUTPUT_CSV)" \
 		--output-json "$(RAG_TEST_LLM_OUTPUT_JSON)"
+
+rag-eval-split:
+	@echo "=== Valutazione Baseline vs Compiled sullo Split [$(RAG_EVAL_SPLIT)] da [$(RAG_SPLIT_MANIFEST)] ==="
+	uv run --no-sync python -m models.rag.evaluation \
+		--rag-test-csv "$(RAG_TEST_CSV)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--eval-split "$(RAG_EVAL_SPLIT)" \
+		--models "$(RAG_LM)" \
+		--compiled-map "$(RAG_LM)=$(RAG_COMPILED_ICL_PATH)" \
+		--backend "$(RAG_BACKEND)" \
+		--top-k-passages $(RAG_TOP_K_PASSAGES) \
+		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
+		--no-fallback \
+		--workers $(RAG_TEST_LLM_WORKERS) \
+		$(if $(filter true,$(RAG_SKIP_NO_RAG)),--skip-no-rag,) \
+		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
+		--output-md "$(RAG_SPLIT_OUTPUT_MD)" \
+		--output-csv "$(RAG_SPLIT_OUTPUT_CSV)" \
+		--output-json "$(RAG_SPLIT_OUTPUT_JSON)"
 
 rag-plot-dataset:
 	@echo "=== Generazione Grafici Publication-Ready (PNG/SVG) in [$(RAG_PLOT_DIR)] ==="

@@ -1,0 +1,547 @@
+"""
+Test unitari e di integrazione offline (con DummyLM) per la pipeline di ottimizzazione
+guidata dalle categorie/assi di ragionamento su `rag-test-dataset.csv`:
+- Split stratificato dinamico train/test (25%/75%), manifest JSON con SHA-256 e zero overlap
+- Sintesi CoT pulita senza tracce d'inchiostro diplomatiche né campi solo-training
+- Rubric deterministico `score_dataset_reasoning_alignment`, alternative plausibili e feedback GEPA
+- `GuidedReasoningTeacher` solo-training e compilazione `MIPROv2` / `BootstrapFewShot` / `GEPA`
+  con sanitizzazione dei `demos` (zero data leakage)
+- Valutazione comparativa Baseline vs Compiled sullo split Test con breakdown `by_motivation`
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import dspy
+import pytest
+from dspy.adapters import ChatAdapter
+from dspy.utils.dummies import DummyLM
+
+from models.rag.evaluation import (
+    evaluate_models_on_rag_test_dataset,
+    format_rag_test_evaluation_markdown,
+)
+from models.rag.modules import GreekRAGInfiller
+from models.rag.optimizer import (
+    GuidedReasoningTeacher,
+    compile_greek_rag_infiller,
+    greek_infilling_dspy_metric,
+    greek_infilling_gepa_metric,
+    rag_test_cases_to_dspy_examples,
+    score_dataset_reasoning_alignment,
+    synthesize_clean_gold_reasoning,
+)
+from models.rag.rag_test_dataset import (
+    RagTestCase,
+    load_rag_test_dataset,
+    load_split_manifest,
+    save_split_manifest,
+    split_rag_test_dataset,
+    split_train_val_cases,
+)
+from models.rag.signatures import GreekCandidate, GreekInfillingSignature
+
+
+def _sample_rag_cases() -> list[RagTestCase]:
+    """Costruisce un mini-dataset strutturato rappresentativo per test offline."""
+    return [
+        RagTestCase(
+            case_id="case-001",
+            row_index=0,
+            difficulty=1,
+            papyrus="PHerc. 1032",
+            location="Col. 58",
+            text_categories=["phil."],
+            x="εἰ μόνοϲ ὁ πλημ[..]λῶν λαλεῖν ὀκνήϲειε",
+            y=["με"],
+            alternatives=["μυ"],
+            gold_word="πλημμελῶν",
+            gap_length_dots=2,
+            gap_length_gold=2,
+            char_tolerance_hint=0,
+            gap_type="default",
+            is_multi_word=False,
+            space_note="due lettere",
+            motivation_tags=["spazio", "grammatica", "sintassi", "paleografia", "attestazioni"],
+            paleography_note="3 ω sin. inf. vert. (π, τ)",
+            gold_reasoning="Nominativo participio presente attivo concordato con ὁ, soggetto di λαλεῖν ὀκνήσειε.",
+            gold_parallels="Plutarco Adv. Col. 1119f attesta πλημμελῶν",
+            macro_context_note="Polemica epicurea contro Colote.",
+        ),
+        RagTestCase(
+            case_id="case-002",
+            row_index=1,
+            difficulty=2,
+            papyrus="PHerc. 1020",
+            location="Col. 104",
+            text_categories=["phil."],
+            x="οὐδ’ ἄν που τοϲαῦτ’ εὐλαβ[.]ῖτ’ ἀνέκαθεν",
+            y=["ο"],
+            alternatives=["ε"],
+            gold_word="εὐλαβοῖτ’",
+            gap_length_dots=1,
+            gap_length_gold=1,
+            char_tolerance_hint=0,
+            gap_type="default",
+            is_multi_word=False,
+            space_note="una lettera",
+            motivation_tags=["spazio", "grammatica", "sintassi", "attestazioni"],
+            paleography_note="12 λι sin. inf. vert.",
+            gold_reasoning="La particella ἄν richiede l'ottativo presente medio in -οῖτο.",
+            gold_parallels="Plat. Phd. 101c: οὐκ εὐλαβοῖο ἂν λέγειν",
+            macro_context_note="",
+        ),
+        RagTestCase(
+            case_id="case-003",
+            row_index=2,
+            difficulty=3,
+            papyrus="PHerc. 1004",
+            location="Col. 39",
+            text_categories=["phil.", "rhet."],
+            x="τῶν ἐπαγωγῶν οὔτε κατη[...] ἀδολεϲχία τι δεῖγμα",
+            y=["γεν"],
+            alternatives=["γορ"],
+            gold_word="κατῆγεν",
+            gap_length_dots=3,
+            gap_length_gold=3,
+            char_tolerance_hint=0,
+            gap_type="suffix",
+            is_multi_word=False,
+            space_note="tre lettere",
+            motivation_tags=["spazio", "sintassi", "contesto"],
+            paleography_note="",
+            gold_reasoning="Richiede un verbo finito coordinato con οὔτε che regga τι δεῖγμα.",
+            gold_parallels="Plat. Men. 80e: ἐριστικὸν λόγον κατάγεις",
+            macro_context_note="Critica dell'ἀδολεσχία retorica.",
+        ),
+        RagTestCase(
+            case_id="case-004",
+            row_index=3,
+            difficulty=1,
+            papyrus="PHerc. 1018",
+            location="Col. 37",
+            text_categories=["phil.", "biogr."],
+            x="τοῦ μὲν [.]πὲρ αὐτῶν ταῦτα δώϲαντοϲ",
+            y=["υ"],
+            alternatives=[],
+            gold_word="ὑπὲρ",
+            gap_length_dots=1,
+            gap_length_gold=1,
+            char_tolerance_hint=0,
+            gap_type="default",
+            is_multi_word=False,
+            space_note="una lettera",
+            motivation_tags=["spazio", "sintassi", "paleografia"],
+            paleography_note="9 ]ερ (π, τ, υ)",
+            gold_reasoning="Preposizione ὑπέρ con il genitivo αὐτῶν dipendente da δώσαντος.",
+            gold_parallels="Arist. EN 1096b30: ὑπὲρ αὐτῶν",
+            macro_context_note="",
+        ),
+    ]
+
+
+def test_split_rag_test_dataset_stratification_and_manifest_roundtrip(tmp_path: Path):
+    csv_path = Path("rag-test-dataset.csv")
+    assert csv_path.is_file()
+    cases, audit = load_rag_test_dataset(csv_path)
+    assert len(cases) == 332
+
+    train_a, test_a, summary_a = split_rag_test_dataset(cases, train_ratio=0.25, seed=42)
+    train_b, test_b, _ = split_rag_test_dataset(cases, train_ratio=0.25, seed=42)
+
+    assert len(train_a) == 83
+    assert len(test_a) == 249
+    assert [c.case_id for c in train_a] == [c.case_id for c in train_b]
+    assert [c.case_id for c in test_a] == [c.case_id for c in test_b]
+
+    train_ids = {c.case_id for c in train_a}
+    test_ids = {c.case_id for c in test_a}
+    assert train_ids.isdisjoint(test_ids)
+    assert len(train_ids | test_ids) == len(cases)
+
+    # Tutte le difficoltà, tutti i papiri e tutti i 6 tag devono comparire in entrambi gli split
+    for bucket_key in ("counts_by_difficulty", "counts_by_papyrus", "counts_by_motivation"):
+        assert set(summary_a["train"][bucket_key].keys()) == set(summary_a["test"][bucket_key].keys())
+
+    # Split espliciti train_size / test_size e split interno train/val
+    tr_fixed, te_fixed, _ = split_rag_test_dataset(cases, train_size=40, test_size=120, seed=7)
+    assert len(tr_fixed) == 40
+    assert len(te_fixed) == 120
+    assert {c.case_id for c in tr_fixed}.isdisjoint({c.case_id for c in te_fixed})
+
+    inner_tr, inner_val = split_train_val_cases(train_a, val_ratio=0.25, seed=42)
+    assert len(inner_tr) > 0 and len(inner_val) > 0
+    assert len(inner_tr) + len(inner_val) == len(train_a)
+    assert {c.case_id for c in inner_tr}.isdisjoint({c.case_id for c in inner_val})
+
+    manifest_path = tmp_path / "split_manifest.json"
+    save_split_manifest(
+        manifest_path,
+        train_cases=train_a,
+        test_cases=test_a,
+        split_summary=summary_a,
+        audit_report=audit,
+        csv_path=csv_path,
+    )
+    loaded_train, loaded_test, meta = load_split_manifest(manifest_path)
+    assert [c.case_id for c in loaded_train] == [c.case_id for c in train_a]
+    assert [c.case_id for c in loaded_test] == [c.case_id for c in test_a]
+    assert len(meta["csv_sha256"]) == 64
+
+
+def test_synthesize_clean_gold_reasoning_excludes_diplomatic_traces():
+    case = _sample_rag_cases()[0]
+    cot = synthesize_clean_gold_reasoning(case)
+
+    assert "Spazio:" in cot
+    assert "Vincoli testuali:" in cot
+    assert "Grammatica e sintassi:" in cot
+    assert "Attestazioni e luoghi paralleli:" in cot
+    assert "Contesto:" in cot
+    # Nessun simbolo o codice di traccia diplomatica dal campo `paleography_note`
+    assert "sin. inf. vert." not in cot
+    assert "ω" not in cot
+    assert "(π, τ)" not in cot
+
+
+def test_rag_test_cases_to_dspy_examples_strict_runtime_inputs_and_no_adapter_leak():
+    cases = _sample_rag_cases()
+    examples = rag_test_cases_to_dspy_examples(cases, retriever=None, top_k_passages=0)
+    assert len(examples) == len(cases)
+
+    expected_runtime_inputs = {
+        "context_with_gap",
+        "text_category",
+        "min_chars",
+        "max_chars",
+        "word_prefix",
+        "word_suffix",
+    }
+    adapter = ChatAdapter()
+    for ex in examples:
+        assert set(ex.inputs().keys()) == expected_runtime_inputs
+        # Nessun testo grezzo di tracce diplomatiche salvato sull'Example
+        assert not hasattr(ex, "paleography_note")
+        msgs = adapter.format(
+            GreekInfillingSignature,
+            demos=[ex],
+            inputs={
+                "context_with_gap": "τὸ κ[.]ὶ ὕειν",
+                "text_category": "Filosofia (phil.)",
+                "gap_constraints": "Lunghezza richiesta: esattamente 1 lettera greca",
+                "retrieved_passages": [],
+                "num_candidates": 5,
+            },
+        )
+        rendered = "\n".join(m["content"] for m in msgs)
+        for forbidden in ("motivation_tags", "gold_supplement", "gold_alternatives", "gold_parallels", "sin. inf. vert."):
+            assert forbidden not in rendered
+
+
+def test_score_dataset_reasoning_alignment_and_metrics_with_alternatives_and_gepa():
+    ex = rag_test_cases_to_dspy_examples([_sample_rag_cases()[0]], retriever=None, top_k_passages=0)[0]
+
+    aligned_pred = dspy.Prediction(
+        philological_reasoning=(
+            "Spazio: la lacuna richiede esattamente due lettere in scriptio continua tra il prefisso 'πλημ' "
+            "e il suffisso 'λῶν'. Grammatica e sintassi: serve un participio nominativo maschile singolare "
+            "concordato con ὁ, soggetto di λαλεῖν ὀκνήσειε. Attestazioni: i loci paralleli in Plutarco confermano πλημμελῶν."
+        ),
+        candidates=[
+            GreekCandidate(
+                supplement="με",
+                confidence=0.95,
+                rationale="Integra il participio nominativo πλημμελῶν attestato in Plutarco.",
+            )
+        ],
+    )
+    score_good, notes_good, breakdown_good = score_dataset_reasoning_alignment(
+        reasoning=aligned_pred.philological_reasoning,
+        motivation_tags=ex.motivation_tags,
+        reference_reasoning=ex.gold_reasoning,
+        reference_parallels=ex.gold_parallels,
+        reference_macro_context=ex.macro_context_note,
+        space_note=ex.space_note,
+        candidates=aligned_pred.candidates,
+    )
+    assert score_good >= 0.80
+    assert breakdown_good["spazio"] == 1.0
+    assert breakdown_good["attestazioni"] == 1.0
+    assert not notes_good
+
+    weak_pred = dspy.Prediction(
+        philological_reasoning="Inserisco due lettere casuali.",
+        candidates=[GreekCandidate(supplement="μυ", confidence=0.6, rationale="")],
+    )
+    score_weak, notes_weak, breakdown_weak = score_dataset_reasoning_alignment(
+        reasoning=weak_pred.philological_reasoning,
+        motivation_tags=ex.motivation_tags,
+        reference_reasoning=ex.gold_reasoning,
+        reference_parallels=ex.gold_parallels,
+        candidates=weak_pred.candidates,
+    )
+    assert score_weak < 0.35
+    assert breakdown_weak["attestazioni"] == 0.0
+    assert any("Assi di ragionamento trascurati" in n for n in notes_weak)
+
+    # Credito parziale per alternativa plausibile (`μυ`) vs errore completo (`ξξ`)
+    alt_pred = dspy.Prediction(
+        philological_reasoning=aligned_pred.philological_reasoning,
+        candidates=[GreekCandidate(supplement="μυ", confidence=0.8, rationale="Alternativa metrica/lessicale.")],
+    )
+    wrong_pred = dspy.Prediction(
+        philological_reasoning=aligned_pred.philological_reasoning,
+        candidates=[GreekCandidate(supplement="ξξ", confidence=0.8, rationale="Tentativo errato.")],
+    )
+    assert greek_infilling_dspy_metric(ex, aligned_pred) > greek_infilling_dspy_metric(ex, alt_pred)
+    assert greek_infilling_dspy_metric(ex, alt_pred) > greek_infilling_dspy_metric(ex, wrong_pred)
+
+    # Durante bootstrapping (`trace is not None`), una CoT debole viene scartata anche con gold match
+    gold_weak_cot = dspy.Prediction(
+        philological_reasoning="Ok.",
+        candidates=[GreekCandidate(supplement="με", confidence=0.9, rationale="")],
+    )
+    assert greek_infilling_dspy_metric(ex, aligned_pred, trace=[("step", {}, {})]) is True
+    assert greek_infilling_dspy_metric(ex, gold_weak_cot, trace=[("step", {}, {})]) is False
+
+    gepa_out = greek_infilling_gepa_metric(ex, weak_pred)
+    assert 0.0 <= gepa_out.score < 0.5
+    assert "Alternativa plausibile" in gepa_out.feedback or "Top-1 è un'alternativa plausibile" in gepa_out.feedback
+    assert "Assi di ragionamento trascurati" in gepa_out.feedback
+
+
+def test_guided_reasoning_teacher_and_bootstrap_miprov2_gepa_zero_leakage(tmp_path: Path):
+    cases = _sample_rag_cases()
+    trainset = rag_test_cases_to_dspy_examples(cases[:3], retriever=None, top_k_passages=0)
+    valset = rag_test_cases_to_dspy_examples(cases[3:], retriever=None, top_k_passages=0)
+
+    rich_cots = [
+        {
+            "philological_reasoning": (
+                "Spazio: due lettere tra prefisso 'πλημ' e suffisso 'λῶν' in scriptio continua. "
+                "Grammatica e sintassi: participio nominativo concordato con ὁ, soggetto di λαλεῖν. "
+                "Attestazioni: parallelo πλημμελῶν in Plutarco."
+            ),
+            "candidates": [{"supplement": "με", "confidence": 0.95, "rationale": "Participio nominativo attestato in Plutarco."}],
+        },
+        {
+            "philological_reasoning": (
+                "Spazio: una lettera. Grammatica e sintassi: ἄν richiede l'ottativo presente medio in -οῖτο. "
+                "Attestazioni: parallelo in Platone Fedone 101c."
+            ),
+            "candidates": [{"supplement": "ο", "confidence": 0.95, "rationale": "Forma l'ottativo εὐλαβοῖτ’ richiesto da ἄν."}],
+        },
+        {
+            "philological_reasoning": (
+                "Spazio: tre lettere dopo prefisso 'κατη'. Sintassi: verbo finito coordinato con οὔτε "
+                "che regge l'accusativo τι δεῖγμα. Contesto: critica polemica dell'ἀδολεσχία."
+            ),
+            "candidates": [{"supplement": "γεν", "confidence": 0.9, "rationale": "Completa l'imperfetto κατῆγεν nel contesto."}],
+        },
+    ]
+
+    # 1. Verifica che GuidedReasoningTeacher inietti lo steering solo in forward() e ripristini la Signature
+    teacher = GuidedReasoningTeacher.from_examples(trainset, retriever=None, top_k_passages=0)
+    orig_instructions = teacher.generate_infill.signature.instructions
+    seen_instructions: list[str] = []
+
+    orig_predict_forward = teacher.generate_infill.forward
+
+    def _spy_generate(**kwargs):
+        seen_instructions.append(teacher.generate_infill.signature.instructions)
+        return orig_predict_forward(**kwargs)
+
+    teacher.generate_infill.forward = _spy_generate  # type: ignore[method-assign]
+    with dspy.context(lm=DummyLM(rich_cots)):
+        pred = teacher(
+            context_with_gap=trainset[0].context_with_gap,
+            min_chars=trainset[0].min_chars,
+            max_chars=trainset[0].max_chars,
+            word_prefix=trainset[0].word_prefix,
+            word_suffix=trainset[0].word_suffix,
+            text_category=trainset[0].text_category,
+            num_candidates=3,
+        )
+    assert pred.candidates[0].supplement == "με"
+    assert len(seen_instructions) == 1
+    assert "GUIDA DI RAGIONAMENTO" in seen_instructions[0]
+    assert "sin. inf. vert." not in seen_instructions[0]
+    # Dopo forward la signature originale deve essere ripristinata intatta
+    assert teacher.generate_infill.signature.instructions == orig_instructions
+
+    # 2. Compilazione BootstrapFewShot con GuidedReasoningTeacher e verifica JSON privo di leakage
+    boot_out = tmp_path / "compiled_bootstrap.json"
+    boot_prog = compile_greek_rag_infiller(
+        trainset=trainset,
+        lm=DummyLM(rich_cots * 3),
+        retriever=None,
+        top_k_passages=0,
+        optimizer_type="bootstrap",
+        max_bootstrapped_demos=2,
+        max_labeled_demos=1,
+        use_guided_teacher=True,
+        output_path=boot_out,
+    )
+    assert boot_out.is_file()
+    saved_payload = json.loads(boot_out.read_text(encoding="utf-8"))
+    allowed_keys = set(GreekInfillingSignature.fields.keys())
+    demos_in_file = saved_payload["generate_infill"]["demos"]
+    assert len(demos_in_file) >= 1
+    for demo in demos_in_file:
+        assert set(demo.keys()).issubset(allowed_keys)
+        for forbidden in ("motivation_tags", "gold_supplement", "gold_reasoning", "gold_parallels", "space_note"):
+            assert forbidden not in demo
+
+    # Ricaricamento su un modulo fresco e inferenza su caso test senza colonne di training
+    reloaded = GreekRAGInfiller(retriever=None, top_k_passages=0, enable_refinement=False)
+    reloaded.load(str(boot_out))
+    with dspy.context(
+        lm=DummyLM(
+            [
+                {
+                    "philological_reasoning": "Spazio: una lettera; sintassi: preposizione ὑπέρ con genitivo.",
+                    "candidates": [{"supplement": "υ", "confidence": 0.92, "rationale": "Preposizione ὑπέρ."}],
+                }
+            ]
+        )
+    ):
+        test_pred = reloaded(context_with_gap=valset[0].context_with_gap, num_candidates=3)
+    assert test_pred.candidates[0].supplement == "υ"
+
+    # 3. Compilazione MIPROv2 (verifica passaggio di valset, teacher e sanitizzazione demos)
+    captured_mipro: dict[str, object] = {}
+
+    class _FakeMIPROv2:
+        def __init__(self, **kwargs):
+            captured_mipro["init"] = kwargs
+
+        def compile(self, student, **kwargs):
+            captured_mipro["compile"] = kwargs
+            # Simula LabeledFewShot che lascia campi extra nei demos prima della sanitizzazione
+            student.generate_infill.demos = [dict(trainset[0].toDict())]
+            return student
+
+    mipro_out = tmp_path / "compiled_mipro.json"
+    with patch("dspy.MIPROv2", _FakeMIPROv2):
+        mipro_prog = compile_greek_rag_infiller(
+            trainset=trainset,
+            valset=valset,
+            lm=DummyLM(rich_cots),
+            retriever=None,
+            top_k_passages=0,
+            optimizer_type="miprov2",
+            max_bootstrapped_demos=3,
+            max_labeled_demos=2,
+            use_guided_teacher=True,
+            output_path=mipro_out,
+        )
+    assert captured_mipro["init"]["max_bootstrapped_demos"] == 3
+    assert captured_mipro["init"]["max_labeled_demos"] == 2
+    assert isinstance(captured_mipro["compile"]["teacher"], GuidedReasoningTeacher)
+    assert captured_mipro["compile"]["valset"] == valset
+    assert captured_mipro["compile"]["fewshot_aware_proposer"] is True
+    assert set(mipro_prog.generate_infill.demos[0].keys()).issubset(allowed_keys)
+
+    # 4. Compilazione GEPA (verifica metrica feedback e zero demos)
+    captured_gepa: dict[str, object] = {}
+
+    class _FakeGEPA:
+        def __init__(self, **kwargs):
+            captured_gepa["init"] = kwargs
+
+        def compile(self, student, **kwargs):
+            captured_gepa["compile"] = kwargs
+            return student
+
+    with patch("dspy.GEPA", _FakeGEPA):
+        gepa_prog = compile_greek_rag_infiller(
+            trainset=trainset,
+            valset=valset,
+            lm=DummyLM(rich_cots),
+            retriever=None,
+            top_k_passages=0,
+            optimizer_type="gepa",
+        )
+    assert callable(captured_gepa["init"]["metric"])
+    assert captured_gepa["compile"]["valset"] == valset
+    assert gepa_prog.generate_infill.demos == []
+
+
+def test_evaluate_models_on_split_manifest_baseline_vs_compiled_and_motivation_breakdown(tmp_path: Path):
+    cases = _sample_rag_cases()
+    train_cases, test_cases, split_summary = split_rag_test_dataset(cases, train_size=2, seed=42)
+    split_manifest = tmp_path / "split_manifest.json"
+    save_split_manifest(
+        split_manifest,
+        train_cases=train_cases,
+        test_cases=test_cases,
+        split_summary=split_summary,
+    )
+
+    # Prepara un file JSON compilato minimale per il test set
+    compiled_path = tmp_path / "compiled_icl.json"
+    prog = GreekRAGInfiller(retriever=None, top_k_passages=0)
+    prog.save(str(compiled_path))
+
+    # Risposte DummyLM ordinate: prima with_rag (errata/debole), poi with_rag_compiled (esatta + allineata)
+    base_responses = [
+        {
+            "philological_reasoning": "Tentativo generico senza dettaglio.",
+            "candidates": [{"supplement": "α" * max(1, c.gap_length_dots), "confidence": 0.6}],
+        }
+        for c in test_cases
+    ]
+    comp_responses = [
+        {
+            "philological_reasoning": (
+                f"Spazio: {c.space_note}. Grammatica e sintassi: {c.gold_reasoning} "
+                f"Attestazioni e luoghi paralleli: {c.gold_parallels} Contesto: {c.macro_context_note}"
+            ),
+            "candidates": [
+                {
+                    "supplement": c.y[0],
+                    "confidence": 0.95,
+                    "rationale": "Conforme a spazio, sintassi e paralleli.",
+                }
+            ],
+        }
+        for c in test_cases
+    ]
+    dummy_lm = DummyLM(base_responses + comp_responses)
+    model_id = "Dummy/Test-LM"
+
+    report = evaluate_models_on_rag_test_dataset(
+        csv_path="rag-test-dataset.csv",
+        models=[model_id],
+        lm_overrides={model_id: dummy_lm},
+        compiled_map={model_id: str(compiled_path)},
+        split_manifest_path=split_manifest,
+        eval_split="test",
+        include_no_rag=False,
+        top_k_passages=0,
+        checkpoint_dir=None,
+        audit_md_path=None,
+    )
+
+    assert report["eval_split"] == "test"
+    assert report["include_no_rag"] is False
+    model_res = report["models"][model_id]
+    assert "no_rag" not in model_res["modes"]
+    assert "with_rag" in model_res["modes"]
+    assert "with_rag_compiled" in model_res["modes"]
+
+    comp_overall = model_res["modes"]["with_rag_compiled"]["overall"]
+    base_overall = model_res["modes"]["with_rag"]["overall"]
+    assert comp_overall["top1"] == 100.0
+    assert comp_overall["mean_reasoning_alignment_score"] > base_overall["mean_reasoning_alignment_score"]
+    assert "by_motivation" in model_res["delta_compiled"]
+    assert "with_rag_vs_compiled" in model_res["statistical_analysis"]
+
+    md = format_rag_test_evaluation_markdown(report)
+    assert "With-RAG Compiled" in md
+    assert "Delta ($\\Delta$ Compiled vs RAG)" in md
+    assert "Breakdown per Categoria/Tag di Ragionamento (`by_motivation`)" in md
+    assert "With-RAG vs Compiled" in md
