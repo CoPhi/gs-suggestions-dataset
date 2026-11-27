@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Uniformate tutte le notifiche in un unico stack reattivo di **Bootstrap Toast** in alto a destra ([`app.component.html`](./frontend/src/app/app.component.html), [`styles.css`](./frontend/src/styles.css)), migrando anche la notifica di copia negli appunti di `SuggestComponent` a `NotificationService` e rimuovendo `#copyToast` e il contenitore centrale.
   - Collassati automaticamente eventuali turni precedenti aperti (`isCollapsed: true`) all'invio di una nuova richiesta di generazione tramite la `PromptBox` ([`app.component.ts`](./frontend/src/app/app.component.ts)), mantenendo espanso il solo nuovo turno corrente.
 
+### Fixed
+- **Focus sul Nuovo Turno alla Generazione da `PromptBox` (`frontend/src/app/app.component.ts`, `frontend/src/app/app.component.spec.ts`)**:
+  - Aggiornato `focusAndScrollToTurn` con `afterNextRender` (oltre al microtask per i turni già montati) così che, al click sul pulsante di generazione, lo scroll e il focus da tastiera (`document.activeElement`) vengano portati sul nuovo `.conversation-turn` subito dopo il render del DOM.
+
 ### Optimized
 - **Parallelizzazione Thread-Safe Valutazione LLM RAG e Skip `with_rag_compiled` (`models/rag/evaluation.py`, `models/rag/retriever.py`, `models/rag/lm.py`, `Makefile`, `tests/test_rag_test_dataset_eval.py`)**:
   - Introdotto il supporto `workers` / `--workers` in [`evaluation.py`](./models/rag/evaluation.py) (`ThreadPoolExecutor` con lock sul checkpoint JSONL, ricostruzione deterministica nell'ordine dei casi e guardrail automatico `workers=1` per modelli BERT/locali) e retry con backoff esponenziale sugli errori transitori di rate-limit/rete (`429`, `502`–`504`, `timeout`).

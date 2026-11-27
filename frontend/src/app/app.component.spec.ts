@@ -1086,4 +1086,36 @@ describe('AppComponent', () => {
     expect(turnEls[1].classList.contains('is-collapsed')).toBeFalse();
     expect(turnEls[1].querySelector('app-suggests-box')).not.toBeNull();
   });
+
+  it('should move keyboard focus to the newly created turn when clicking the generate button in prompt box', fakeAsync(() => {
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    const api = TestBed.inject(ApiService);
+
+    const modelId = '67066928e4414eb1d8109bf1';
+    app.models.set([
+      { _id: modelId, CHECKPOINT: 'Qwen/Qwen2.5-72B-Instruct', BACKEND: 'auto', TOP_K_PASSAGES: 5, TYPE: 'RAG' }
+    ]);
+    app.curr_id.set(modelId);
+    const pending$ = new Subject<SuggestionInterface[]>();
+    spyOn(api, 'generateSuggestion').and.returnValue(pending$.asObservable());
+
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    const promptBox = app.promptBox()!;
+    promptBox.form.controls['text'].setValue('τειχεσι*....*');
+    fixture.detectChanges();
+
+    const sendBtn = compiled.querySelector('.send-btn') as HTMLButtonElement;
+    sendBtn.focus();
+    sendBtn.click();
+    fixture.detectChanges();
+    tick(0);
+
+    const createdTurnId = app.conversationTurns()[0].turnId;
+    const turnEl = compiled.querySelector(`.conversation-turn[data-turn-id="${createdTurnId}"]`) as HTMLElement;
+    expect(turnEl).not.toBeNull();
+    expect(document.activeElement).toBe(turnEl);
+  }));
 });

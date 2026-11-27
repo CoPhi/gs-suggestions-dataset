@@ -1,4 +1,4 @@
-import { Component, DestroyRef, ElementRef, computed, inject, signal, viewChild, ChangeDetectionStrategy } from '@angular/core';
+import { afterNextRender, Component, DestroyRef, ElementRef, Injector, computed, inject, signal, viewChild, ChangeDetectionStrategy } from '@angular/core';
 import { ApiService, HitlRefinementOptions, isBertCheckpoint, isLlmRefinementSupported, modelType, SuggestionInterface } from './services/api.service';
 import { SuggestsBoxComponent } from './components/suggests-box/suggests-box.component';
 import { isSuggestionAttested, SuggestionFeedbackEvent } from './components/suggest/suggest.component';
@@ -39,6 +39,7 @@ export class AppComponent {
   api = inject(ApiService);
   notifications = inject(NotificationService);
   chatHistory = inject(ChatHistoryService);
+  private injector = inject(Injector);
   private destroyRef = inject(DestroyRef);
   private destroyed = false;
 
@@ -499,24 +500,48 @@ export class AppComponent {
 
   /**
    * Porta lo scroll e il focus da tastiera in cima al turno appena creato o selezionato,
-   * evitando lo scorrimento forzato durante il focus grazie a `preventScroll`.
+   * attendendo il completamento del render Angular per i nuovi turni e evitando lo
+   * scorrimento forzato durante il focus grazie a `preventScroll`.
    */
   private focusAndScrollToTurn(turnId: string) {
-    queueMicrotask(() => {
+    let handled = false;
+    const tryFocus = (): boolean => {
+      if (handled || this.destroyed) return true;
       const turnEl = document.querySelector<HTMLElement>(`.conversation-turn[data-turn-id="${turnId}"]`);
-      if (turnEl) {
-        if (typeof turnEl.scrollIntoView === 'function') {
-          turnEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
-        if (typeof turnEl.focus === 'function') {
-          turnEl.focus({ preventScroll: true });
-        }
-        return;
+      if (!turnEl) return false;
+      handled = true;
+      if (typeof turnEl.scrollIntoView === 'function') {
+        turnEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
-      const anchor = this.conversationBottomAnchor()?.nativeElement;
-      if (anchor && typeof anchor.scrollIntoView === 'function') {
-        anchor.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      if (typeof turnEl.focus === 'function') {
+        turnEl.focus({ preventScroll: true });
       }
+      return true;
+    };
+
+    // Intercetta il primo render Angular successivo alla creazione/riapertura del turno
+    afterNextRender(
+      () => {
+        if (!tryFocus() && !handled && !this.destroyed) {
+          const anchor = this.conversationBottomAnchor()?.nativeElement;
+          if (anchor && typeof anchor.scrollIntoView === 'function') {
+            anchor.scrollIntoView({ behavior: 'smooth', block: 'end' });
+          }
+        }
+      },
+      { injector: this.injector }
+    );
+
+    // Fallback macrotask per ambienti o cicli in cui il DOM venga aggiornato dopo il microtask
+    // senza passare per ApplicationRef.tick() (es. fixture.detectChanges() nei test)
+    const fallbackTimer = setTimeout(() => {
+      tryFocus();
+    }, 0);
+    this.destroyRef.onDestroy(() => clearTimeout(fallbackTimer));
+
+    // Copre anche il caso in cui il turno sia già presente nel DOM al momento della chiamata
+    queueMicrotask(() => {
+      tryFocus();
     });
   }
 
