@@ -1,5 +1,6 @@
 import { Component, computed, DestroyRef, effect, inject, input, output, signal, ChangeDetectionStrategy } from '@angular/core';
 import { AlternativeCandidateInterface, CorpusAttestationInterface, SuggestionInterface } from '../../services/api.service';
+import { NotificationService } from '../../services/notification.service';
 import { Clipboard } from '@angular/cdk/clipboard';
 
 export interface SuggestionFeedbackEvent {
@@ -189,6 +190,26 @@ export class SuggestComponent {
   onFeedback = output<SuggestionFeedbackEvent>();
 
   score = computed(() => this.suggest().score);
+  // Percentuale clampata in [0, 100] per la barra grafica dello score su scala [0, 1]
+  scorePercent = computed<number>(() => {
+    const raw = Number(this.score());
+    if (!Number.isFinite(raw)) return 0;
+    return Math.max(0, Math.min(100, Math.round(raw * 1000) / 10));
+  });
+  // Livello cromatico semantico della barra in base alla confidenza del modello
+  scoreLevel = computed<'high' | 'medium' | 'low'>(() => {
+    const raw = Number(this.score());
+    if (!Number.isFinite(raw) || raw < 0.4) return 'low';
+    if (raw >= 0.7) return 'high';
+    return 'medium';
+  });
+  scoreTooltip = computed<string>(() => {
+    const raw = Number(this.score());
+    const formattedScore = Number.isFinite(raw) ? Number(raw.toFixed(4)).toString() : '0';
+    const pct = this.scorePercent();
+    const formattedPct = Number.isInteger(pct) ? pct.toString() : pct.toFixed(1);
+    return `Score: ${formattedScore} (${formattedPct}%)`;
+  });
   token = computed(() => this.suggest().token_str);
   sentence = computed(() => this.suggest().sentence);
 
@@ -252,6 +273,7 @@ export class SuggestComponent {
   showCotDetails = signal<boolean>(false);
 
   private destroyRef = inject(DestroyRef);
+  private notifications = inject(NotificationService);
   private thankYouTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private clipboard: Clipboard) {
@@ -281,19 +303,9 @@ export class SuggestComponent {
     return parseHighlightedSegments(rawPassage, forms);
   }
 
-  toggleCopyToast() {
-    // Ensure Bootstrap's JavaScript is loaded and accessible
-    console.log(this.score(), this.token(), this.sentence() )
-    const toastElement = document.querySelector('#copyToast');
-    if (toastElement) {
-      const toast = new (window as any).bootstrap.Toast(toastElement);
-      toast.show();
-    }
-  }
-
   copyToClipboard() {
     this.clipboard.copy(this.token());
-    this.toggleCopyToast();
+    this.notifications.showSuccess('Suggerimento copiato negli appunti!');
   }
 
   markFeedback(isAccepted: boolean) {

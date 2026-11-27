@@ -1,6 +1,7 @@
 import { ComponentFixture, fakeAsync, TestBed, tick } from '@angular/core/testing';
 
 import { SuggestComponent } from './suggest.component';
+import { NotificationService } from '../../services/notification.service';
 
 describe('SuggestComponent', () => {
   let component: SuggestComponent;
@@ -205,5 +206,46 @@ describe('SuggestComponent', () => {
     const highlighted = compiled.querySelectorAll('p strong.attestation-highlight');
     expect(highlighted.length).toBe(1);
     expect(highlighted[0].textContent?.trim()).toBe('φαίνονταουειθεσθαι');
+  });
+
+  it('should render animated semantic score bar with numeric tooltip and notify via NotificationService on copy', () => {
+    const compiled = fixture.nativeElement as HTMLElement;
+    const barWrapper = compiled.querySelector('.score-bar-wrapper') as HTMLElement;
+    const barFill = compiled.querySelector('.score-bar-fill') as HTMLElement;
+    const tooltip = compiled.querySelector('.score-tooltip') as HTMLElement;
+
+    expect(barWrapper).toBeTruthy();
+    expect(barWrapper.getAttribute('role')).toBe('progressbar');
+    expect(barWrapper.getAttribute('aria-valuenow')).toBe('95');
+    expect(barFill.classList.contains('score-high')).toBeTrue();
+    expect(barFill.style.width).toBe('95%');
+    expect(tooltip.textContent?.trim()).toBe('Score: 0.95 (95%)');
+
+    // Soglia media [0.4, 0.7) -> blu
+    fixture.componentRef.setInput('suggest', {
+      sentence: 'foo bar',
+      token_str: 'bar',
+      score: 0.55
+    });
+    fixture.detectChanges();
+    expect(barFill.classList.contains('score-medium')).toBeTrue();
+    expect(tooltip.textContent?.trim()).toBe('Score: 0.55 (55%)');
+
+    // Soglia bassa < 0.4 -> ambra
+    fixture.componentRef.setInput('suggest', {
+      sentence: 'foo baz',
+      token_str: 'baz',
+      score: 0.25
+    });
+    fixture.detectChanges();
+    expect(barFill.classList.contains('score-low')).toBeTrue();
+    expect(tooltip.textContent?.trim()).toBe('Score: 0.25 (25%)');
+
+    // Copia negli appunti usa NotificationService invece di #copyToast DOM
+    const notifications = TestBed.inject(NotificationService);
+    const showSuccessSpy = spyOn(notifications, 'showSuccess');
+    const copyBtn = compiled.querySelector('.copy-btn') as HTMLButtonElement;
+    copyBtn.click();
+    expect(showSuccessSpy).toHaveBeenCalledWith('Suggerimento copiato negli appunti!');
   });
 });

@@ -1,7 +1,7 @@
 import { Component, DestroyRef, ElementRef, computed, inject, signal, viewChild, ChangeDetectionStrategy } from '@angular/core';
 import { ApiService, HitlRefinementOptions, isBertCheckpoint, isLlmRefinementSupported, modelType, SuggestionInterface } from './services/api.service';
 import { SuggestsBoxComponent } from './components/suggests-box/suggests-box.component';
-import { SuggestionFeedbackEvent } from './components/suggest/suggest.component';
+import { isSuggestionAttested, SuggestionFeedbackEvent } from './components/suggest/suggest.component';
 import { ModelsBoxComponent } from "./components/models-box/models-box.component";
 import { NotificationService } from './services/notification.service';
 import { PromptBoxComponent, PromptRefineSubmitEvent } from './components/prompt-box/prompt-box.component';
@@ -361,6 +361,95 @@ export class AppComponent {
   getActiveTurnBox(turn: ConversationTurn): ModelSuggestionBoxItem | null {
     if (turn.modelBoxes.length === 0) return null;
     return turn.modelBoxes.find(b => b.modelId === turn.activeModelId) || turn.modelBoxes[0];
+  }
+
+  isTurnOnlyAttested(turn: ConversationTurn): boolean {
+    return turn.onlyAttested ?? true;
+  }
+
+  isTurnRagContextOpen(turn: ConversationTurn): boolean {
+    return !!turn.showRagContext;
+  }
+
+  hasBoxRagDetails(box: ModelSuggestionBoxItem | null | undefined): boolean {
+    if (!box || box.pending || !box.suggestions?.length) return false;
+    return box.suggestions.some(
+      s => !!s.philological_reasoning || (s.retrieved_passages && s.retrieved_passages.length > 0) || (s.all_retrieved_passages && s.all_retrieved_passages.length > 0)
+    );
+  }
+
+  getBoxAttestedCount(box: ModelSuggestionBoxItem | null | undefined): number {
+    if (!box?.suggestions?.length) return 0;
+    return box.suggestions.filter(s => isSuggestionAttested(s)).length;
+  }
+
+  getBoxVisibleCount(turn: ConversationTurn, box: ModelSuggestionBoxItem | null | undefined): number {
+    if (!box?.suggestions?.length) return 0;
+    return this.isTurnOnlyAttested(turn) ? this.getBoxAttestedCount(box) : box.suggestions.length;
+  }
+
+  getBoxHiddenUnattestedCount(turn: ConversationTurn, box: ModelSuggestionBoxItem | null | undefined): number {
+    if (!box?.suggestions?.length || !this.isTurnOnlyAttested(turn)) return 0;
+    return Math.max(0, box.suggestions.length - this.getBoxAttestedCount(box));
+  }
+
+  // Mostra i controlli del turno nella sezione sticky quando il turno è pronto e il modello attivo ha suggerimenti
+  canShowTurnHeaderControls(turn: ConversationTurn): boolean {
+    if (turn.isCollapsed || this.isTurnWaitingInitialResponse(turn)) {
+      return false;
+    }
+    const activeBox = this.getActiveTurnBox(turn);
+    return !!activeBox && !activeBox.pending && activeBox.suggestions.length > 0;
+  }
+
+  toggleTurnOnlyAttested(turnId: string) {
+    this.conversationTurns.update(turns =>
+      turns.map(t => (t.turnId === turnId ? { ...t, onlyAttested: !(t.onlyAttested ?? true) } : t))
+    );
+    this.persistCurrentChat(false);
+  }
+
+  setTurnOnlyAttested(turnId: string, value: boolean) {
+    this.conversationTurns.update(turns =>
+      turns.map(t => (t.turnId === turnId ? { ...t, onlyAttested: value } : t))
+    );
+    this.persistCurrentChat(false);
+  }
+
+  toggleTurnRagContext(turnId: string) {
+    this.conversationTurns.update(turns =>
+      turns.map(t => (t.turnId === turnId ? { ...t, showRagContext: !t.showRagContext } : t))
+    );
+    this.persistCurrentChat(false);
+  }
+
+  formatLatency(latencyMs?: number | null): string {
+    if (latencyMs === null || latencyMs === undefined || !Number.isFinite(latencyMs)) {
+      return '';
+    }
+    if (latencyMs < 1000) {
+      return `${Math.round(latencyMs)} ms`;
+    }
+    return `${(latencyMs / 1000).toFixed(1)} s`;
+  }
+
+  // Ordina progressivamente da sinistra a destra: completati senza errore per latenza crescente,
+  // eventuali errori per latenza crescente e modelli ancora pending a destra nell'ordine iniziale.
+  private sortModelBoxesByLatency(boxes: ModelSuggestionBoxItem[]): ModelSuggestionBoxItem[] {
+    if (boxes.length <= 1) return boxes;
+    const getGroupRank = (b: ModelSuggestionBoxItem): number => {
+      if (b.pending) return 2;
+      if (b.error) return 1;
+      return 0;
+    };
+    return [...boxes].sort((a, b) => {
+      const rankDiff = getGroupRank(a) - getGroupRank(b);
+      if (rankDiff !== 0) return rankDiff;
+      if (a.pending && b.pending) return 0;
+      const latA = a.latencyMs ?? Number.MAX_SAFE_INTEGER;
+      const latB = b.latencyMs ?? Number.MAX_SAFE_INTEGER;
+      return latA - latB;
+    });
   }
 
   toggleTurnCollapse(turnId: string) {
@@ -777,6 +866,8 @@ export class AppComponent {
       activeModelId: targetIds[0],
       userSelectedTab: false,
       isCollapsed: false,
+      onlyAttested: true,
+      showRagContext: false,
       turnRejectedCandidates: [],
       turnHumanFeedback: ''
     };
@@ -787,6 +878,8 @@ export class AppComponent {
     this.persistCurrentChat(true);
     this.focusAndScrollToTurn(turnId);
 
+    // Timestamp condiviso di avvio batch (compatibile con fakeAsync/tick e deterministico anche con Observable sincroni)
+    const requestStartedAt = Date.now();
     for (const id of targetIds) {
       const subKey = `${turnId}:${id}`;
       const req$ = mergedOptions
@@ -803,6 +896,7 @@ export class AppComponent {
           suggestions: preds || [],
           error: null,
           pending: false,
+          latencyMs: Math.max(0, Date.now() - requestStartedAt),
           submittedFeedback: {}
         })),
         catchError((err): Observable<ModelSuggestionBoxItem> => {
@@ -819,6 +913,7 @@ export class AppComponent {
             suggestions: [],
             error: detail,
             pending: false,
+            latencyMs: Math.max(0, Date.now() - requestStartedAt),
             submittedFeedback: {}
           });
         })
@@ -832,7 +927,9 @@ export class AppComponent {
           this.conversationTurns.update(turns =>
             turns.map(t => {
               if (t.turnId !== turnId) return t;
-              const updatedBoxes = t.modelBoxes.map(b => (b.modelId === id ? resolvedItem : b));
+              const updatedBoxes = this.sortModelBoxesByLatency(
+                t.modelBoxes.map(b => (b.modelId === id ? resolvedItem : b))
+              );
 
               // Sblocca automaticamente la vista selezionando il primo modello che risponde
               // (e preferendo un modello con candidati se quello auto-selezionato aveva 0 risultati),

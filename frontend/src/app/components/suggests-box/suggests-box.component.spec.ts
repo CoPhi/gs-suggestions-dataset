@@ -475,4 +475,38 @@ describe('SuggestsBoxComponent', () => {
     component.toggleHitlMenu();
     expect(toggleSpy).not.toHaveBeenCalled();
   });
+
+  it('should support hideFooter, external filter/CoT inputs, and render rag-details-panel above suggestionsList', () => {
+    const filterChangeSpy = spyOn(component.onOnlyAttestedChange, 'emit');
+    fixture.componentRef.setInput('hideFooter', true);
+    fixture.componentRef.setInput('externalOnlyAttested', true);
+    fixture.componentRef.setInput('externalShowRagContext', true);
+    fixture.componentRef.setInput('suggestions', [
+      {
+        token_str: 'λῆτα',
+        sentence: 'τειχεσιβλῆτα',
+        score: 0.95,
+        tlg_attested: true,
+        philological_reasoning: 'Ragionamento filologico di test.'
+      },
+      {
+        token_str: 'κακον',
+        sentence: 'κακον',
+        score: 0.45,
+        tlg_attested: false
+      }
+    ]);
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    expect(compiled.querySelector('.turn-status-bar')).toBeNull();
+    const wrapperChildren = Array.from(compiled.querySelector('.suggests-box-wrapper')!.children);
+    const ragIndex = wrapperChildren.findIndex(el => el.classList.contains('rag-details-panel'));
+    const listIndex = wrapperChildren.findIndex(el => el.id === 'suggestionsList');
+    expect(ragIndex).toBeGreaterThanOrEqual(0);
+    expect(listIndex).toBeGreaterThan(ragIndex);
+
+    (compiled.querySelector('.show-unattested-footer-btn') as HTMLButtonElement).click();
+    expect(filterChangeSpy).toHaveBeenCalledWith(false);
+  });
 });

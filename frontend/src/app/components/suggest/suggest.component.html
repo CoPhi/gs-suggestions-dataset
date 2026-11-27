@@ -16,7 +16,24 @@
             </p>
             <div class="d-flex align-items-center flex-wrap gap-2">
                 <span class="badge bg-primary-subtle text-primary border border-primary-subtle rounded-pill px-2 py-1 fw-semibold suggestion-token-pill">{{ token() }}</span>
-                <span class="text-muted small">Score: <strong>{{ score() }}</strong></span>
+                <div class="score-bar-wrapper"
+                     tabindex="0"
+                     role="progressbar"
+                     [attr.aria-label]="scoreTooltip()"
+                     [attr.aria-valuenow]="scorePercent()"
+                     aria-valuemin="0"
+                     aria-valuemax="100">
+                    <div class="score-bar-track">
+                        <div class="score-bar-fill"
+                             [class.score-high]="scoreLevel() === 'high'"
+                             [class.score-medium]="scoreLevel() === 'medium'"
+                             [class.score-low]="scoreLevel() === 'low'"
+                             [style.width.%]="scorePercent()"
+                             [style.--score-target-width]="scorePercent() + '%'">
+                        </div>
+                    </div>
+                    <span class="score-tooltip" role="tooltip">{{ scoreTooltip() }}</span>
+                </div>
                 @if (isTlgAttested()) {
                     <span class="badge rounded-pill px-2 py-1 tlg-attested-badge"
                           [attr.title]="tlgTooltip()">

@@ -35,13 +35,17 @@ export class SuggestsBoxComponent {
   externalRefinementMode = input<boolean>(false);
   externalRejectedCount = input<number | null>(null);
   hideModelBadgeInFooter = input<boolean>(false);
+  hideFooter = input<boolean>(false);
   showCloseButton = input<boolean>(true);
+  externalOnlyAttested = input<boolean | null>(null);
+  externalShowRagContext = input<boolean | null>(null);
   initialSubmittedFeedback = input<Partial<Record<string, 'accepted' | 'rejected'>>>({});
 
   onClose = output<void>();
   onFeedback = output<SuggestionFeedbackEvent>();
   onRefine = output<HitlRefinementOptions>();
   onToggleRefinement = output<void>();
+  onOnlyAttestedChange = output<boolean>();
 
   // L'analisi filologica RAG (CoT 1° livello + Loci Similes), il menù secondario di approfondimento
   // dei loci similes e il menu di raffinamento HITL sono nascosti di default e apribili su richiesta
@@ -56,11 +60,28 @@ export class SuggestsBoxComponent {
   // Mappa dei feedback già registrati sui suggerimenti correnti per mantenerne il blocco anche al cambio filtro o tab
   submittedFeedback = signal<Partial<Record<string, 'accepted' | 'rejected'>>>({});
 
+  // Stato effettivo controllabile dal turno padre (header sticky) o locale in uso isolato
+  effectiveOnlyAttested = computed<boolean>(() => {
+    const ext = this.externalOnlyAttested();
+    return ext !== null ? ext : this.onlyAttested();
+  });
+  effectiveShowRagContext = computed<boolean>(() => {
+    const ext = this.externalShowRagContext();
+    return ext !== null ? ext : this.showRagContext();
+  });
+
   constructor() {
     // Ripristina la mappa feedback solo quando cambia l'elenco dei suggerimenti (es. cambio tab o nuovo set)
     effect(() => {
       this.suggestions();
       this.submittedFeedback.set({ ...this.initialSubmittedFeedback() });
+    });
+
+    // Chiude automaticamente il menu secondario dei loci similes quando il pannello CoT viene chiuso
+    effect(() => {
+      if (!this.effectiveShowRagContext()) {
+        this.showSecondaryLociMenu.set(false);
+      }
     });
 
     // Riallinea i segnali locali con i vincoli della sessione corrente quando il componente
@@ -142,12 +163,12 @@ export class SuggestsBoxComponent {
 
   // Suggerimenti effettivamente esposti nella lista in base allo stato della modalità "Solo attestati"
   visibleSuggestions = computed<SuggestionInterface[]>(() =>
-    this.onlyAttested() ? this.attestedSuggestions() : this.suggestions()
+    this.effectiveOnlyAttested() ? this.attestedSuggestions() : this.suggestions()
   );
 
   // Numero di congetture puramente neurali (non attestate) nascoste quando il filtro è attivo
   hiddenUnattestedCount = computed<number>(() =>
-    this.onlyAttested() ? Math.max(0, this.suggestions().length - this.attestedSuggestions().length) : 0
+    this.effectiveOnlyAttested() ? Math.max(0, this.suggestions().length - this.attestedSuggestions().length) : 0
   );
 
   hasRagDetails = computed(() => {
@@ -164,11 +185,14 @@ export class SuggestsBoxComponent {
   });
 
   toggleOnlyAttested() {
-    this.onlyAttested.update(v => !v);
+    const next = !this.effectiveOnlyAttested();
+    this.onlyAttested.set(next);
+    this.onOnlyAttestedChange.emit(next);
   }
 
   showAllSuggestions() {
     this.onlyAttested.set(false);
+    this.onOnlyAttestedChange.emit(false);
   }
 
   toggleRagContext() {

@@ -1,35 +1,32 @@
-<!-- Toast per la notifica di copia -->
-<div class="toast-container">
-    <div class="toast align-items-center text-white bg-success" id="copyToast" role="alert" aria-live="assertive"
-        aria-atomic="true">
-        <div class="d-flex">
-            <div class="toast-body">
-                <i class="fas fa-check-circle me-2"></i> Suggerimento copiato negli appunti!
-            </div>
-            <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"
-                aria-label="Close"></button>
-        </div>
-    </div>
-</div>
-
-<!-- Alert container per notifiche reattive (successo generazione, eliminazione modello dal db, ecc.) -->
-<div class="position-fixed top-0 start-50 translate-middle-x p-3 alert-toast-container"
-    style="z-index: 1090; min-width: 320px; max-width: 600px; width: 90%;">
+<!-- Contenitore unificato Bootstrap Toast in alto a destra per tutte le notifiche -->
+<div class="toast-container position-fixed top-0 end-0 p-3 alert-toast-container"
+     aria-live="polite" aria-atomic="true">
     @for (alert of notifications.alerts(); track alert.id) {
-    <div class="alert alert-{{ alert.type }} alert-dismissible fade show shadow-lg d-flex align-items-center mb-2"
-        role="alert">
-        @if (alert.type === 'danger') {
-        <i class="bi bi-exclamation-octagon-fill fs-5 me-2 text-danger"></i>
-        } @else if (alert.type === 'success') {
-        <i class="bi bi-check-circle-fill fs-5 me-2 text-success"></i>
-        } @else if (alert.type === 'warning') {
-        <i class="bi bi-exclamation-triangle-fill fs-5 me-2 text-warning"></i>
-        } @else {
-        <i class="bi bi-info-circle-fill fs-5 me-2 text-info"></i>
-        }
-        <div class="flex-grow-1 fw-medium">{{ alert.message }}</div>
-        <button type="button" class="btn-close" (click)="notifications.removeAlert(alert.id)"
-            aria-label="Close"></button>
+    <div class="toast show align-items-center border-0 shadow-lg mb-2"
+         [class.text-bg-success]="alert.type === 'success'"
+         [class.text-bg-danger]="alert.type === 'danger'"
+         [class.text-bg-warning]="alert.type === 'warning'"
+         [class.text-bg-info]="alert.type === 'info'"
+         role="alert" aria-live="assertive" aria-atomic="true">
+        <div class="d-flex align-items-center">
+            <div class="toast-body d-flex align-items-center gap-2 fw-medium flex-grow-1">
+                @if (alert.type === 'danger') {
+                <i class="bi bi-exclamation-octagon-fill fs-5 flex-shrink-0"></i>
+                } @else if (alert.type === 'success') {
+                <i class="bi bi-check-circle-fill fs-5 flex-shrink-0"></i>
+                } @else if (alert.type === 'warning') {
+                <i class="bi bi-exclamation-triangle-fill fs-5 flex-shrink-0"></i>
+                } @else {
+                <i class="bi bi-info-circle-fill fs-5 flex-shrink-0"></i>
+                }
+                <span>{{ alert.message }}</span>
+            </div>
+            <button type="button"
+                    class="btn-close me-2 m-auto flex-shrink-0"
+                    [class.btn-close-white]="alert.type === 'success' || alert.type === 'danger'"
+                    (click)="notifications.removeAlert(alert.id)"
+                    aria-label="Chiudi notifica"></button>
+        </div>
     </div>
     }
 </div>
@@ -48,10 +45,12 @@
                 <i class="bi bi-layout-sidebar"></i>
             </button>
             <div class="d-flex align-items-center gap-1 flex-shrink-0 sidebar-toolbar-actions">
+                @if (conversationTurns().length > 0) {
                 <button type="button" class="btn sidebar-icon-btn sidebar-toolbar-btn sidebar-new-chat-btn"
                     (click)="closeSuggestions()" title="Nuova conversazione" aria-label="Nuova conversazione">
                     <i class="bi bi-plus-lg"></i>
                 </button>
+                }
 
                 @if (savedChats().length !== 0) {
                 <div class="dropdown sidebar-settings-dropdown" [class.show]="isSidebarSettingsOpen()">
@@ -265,7 +264,7 @@
                                             class="btn btn-link p-0 text-decoration-none d-inline-flex align-items-center gap-2 model-tab-select-btn"
                                             [disabled]="!!box.pending"
                                             (click)="selectTurnModelTab(turn.turnId, box.modelId)"
-                                            [attr.title]="box.pending ? 'Generazione in corso per ' + box.modelLabel : 'Visualizza suggerimenti di ' + box.modelLabel">
+                                            [attr.title]="box.pending ? 'Generazione in corso per ' + box.modelLabel : 'Visualizza suggerimenti di ' + box.modelLabel + (box.latencyMs != null ? ' (' + formatLatency(box.latencyMs) + ')' : '')">
                                             @if (box.pending) {
                                             <span
                                                 class="spinner-border spinner-border-sm text-primary model-tab-spinner"
@@ -297,6 +296,65 @@
                                 </div>
                             </div>
                             }
+                            }
+
+                            <!-- Controlli del turno spostati nella sezione sticky sotto ai badge/tab dei modelli -->
+                            @if (canShowTurnHeaderControls(turn)) {
+                            @let activeHeaderBox = getActiveTurnBox(turn);
+                            @let headerVisibleCount = getBoxVisibleCount(turn, activeHeaderBox);
+                            @let headerTotalCount = activeHeaderBox?.suggestions?.length || 0;
+                            @let headerHiddenUnattested = getBoxHiddenUnattestedCount(turn, activeHeaderBox);
+                            <div class="turn-header-controls d-flex align-items-center flex-wrap gap-2 mt-2">
+                                <button type="button"
+                                    class="btn btn-sm rounded-pill d-flex align-items-center gap-1 px-2 py-1 hitl-toggle-btn"
+                                    [disabled]="!isBoxRefinementSupported(activeHeaderBox)"
+                                    [class.btn-primary]="isBoxRefinementSupported(activeHeaderBox) && activeRefinementTurnId() === turn.turnId"
+                                    [class.btn-outline-secondary]="!isBoxRefinementSupported(activeHeaderBox) || activeRefinementTurnId() !== turn.turnId"
+                                    (click)="toggleTurnRefinement(turn.turnId)"
+                                    [attr.title]="isBoxRefinementSupported(activeHeaderBox) ? 'Attiva o disattiva la modalità raffinamento (Human-in-the-loop) nella barra in basso' : 'Il raffinamento del prompt è disponibile solo per i modelli LLM'"
+                                    aria-label="Raffina suggerimenti">
+                                    <i class="bi bi-sliders2"></i>
+                                    <span class="small fw-semibold">Raffina</span>
+                                    @if (turn.turnRejectedCandidates.length > 0) {
+                                    <span class="badge bg-danger rounded-pill hitl-rejected-count-badge" style="font-size: 0.65rem;">{{ turn.turnRejectedCandidates.length }}</span>
+                                    }
+                                </button>
+                                @if (hasBoxRagDetails(activeHeaderBox)) {
+                                <button type="button"
+                                    class="btn btn-sm rounded-pill d-flex align-items-center gap-1 px-2 py-1 rag-toggle-btn"
+                                    [class.btn-purple-active]="isTurnRagContextOpen(turn)"
+                                    [class.btn-outline-purple]="!isTurnRagContextOpen(turn)"
+                                    (click)="toggleTurnRagContext(turn.turnId)"
+                                    title="Consulta ragionamento filologico (CoT) e passi paralleli del corpus (RAG)"
+                                    aria-label="Analisi filologica e passi paralleli">
+                                    <i class="bi bi-journal-bookmark-fill"></i>
+                                    <span class="small fw-semibold">CoT</span>
+                                </button>
+                                }
+                                <button type="button"
+                                    class="btn btn-sm rounded-pill d-flex align-items-center gap-1 px-2 py-1 attested-filter-toggle-btn"
+                                    [class.btn-dark]="isTurnOnlyAttested(turn)"
+                                    [class.btn-outline-secondary]="!isTurnOnlyAttested(turn)"
+                                    (click)="toggleTurnOnlyAttested(turn.turnId)"
+                                    [attr.title]="isTurnOnlyAttested(turn) ? 'Modalità Solo Attestati attiva (TLG o Corpus Retriever). Clicca per mostrare anche le congetture AI non attestate' : 'Mostra tutti i suggerimenti attivo. Clicca per visualizzare solo i suggerimenti attestati nel TLG o nel corpus'"
+                                    aria-label="Filtra solo suggerimenti attestati nel TLG o nel corpus">
+                                    <i class="bi" [class.bi-shield-check]="isTurnOnlyAttested(turn)" [class.bi-shield]="!isTurnOnlyAttested(turn)"></i>
+                                    <span class="small fw-semibold">Solo attestati</span>
+                                    @if (isTurnOnlyAttested(turn) && headerHiddenUnattested > 0) {
+                                    <span class="badge bg-warning text-dark rounded-pill ms-1 hidden-ai-count-badge" style="font-size: 0.65rem;">
+                                        -{{ headerHiddenUnattested }}
+                                    </span>
+                                    }
+                                </button>
+                                <span class="badge bg-light text-dark border fw-semibold rounded-pill px-2 py-1 predictions-count-badge">
+                                    <i class="bi bi-check2-circle text-success me-1"></i>
+                                    @if (isTurnOnlyAttested(turn) && headerHiddenUnattested > 0) {
+                                    {{ headerVisibleCount }}/{{ headerTotalCount }} {{ headerVisibleCount === 1 ? 'attestata' : 'attestate' }}
+                                    } @else {
+                                    {{ headerTotalCount }} {{ headerTotalCount === 1 ? 'predizione pronta' : 'predizioni pronte' }}
+                                    }
+                                </span>
+                            </div>
                             }
                         </div>
                     </div>
@@ -340,7 +398,11 @@
                             [externalRefinementMode]="true" [canSupportRefinement]="isBoxRefinementSupported(singleBox)"
                             [isRefinementActive]="activeRefinementTurnId() === turn.turnId"
                             [externalRejectedCount]="turn.turnRejectedCandidates.length" [hideModelBadgeInFooter]="true"
-                            [showCloseButton]="false" [initialSubmittedFeedback]="singleBox.submittedFeedback ?? {}"
+                            [hideFooter]="true" [showCloseButton]="false"
+                            [externalOnlyAttested]="isTurnOnlyAttested(turn)"
+                            [externalShowRagContext]="isTurnRagContextOpen(turn)"
+                            [initialSubmittedFeedback]="singleBox.submittedFeedback ?? {}"
+                            (onOnlyAttestedChange)="setTurnOnlyAttested(turn.turnId, $event)"
                             (onToggleRefinement)="toggleTurnRefinement(turn.turnId)"
                             (onFeedback)="recordFeedback($event, singleBox.modelId, singleBox.modelLabel, singleBox.modelType, singleBox.checkpoint, singleBox.use_rag, turn.turnId)"
                             (onClose)="closeTurn(turn.turnId)" />
@@ -374,8 +436,11 @@
                                 [canSupportRefinement]="isBoxRefinementSupported(activeBox)"
                                 [isRefinementActive]="activeRefinementTurnId() === turn.turnId"
                                 [externalRejectedCount]="turn.turnRejectedCandidates.length"
-                                [hideModelBadgeInFooter]="true" [showCloseButton]="false"
+                                [hideModelBadgeInFooter]="true" [hideFooter]="true" [showCloseButton]="false"
+                                [externalOnlyAttested]="isTurnOnlyAttested(turn)"
+                                [externalShowRagContext]="isTurnRagContextOpen(turn)"
                                 [initialSubmittedFeedback]="activeBox.submittedFeedback ?? {}"
+                                (onOnlyAttestedChange)="setTurnOnlyAttested(turn.turnId, $event)"
                                 (onToggleRefinement)="toggleTurnRefinement(turn.turnId)"
                                 (onFeedback)="recordFeedback($event, activeBox.modelId, activeBox.modelLabel, activeBox.modelType, activeBox.checkpoint, activeBox.use_rag, turn.turnId)"
                                 (onClose)="closeModelBox(activeBox.modelId, turn.turnId)" />

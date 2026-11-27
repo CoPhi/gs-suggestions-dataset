@@ -287,3 +287,22 @@
     color: #dc3545 !important;
     background-color: rgba(220, 53, 69, 0.08);
 }
+
+.btn-outline-purple {
+    color: #6b21a8;
+    border: 1px solid #c084fc;
+    background-color: #ffffff;
+    font-size: 0.78rem;
+}
+
+.btn-outline-purple:hover {
+    background-color: #f3e8ff;
+    color: #581c87;
+}
+
+.btn-purple-active {
+    background-color: #7e22ce;
+    color: #ffffff;
+    border: 1px solid #7e22ce;
+    font-size: 0.78rem;
+}

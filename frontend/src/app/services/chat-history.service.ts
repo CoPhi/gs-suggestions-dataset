@@ -10,6 +10,8 @@ export interface ModelSuggestionBoxItem {
   suggestions: SuggestionInterface[];
   error?: string | null;
   pending?: boolean;
+  // Latenza client-side in millisecondi per ordinare i modelli dal più veloce al più lento
+  latencyMs?: number | null;
   submittedFeedback?: Partial<Record<string, 'accepted' | 'rejected'>>;
 }
 
@@ -30,6 +32,9 @@ export interface ConversationTurn {
   activeModelId: string;
   userSelectedTab?: boolean;
   isCollapsed?: boolean;
+  // Stato dei filtri/analisi condiviso a livello di turno nell'intestazione sticky
+  onlyAttested?: boolean;
+  showRagContext?: boolean;
   turnRejectedCandidates: string[];
   turnHumanFeedback: string;
 }

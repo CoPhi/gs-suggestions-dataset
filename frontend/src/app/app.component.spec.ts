@@ -1,4 +1,4 @@
-import { TestBed } from '@angular/core/testing';
+import { fakeAsync, TestBed, tick } from '@angular/core/testing';
 import { provideHttpClient, withXhr } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { of, Subject } from 'rxjs';
@@ -119,7 +119,7 @@ describe('AppComponent', () => {
     expect(compiled.querySelector('.turn-loading-state')).not.toBeNull();
     expect(compiled.querySelector('.scrollable-models-bar')).toBeNull();
 
-    // Il secondo modello risponde per primo: sblocca subito la schermata confronto selezionando il suo tab
+    // Il secondo modello risponde per primo: si posiziona subito a sinistra (latenza minore) e sblocca la schermata confronto
     fastModel$.next([{ sentence: 'τειχεσιβλῆτα', token_str: 'βλῆτα', score: 0.95, tlg_attested: true }]);
     fastModel$.complete();
     fixture.detectChanges();
@@ -129,28 +129,29 @@ describe('AppComponent', () => {
     expect(compiled.querySelector('.scrollable-models-bar')).not.toBeNull();
     const tabs = compiled.querySelectorAll('.model-comparison-tab');
     expect(tabs.length).toBe(2);
-    // Il primo tab è ancora pending con mini-spinner e bottone disabilitato; il secondo è attivo
-    expect(tabs[0].classList.contains('pending')).toBeTrue();
-    expect(tabs[0].querySelector('.model-tab-spinner')).not.toBeNull();
-    expect((tabs[0].querySelector('.model-tab-select-btn') as HTMLButtonElement).disabled).toBeTrue();
-    expect(tabs[1].classList.contains('active')).toBeTrue();
+    // Il modello più veloce è ordinato a sinistra ed è attivo; il modello ancora pending resta a destra
+    expect(tabs[0].classList.contains('active')).toBeTrue();
+    expect(tabs[0].textContent).toContain('Qwen2.5-72B-Instruct');
+    expect(tabs[1].classList.contains('pending')).toBeTrue();
+    expect(tabs[1].querySelector('.model-tab-spinner')).not.toBeNull();
+    expect((tabs[1].querySelector('.model-tab-select-btn') as HTMLButtonElement).disabled).toBeTrue();
     expect(compiled.textContent).toContain('βλῆτα');
 
-    // Al completamento del modello lento, sparisce lo spinner dal suo tab e diventa cliccabile
+    // Al completamento del modello lento, sparisce lo spinner dal suo tab e diventa cliccabile restando ordinato a destra
     slowModel$.next([{ sentence: 'τειχεσιπλητα', token_str: 'πλητα', score: 0.89, tlg_attested: true }]);
     slowModel$.complete();
     fixture.detectChanges();
 
     expect(app.isGenerating()).toBeFalse();
     expect(compiled.querySelector('.model-tab-spinner')).toBeNull();
-    const firstTabBtn = compiled.querySelectorAll('.model-tab-select-btn')[0] as HTMLButtonElement;
-    expect(firstTabBtn.disabled).toBeFalse();
+    const secondTabBtn = compiled.querySelectorAll('.model-tab-select-btn')[1] as HTMLButtonElement;
+    expect(secondTabBtn.disabled).toBeFalse();
 
-    // Cliccando sul primo tab si commutano i suggerimenti visualizzati
-    firstTabBtn.click();
+    // Cliccando sul secondo tab (modello lento) si commutano i suggerimenti visualizzati
+    secondTabBtn.click();
     fixture.detectChanges();
 
-    expect(compiled.querySelectorAll('.model-comparison-tab')[0].classList.contains('active')).toBeTrue();
+    expect(compiled.querySelectorAll('.model-comparison-tab')[1].classList.contains('active')).toBeTrue();
     expect(compiled.textContent).toContain('πλητα');
   });
 
@@ -188,7 +189,10 @@ describe('AppComponent', () => {
     const tabs = compiled.querySelectorAll('.model-comparison-tab');
     expect(tabs.length).toBe(3);
 
-    const closePendingTabBtn = tabs[1].querySelector('.close-model-tab-btn') as HTMLButtonElement;
+    // I modelli completati sono ordinati a sinistra mentre il modello ancora pending è a destra (indice 2)
+    const pendingTab = Array.from(tabs).find(t => t.classList.contains('pending')) as HTMLElement;
+    expect(pendingTab).toBeTruthy();
+    const closePendingTabBtn = pendingTab.querySelector('.close-model-tab-btn') as HTMLButtonElement;
     expect(closePendingTabBtn).not.toBeNull();
     closePendingTabBtn.click();
     fixture.detectChanges();
@@ -870,11 +874,12 @@ describe('AppComponent', () => {
     expect(titleStyles.whiteSpace).toBe('nowrap');
     expect(window.getComputedStyle(titleContainer).minWidth).toBe('0px');
 
-    // Click sul pulsante nuova generazione nella toolbar -> reset conversazione
+    // Click sul pulsante nuova generazione nella toolbar -> reset conversazione e rimozione del pulsante stesso
     newChatBtn.click();
     fixture.detectChanges();
     expect(app.conversationTurns().length).toBe(0);
     expect(compiled.querySelector('.initial-screen-layout')).not.toBeNull();
+    expect(toolbar.querySelector('.sidebar-new-chat-btn')).toBeNull();
     // Nella schermata iniziale, finché la sidebar è aperta, non compare il toggle duplicato nella top bar
     expect(compiled.querySelector('.initial-top-bar .sidebar-toggle-btn')).toBeNull();
 
@@ -900,5 +905,142 @@ describe('AppComponent', () => {
     expect(initialToggleBtn).not.toBeNull();
     expect(initialToggleBtn.textContent?.trim()).toBe('');
     expect(window.getComputedStyle(initialToggleBtn).borderTopWidth).toBe('0px');
+
+    // Tornando alla schermata iniziale con sidebar aperta, il pulsante Nuova conversazione resta nascosto
+    initialToggleBtn.click();
+    fixture.detectChanges();
+    expect(compiled.querySelector('.sidebar-toolbar .sidebar-new-chat-btn')).toBeNull();
+  });
+
+  it('should render turn controls in sticky header above suggestions, keep filter/CoT coherent across tabs, and remove bottom status bar', () => {
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    const api = TestBed.inject(ApiService);
+
+    app.models.set([
+      { _id: 'm1', CHECKPOINT: 'Qwen/Qwen2.5-72B-Instruct', BACKEND: 'auto', TOP_K_PASSAGES: 5, TYPE: 'RAG' },
+      { _id: 'm2', CHECKPOINT: 'meta-llama/Llama-3.3-70B-Instruct', BACKEND: 'auto', TOP_K_PASSAGES: 5, TYPE: 'RAG' }
+    ]);
+    spyOn(api, 'generateSuggestion').and.callFake((modelId: string) => {
+      if (modelId === 'm1') {
+        return of([
+          { sentence: 'τειχεσιβλῆτα', token_str: 'βλῆτα', score: 0.94, tlg_attested: true, philological_reasoning: 'CoT M1' },
+          { sentence: 'τειχεσιψψψψ', token_str: 'ψψψψ', score: 0.3, tlg_attested: false }
+        ]);
+      }
+      return of([
+        { sentence: 'τειχεσιλῆτα', token_str: 'λῆτα', score: 0.91, tlg_attested: true, philological_reasoning: 'CoT M2' },
+        { sentence: 'τειχεσιζζζζ', token_str: 'ζζζζ', score: 0.2, tlg_attested: false }
+      ]);
+    });
+
+    app.generateSuggestions({
+      text: 'τειχεσι*....*',
+      modelID: 'm1',
+      modelIDs: ['m1', 'm2'],
+      num_tokens: 1,
+      num_predictions: 5
+    });
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    const stickyHeader = compiled.querySelector('.turn-sticky-header') as HTMLElement;
+    const controlsRow = stickyHeader.querySelector('.turn-header-controls') as HTMLElement;
+    expect(controlsRow).not.toBeNull();
+    expect(controlsRow.querySelector('.hitl-toggle-btn')).not.toBeNull();
+    expect(controlsRow.querySelector('.rag-toggle-btn')).not.toBeNull();
+    expect(controlsRow.querySelector('.attested-filter-toggle-btn')).not.toBeNull();
+    expect(controlsRow.querySelector('.predictions-count-badge')?.textContent).toContain('1/2 attestata');
+    // La barra inferiore dentro app-suggests-box è rimossa nei turni conversazionali
+    expect(compiled.querySelector('app-suggests-box .turn-status-bar')).toBeNull();
+
+    // Attiva CoT e disattiva Solo attestati dall'header sticky -> stato condiviso su tutto il turno
+    (controlsRow.querySelector('.rag-toggle-btn') as HTMLButtonElement).click();
+    (controlsRow.querySelector('.attested-filter-toggle-btn') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(compiled.querySelector('.rag-details-panel')?.textContent).toContain('CoT M1');
+    expect(compiled.querySelectorAll('app-suggest').length).toBe(2);
+
+    // Cambiando tab modello, CoT resta aperto e Solo attestati resta disattivato
+    (compiled.querySelectorAll('.model-tab-select-btn')[1] as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(compiled.querySelector('.rag-details-panel')?.textContent).toContain('CoT M2');
+    expect(compiled.querySelectorAll('app-suggest').length).toBe(2);
+  });
+
+  it('should sort comparison model tabs left-to-right by ascending latency with errors after successes and pending on the right', fakeAsync(() => {
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    const api = TestBed.inject(ApiService);
+
+    app.models.set([
+      { _id: 'slow', CHECKPOINT: 'Qwen/Qwen2.5-72B-Instruct', BACKEND: 'auto', TOP_K_PASSAGES: 5, TYPE: 'RAG' },
+      { _id: 'fast', CHECKPOINT: 'meta-llama/Llama-3.3-70B-Instruct', BACKEND: 'auto', TOP_K_PASSAGES: 5, TYPE: 'RAG' },
+      { _id: 'err', CHECKPOINT: 'CNR-ILC/gs-ithaca-tlg', TYPE: 'Ithaca' }
+    ]);
+
+    const slow$ = new Subject<SuggestionInterface[]>();
+    const fast$ = new Subject<SuggestionInterface[]>();
+    const err$ = new Subject<SuggestionInterface[]>();
+
+    spyOn(api, 'generateSuggestion').and.callFake((modelId: string) => {
+      if (modelId === 'slow') return slow$.asObservable();
+      if (modelId === 'fast') return fast$.asObservable();
+      return err$.asObservable();
+    });
+
+    app.generateSuggestions({
+      text: 'τειχεσι*....*',
+      modelID: 'slow',
+      modelIDs: ['slow', 'fast', 'err'],
+      num_tokens: 1,
+      num_predictions: 5
+    });
+    fixture.detectChanges();
+
+    // 50ms: modello 'err' fallisce per primo -> resta dopo i successi, prima dei pending
+    tick(50);
+    err$.error({ message: 'Errore rete' });
+    fixture.detectChanges();
+    let orderedIds = app.conversationTurns()[0].modelBoxes.map(b => b.modelId);
+    expect(orderedIds).toEqual(['err', 'slow', 'fast']);
+
+    // 120ms: modello 'fast' completa -> si posiziona per primo a sinistra davanti all'errore e al pending
+    tick(70);
+    fast$.next([{ sentence: 'τειχεσιβλῆτα', token_str: 'βλῆτα', score: 0.92, tlg_attested: true }]);
+    fast$.complete();
+    fixture.detectChanges();
+    orderedIds = app.conversationTurns()[0].modelBoxes.map(b => b.modelId);
+    expect(orderedIds).toEqual(['fast', 'err', 'slow']);
+
+    // 350ms: modello 'slow' completa -> va dopo 'fast' (120ms < 350ms) e prima di 'err'
+    tick(230);
+    slow$.next([{ sentence: 'τειχεσιπλητα', token_str: 'πλητα', score: 0.88, tlg_attested: true }]);
+    slow$.complete();
+    fixture.detectChanges();
+    orderedIds = app.conversationTurns()[0].modelBoxes.map(b => b.modelId);
+    expect(orderedIds).toEqual(['fast', 'slow', 'err']);
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    const tabBtns = compiled.querySelectorAll('.model-tab-select-btn');
+    expect(tabBtns[0].getAttribute('title')).toContain('(120 ms)');
+    expect(tabBtns[1].getAttribute('title')).toContain('(350 ms)');
+  }));
+
+  it('should render unified Bootstrap Toast notifications in the top-right corner', () => {
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+
+    app.notifications.showSuccess('Operazione completata');
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    const container = compiled.querySelector('.toast-container.top-0.end-0') as HTMLElement;
+    expect(container).not.toBeNull();
+    expect(compiled.querySelector('#copyToast')).toBeNull();
+    const toast = container.querySelector('.toast.show.text-bg-success') as HTMLElement;
+    expect(toast).not.toBeNull();
+    expect(toast.textContent).toContain('Operazione completata');
   });
 });

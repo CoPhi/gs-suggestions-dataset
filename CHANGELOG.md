@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Barra Animata dello Score con Tooltip Numerico (`frontend/src/app/components/suggest/`)**:
+  - Sostituita l'etichetta testuale `Score:` nei suggerimenti ([`suggest.component.html`](./frontend/src/app/components/suggest/suggest.component.html), [`suggest.component.ts`](./frontend/src/app/components/suggest/suggest.component.ts), [`suggest.component.css`](./frontend/src/app/components/suggest/suggest.component.css)) con una barra di progresso compatta su scala `[0, 1]` con soglie cromatiche semantiche (`>= 0.7` verde, `>= 0.4` blu, `< 0.4` ambra), animazione CSS `ease-in-out` all'ingresso e tooltip immediato hover/focus (`Score: <valore> (<percentuale>%)`).
+- **Ordinamento Dinamico per Latenza nel Confronto Multi-Modello (`frontend/src/app/app.component.ts`, `frontend/src/app/app.component.html`, `frontend/src/app/services/chat-history.service.ts`)**:
+  - Misurata la latenza client-side (`latencyMs` su `ModelSuggestionBoxItem`) e riordinati progressivamente da sinistra a destra i tab del confronto (`sortModelBoxesByLatency`: risposte completate con successo per latenza crescente → eventuali errori per latenza crescente → modelli `pending` a destra), esponendo la latenza nel tooltip del tab.
+
+### Changed
+- **Controlli Turno nell'Header Sticky, Pulsante Nuova Conversazione e Toast Bootstrap Unificati (`frontend/src/app/`)**:
+  - Spostati i controlli del turno (**Raffina**, **CoT**, **Solo attestati** e badge di conteggio predizioni) nella sezione `.turn-sticky-header` sotto ai badge/tab dei modelli ([`app.component.html`](./frontend/src/app/app.component.html), [`app.component.ts`](./frontend/src/app/app.component.ts)), rimuovendo `.turn-status-bar` nei turni conversazionali, aprendo `.rag-details-panel` in cima al corpo del turno sopra `#suggestionsList` e mantenendo condivisi per turno `onlyAttested` e `showRagContext` ([`suggests-box.component.ts`](./frontend/src/app/components/suggests-box/suggests-box.component.ts), [`suggests-box.component.html`](./frontend/src/app/components/suggests-box/suggests-box.component.html)).
+  - Reso disponibile il pulsante `.sidebar-new-chat-btn` nella toolbar della sidebar solo quando la conversazione attiva contiene almeno un turno (`conversationTurns().length > 0`).
+  - Uniformate tutte le notifiche in un unico stack reattivo di **Bootstrap Toast** in alto a destra ([`app.component.html`](./frontend/src/app/app.component.html), [`styles.css`](./frontend/src/styles.css)), migrando anche la notifica di copia negli appunti di `SuggestComponent` a `NotificationService` e rimuovendo `#copyToast` e il contenitore centrale.
+
 ### Optimized
 - **Parallelizzazione Thread-Safe Valutazione LLM RAG e Skip `with_rag_compiled` (`models/rag/evaluation.py`, `models/rag/retriever.py`, `models/rag/lm.py`, `Makefile`, `tests/test_rag_test_dataset_eval.py`)**:
   - Introdotto il supporto `workers` / `--workers` in [`evaluation.py`](./models/rag/evaluation.py) (`ThreadPoolExecutor` con lock sul checkpoint JSONL, ricostruzione deterministica nell'ordine dei casi e guardrail automatico `workers=1` per modelli BERT/locali) e retry con backoff esponenziale sugli errori transitori di rate-limit/rete (`429`, `502`–`504`, `timeout`).
