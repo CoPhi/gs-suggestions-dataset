@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Misurata la latenza client-side (`latencyMs` su `ModelSuggestionBoxItem`) e riordinati progressivamente da sinistra a destra i tab del confronto (`sortModelBoxesByLatency`: risposte completate con successo per latenza crescente → eventuali errori per latenza crescente → modelli `pending` a destra), esponendo la latenza nel tooltip del tab.
 
 ### Changed
+- **Allineamento Versione Iniziale `gs-suggestions-ui` a `0.1.0` (`frontend/projects/gs-suggestions-ui/package.json`)**:
+  - Impostata a `0.1.0` la versione del pacchetto `gs-suggestions-ui` in vista della prima pubblicazione pubblica.
 - **Migrazione App Ospite ai Nuovi Componenti e Servizi di `gs-suggestions-ui` (`frontend/src/app/`)**:
   - Sostituiti i blocchi inline di toast Bootstrap, sidebar storico e turni conversazionali in [`app.component.html`](./frontend/src/app/app.component.html), [`app.component.ts`](./frontend/src/app/app.component.ts) e [`app.component.css`](./frontend/src/app/app.component.css) con `<gs-notification-toasts>`, `<gs-chat-history-sidebar>` e `<gs-conversation-turn>`, rimuovendo i file locali duplicati (`services/chat-history.service.*`, `utils/chat-history-filter.*`) e aggiornando gli import e i selettori in [`app.component.spec.ts`](./frontend/src/app/app.component.spec.ts).
 - **Purge Lazy dello Storico IndexedDB solo alla Creazione di Nuove Chat (`frontend/src/app/app.component.ts`)**:
