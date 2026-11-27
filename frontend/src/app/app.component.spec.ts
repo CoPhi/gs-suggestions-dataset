@@ -3,8 +3,7 @@ import { provideHttpClient, withXhr } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { of, Subject } from 'rxjs';
 import { AppComponent } from './app.component';
-import { ApiService, SuggestionInterface } from 'gs-suggestions-ui';
-import { CHAT_HISTORY_TTL_MS, ChatHistoryService } from './services/chat-history.service';
+import { ApiService, CHAT_HISTORY_TTL_MS, ChatHistoryService, SuggestionInterface } from 'gs-suggestions-ui';
 
 describe('AppComponent', () => {
   beforeEach(async () => {
@@ -436,7 +435,7 @@ describe('AppComponent', () => {
     const collapseBtn = compiled.querySelector('.turn-collapse-btn') as HTMLButtonElement;
     expect(collapseBtn).toBeTruthy();
     expect(collapseBtn.getAttribute('aria-expanded')).toBe('true');
-    expect(compiled.querySelector('app-suggests-box')).not.toBeNull();
+    expect(compiled.querySelector('gs-suggests-box, app-suggests-box')).not.toBeNull();
     expect(compiled.querySelector('.turn-collapsed-summary')).toBeNull();
 
     // Comprime il turno
@@ -445,7 +444,7 @@ describe('AppComponent', () => {
 
     expect(app.conversationTurns()[0].isCollapsed).toBeTrue();
     expect(collapseBtn.getAttribute('aria-expanded')).toBe('false');
-    expect(compiled.querySelector('app-suggests-box')).toBeNull();
+    expect(compiled.querySelector('gs-suggests-box, app-suggests-box')).toBeNull();
     const summaryBtn = compiled.querySelector('.turn-collapsed-summary') as HTMLButtonElement;
     expect(summaryBtn).toBeTruthy();
     expect(summaryBtn.textContent).toContain('gs-GreBerta + RAG');
@@ -455,7 +454,7 @@ describe('AppComponent', () => {
     summaryBtn.click();
     fixture.detectChanges();
     expect(app.conversationTurns()[0].isCollapsed).toBeFalse();
-    expect(compiled.querySelector('app-suggests-box')).not.toBeNull();
+    expect(compiled.querySelector('gs-suggests-box, app-suggests-box')).not.toBeNull();
   });
 
   it('should enable sticky lacuna header only when turn has generated suggestions and is expanded', () => {
@@ -553,7 +552,7 @@ describe('AppComponent', () => {
     expect(turn1Badge.getAttribute('title')).toContain('Creato il ');
     // Modello visibile nella sezione sticky, assente dal footer di app-suggests-box
     expect(turn1Header.querySelector('.turn-header-models .model-origin-badge')?.textContent).toContain('Qwen2.5-72B-Instruct');
-    expect(compiled.querySelectorAll('.conversation-turn')[0].querySelector('app-suggests-box .model-origin-badge')).toBeNull();
+    expect(compiled.querySelectorAll('.conversation-turn')[0].querySelector('gs-suggests-box .model-origin-badge, app-suggests-box .model-origin-badge')).toBeNull();
 
     // Turno #2 (raffinamento multi-modello)
     const firstTurnId = app.conversationTurns()[0].turnId;
@@ -952,8 +951,8 @@ describe('AppComponent', () => {
     expect(controlsRow.querySelector('.rag-toggle-btn')).not.toBeNull();
     expect(controlsRow.querySelector('.attested-filter-toggle-btn')).not.toBeNull();
     expect(controlsRow.querySelector('.predictions-count-badge')?.textContent).toContain('1/2 attestata');
-    // La barra inferiore dentro app-suggests-box è rimossa nei turni conversazionali
-    expect(compiled.querySelector('app-suggests-box .turn-status-bar')).toBeNull();
+    // La barra inferiore dentro gs-suggests-box è rimossa nei turni conversazionali
+    expect(compiled.querySelector('gs-suggests-box .turn-status-bar, app-suggests-box .turn-status-bar')).toBeNull();
 
     // Attiva CoT e disattiva Solo attestati dall'header sticky -> stato condiviso su tutto il turno
     (controlsRow.querySelector('.rag-toggle-btn') as HTMLButtonElement).click();
@@ -1082,10 +1081,10 @@ describe('AppComponent', () => {
     const compiled = fixture.nativeElement as HTMLElement;
     const turnEls = compiled.querySelectorAll('.conversation-turn');
     expect(turnEls[0].classList.contains('is-collapsed')).toBeTrue();
-    expect(turnEls[0].querySelector('app-suggests-box')).toBeNull();
+    expect(turnEls[0].querySelector('gs-suggests-box, app-suggests-box')).toBeNull();
     expect(turnEls[0].querySelector('.turn-collapsed-summary')).not.toBeNull();
     expect(turnEls[1].classList.contains('is-collapsed')).toBeFalse();
-    expect(turnEls[1].querySelector('app-suggests-box')).not.toBeNull();
+    expect(turnEls[1].querySelector('gs-suggests-box, app-suggests-box')).not.toBeNull();
   });
 
   it('should move keyboard focus to the newly created turn when clicking the generate button in prompt box', fakeAsync(() => {

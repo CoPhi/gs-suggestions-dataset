@@ -1,52 +1,47 @@
 import { afterNextRender, Component, DestroyRef, ElementRef, Injector, computed, inject, signal, viewChild, ChangeDetectionStrategy } from '@angular/core';
 import {
   ApiService,
-  buildLacunaContextExcerpt,
+  CHAT_HISTORY_TTL_MS,
+  ChatFilterMatch,
+  ChatHistoryService,
+  ChatHistorySession,
+  ChatHistorySidebarComponent,
+  ConversationTurn,
+  ConversationTurnComponent,
+  formatLatencyMs,
   formatNormalizedLacunaForPrompt,
   HitlRefinementOptions,
   isBertCheckpoint,
   isLlmRefinementSupported,
-  isSuggestionAttested,
-  LacunaContextExcerpt,
+  ModelSuggestionBoxItem,
   ModelsBoxComponent,
   modelType,
   normalizeLacunaeForApi,
   NotificationService,
+  NotificationToastsComponent,
   PromptBoxComponent,
   PromptRefineSubmitEvent,
-  splitLacunaHighlightSegments,
+  sortModelBoxesByLatency,
   SuggestionFeedbackEvent,
   SuggestionInterface,
-  SuggestsBoxComponent,
 } from 'gs-suggestions-ui';
-import {
-  CHAT_HISTORY_TTL_MS,
-  ChatHistoryService,
-  ChatHistorySession,
-  ConversationTurn,
-  ModelSuggestionBoxItem,
-} from './services/chat-history.service';
-import {
-  ChatFilterMatch,
-  FilteredChatHistoryItem,
-  filterChatHistorySessions,
-  normalizeFilterQuery,
-} from './utils/chat-history-filter';
 
 import { catchError, map, Observable, of, Subscription } from 'rxjs';
 
-export type { ConversationTurn, ModelSuggestionBoxItem } from './services/chat-history.service';
+export type { ConversationTurn, ModelSuggestionBoxItem } from 'gs-suggestions-ui';
 
 @Component({
   selector: 'app-root',
-  imports: [SuggestsBoxComponent, ModelsBoxComponent, PromptBoxComponent],
+  imports: [
+    NotificationToastsComponent,
+    ChatHistorySidebarComponent,
+    ConversationTurnComponent,
+    ModelsBoxComponent,
+    PromptBoxComponent,
+  ],
   templateUrl: './app.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './app.component.css',
-  host: {
-    '(document:click)': 'closeSidebarSettingsMenu()',
-    '(document:keydown.escape)': 'closeSidebarSettingsMenu()',
-  }
 })
 export class AppComponent {
   title = 'gs-api';
@@ -61,7 +56,6 @@ export class AppComponent {
   promptBox = viewChild(PromptBoxComponent);
   promptBoxWrapper = viewChild<ElementRef<HTMLElement>>('promptBoxWrapper');
   conversationBottomAnchor = viewChild<ElementRef<HTMLElement>>('conversationBottomAnchor');
-  chatFilterInput = viewChild<ElementRef<HTMLInputElement>>('chatFilterInput');
 
   // Segnale scrivibile condiviso in two-way binding tra menù a tendina e modale modelli
   models = signal<modelType[]>([]);
@@ -88,10 +82,6 @@ export class AppComponent {
   isSidebarSettingsOpen = signal<boolean>(false);
   isChatFilterOpen = signal<boolean>(false);
   chatFilterQuery = signal<string>('');
-  hasActiveChatFilter = computed(() => normalizeFilterQuery(this.chatFilterQuery()).length > 0);
-  filteredSavedChats = computed<FilteredChatHistoryItem[]>(() =>
-    filterChatHistorySessions(this.savedChats(), this.chatFilterQuery())
-  );
 
   activeRefinementTurn = computed<ConversationTurn | null>(() => {
     const id = this.activeRefinementTurnId();
@@ -121,13 +111,6 @@ export class AppComponent {
   private pendingModelSubscriptions = new Map<string, Subscription>();
   private lastHistoryUpdate: Promise<void> = Promise.resolve();
   private activePromptDockAnimation: Animation | null = null;
-  private readonly turnDateFormatter = new Intl.DateTimeFormat('it-IT', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
 
   constructor() {
     this.destroyRef.onDestroy(() => {
@@ -207,28 +190,6 @@ export class AppComponent {
     );
   }
 
-  private focusChatFilterInput(): void {
-    let focused = false;
-    const tryFocus = (): boolean => {
-      if (focused || this.destroyed) return true;
-      const input = this.chatFilterInput()?.nativeElement;
-      if (!input) return false;
-      focused = true;
-      input.focus();
-      return true;
-    };
-
-    afterNextRender(
-      () => {
-        tryFocus();
-      },
-      { injector: this.injector }
-    );
-    queueMicrotask(() => {
-      tryFocus();
-    });
-  }
-
   toggleChatFilter(): void {
     if (this.isChatFilterOpen()) {
       this.closeChatFilter();
@@ -236,7 +197,6 @@ export class AppComponent {
     }
     this.isSidebarSettingsOpen.set(false);
     this.isChatFilterOpen.set(true);
-    this.focusChatFilterInput();
   }
 
   closeChatFilter(event?: Event): void {
@@ -247,12 +207,6 @@ export class AppComponent {
 
   clearChatFilter(): void {
     this.chatFilterQuery.set('');
-    this.focusChatFilterInput();
-  }
-
-  onChatFilterInput(event: Event): void {
-    const target = event.target as HTMLInputElement | null;
-    this.chatFilterQuery.set(target?.value ?? '');
   }
 
   toggleSidebar() {
@@ -451,33 +405,15 @@ export class AppComponent {
     this.notifications.showAlert(message, type);
   }
 
-  getTurnTextSegments(text: string): Array<{ text: string; isLacuna: boolean }> {
-    return splitLacunaHighlightSegments(text);
-  }
-
   isTurnTextExpanded(turnId: string): boolean {
     return Boolean(this.expandedTurnTexts()[turnId]);
   }
 
-  toggleTurnTextExpanded(turnId: string) {
+  setTurnTextExpanded(turnId: string, expanded: boolean) {
     this.expandedTurnTexts.update(prev => ({
       ...prev,
-      [turnId]: !prev[turnId],
+      [turnId]: expanded,
     }));
-  }
-
-  getTurnLacunaExcerpt(turn: ConversationTurn): LacunaContextExcerpt {
-    return buildLacunaContextExcerpt(turn.normalizedText);
-  }
-
-  getTurnTooltip(turn: ConversationTurn): string {
-    const formatted = this.formatTurnTimestamp(turn.createdAt);
-    return formatted ? `Creato il ${formatted}` : '';
-  }
-
-  getTurnNumber(turnId: string): number {
-    const idx = this.conversationTurns().findIndex(t => t.turnId === turnId);
-    return idx >= 0 ? idx + 1 : 0;
   }
 
   getParentTurnNumber(turn: ConversationTurn): number | null {
@@ -486,68 +422,9 @@ export class AppComponent {
     return idx >= 0 ? idx + 1 : null;
   }
 
-  formatTurnTimestamp(isoString?: string | null): string {
-    if (!isoString) return '';
-    const date = new Date(isoString);
-    if (Number.isNaN(date.getTime())) return '';
-    return this.turnDateFormatter.format(date);
-  }
-
-  isTurnWaitingInitialResponse(turn: ConversationTurn): boolean {
-    return turn.modelBoxes.length > 0 && turn.modelBoxes.every(b => !!b.pending);
-  }
-
-  // Attiva l'intestazione sticky solo quando il turno è espanso e ha almeno un modello
-  // completato con suggerimenti pronti (esclude fase di attesa loading... e turni vuoti).
-  hasTurnGeneratedSuggestions(turn: ConversationTurn): boolean {
-    if (turn.isCollapsed || this.isTurnWaitingInitialResponse(turn)) {
-      return false;
-    }
-    return turn.modelBoxes.some(b => !b.pending && b.suggestions.length > 0);
-  }
-
   getActiveTurnBox(turn: ConversationTurn): ModelSuggestionBoxItem | null {
     if (turn.modelBoxes.length === 0) return null;
     return turn.modelBoxes.find(b => b.modelId === turn.activeModelId) || turn.modelBoxes[0];
-  }
-
-  isTurnOnlyAttested(turn: ConversationTurn): boolean {
-    return turn.onlyAttested ?? true;
-  }
-
-  isTurnRagContextOpen(turn: ConversationTurn): boolean {
-    return !!turn.showRagContext;
-  }
-
-  hasBoxRagDetails(box: ModelSuggestionBoxItem | null | undefined): boolean {
-    if (!box || box.pending || !box.suggestions?.length) return false;
-    return box.suggestions.some(
-      s => !!s.philological_reasoning || (s.retrieved_passages && s.retrieved_passages.length > 0) || (s.all_retrieved_passages && s.all_retrieved_passages.length > 0)
-    );
-  }
-
-  getBoxAttestedCount(box: ModelSuggestionBoxItem | null | undefined): number {
-    if (!box?.suggestions?.length) return 0;
-    return box.suggestions.filter(s => isSuggestionAttested(s)).length;
-  }
-
-  getBoxVisibleCount(turn: ConversationTurn, box: ModelSuggestionBoxItem | null | undefined): number {
-    if (!box?.suggestions?.length) return 0;
-    return this.isTurnOnlyAttested(turn) ? this.getBoxAttestedCount(box) : box.suggestions.length;
-  }
-
-  getBoxHiddenUnattestedCount(turn: ConversationTurn, box: ModelSuggestionBoxItem | null | undefined): number {
-    if (!box?.suggestions?.length || !this.isTurnOnlyAttested(turn)) return 0;
-    return Math.max(0, box.suggestions.length - this.getBoxAttestedCount(box));
-  }
-
-  // Mostra i controlli del turno nella sezione sticky quando il turno è pronto e il modello attivo ha suggerimenti
-  canShowTurnHeaderControls(turn: ConversationTurn): boolean {
-    if (turn.isCollapsed || this.isTurnWaitingInitialResponse(turn)) {
-      return false;
-    }
-    const activeBox = this.getActiveTurnBox(turn);
-    return !!activeBox && !activeBox.pending && activeBox.suggestions.length > 0;
   }
 
   toggleTurnOnlyAttested(turnId: string) {
@@ -572,32 +449,11 @@ export class AppComponent {
   }
 
   formatLatency(latencyMs?: number | null): string {
-    if (latencyMs === null || latencyMs === undefined || !Number.isFinite(latencyMs)) {
-      return '';
-    }
-    if (latencyMs < 1000) {
-      return `${Math.round(latencyMs)} ms`;
-    }
-    return `${(latencyMs / 1000).toFixed(1)} s`;
+    return formatLatencyMs(latencyMs);
   }
 
-  // Ordina progressivamente da sinistra a destra: completati senza errore per latenza crescente,
-  // eventuali errori per latenza crescente e modelli ancora pending a destra nell'ordine iniziale.
   private sortModelBoxesByLatency(boxes: ModelSuggestionBoxItem[]): ModelSuggestionBoxItem[] {
-    if (boxes.length <= 1) return boxes;
-    const getGroupRank = (b: ModelSuggestionBoxItem): number => {
-      if (b.pending) return 2;
-      if (b.error) return 1;
-      return 0;
-    };
-    return [...boxes].sort((a, b) => {
-      const rankDiff = getGroupRank(a) - getGroupRank(b);
-      if (rankDiff !== 0) return rankDiff;
-      if (a.pending && b.pending) return 0;
-      const latA = a.latencyMs ?? Number.MAX_SAFE_INTEGER;
-      const latB = b.latencyMs ?? Number.MAX_SAFE_INTEGER;
-      return latA - latB;
-    });
+    return sortModelBoxesByLatency(boxes);
   }
 
   toggleTurnCollapse(turnId: string) {
@@ -605,19 +461,6 @@ export class AppComponent {
       turns.map(t => (t.turnId === turnId ? { ...t, isCollapsed: !t.isCollapsed } : t))
     );
     this.persistCurrentChat(false);
-  }
-
-  getTurnCollapsedSummary(turn: ConversationTurn): string {
-    if (this.isTurnWaitingInitialResponse(turn)) {
-      return 'Generazione in corso...';
-    }
-    if (turn.modelBoxes.length === 1) {
-      const box = turn.modelBoxes[0];
-      const count = box.suggestions.length;
-      return `${box.modelLabel} · ${count} ${count === 1 ? 'predizione' : 'predizioni'}`;
-    }
-    const readyCount = turn.modelBoxes.filter(b => !b.pending).length;
-    return `Confronto (${readyCount}/${turn.modelBoxes.length} modelli)`;
   }
 
   private createUniqueId(prefix: string): string {
