@@ -77,6 +77,7 @@ export class AppComponent {
   // Stato della persistenza conversazioni in IndexedDB e visibilità della sidebar laterale
   currentChatId = signal<string | null>(null);
   currentChatCreatedAt = signal<string | null>(null);
+  currentChatUpdatedAt = signal<string | null>(null);
   savedChats = signal<ChatHistorySession[]>([]);
   isSidebarOpen = signal<boolean>(false);
   isSidebarSettingsOpen = signal<boolean>(false);
@@ -166,13 +167,17 @@ export class AppComponent {
     const chatId = this.currentChatId();
     const turns = this.conversationTurns();
     if (!chatId || turns.length === 0) return null;
-    const nowIso = new Date().toISOString();
-    const createdAt = this.currentChatCreatedAt() || turns[0].createdAt || nowIso;
+    const latestTurn = turns[turns.length - 1];
+    const fallbackIso = latestTurn.createdAt || turns[0].createdAt || new Date().toISOString();
+    const createdAt = this.currentChatCreatedAt() || turns[0].createdAt || fallbackIso;
+    // Mantiene il timestamp dell'ultimo turno creato: le interazioni sul turno (toggle,
+    // cambio tab, feedback, chiusura box/turno) persistono lo stato senza alterare data/ora della chat.
+    const updatedAt = this.currentChatUpdatedAt() || latestTurn.createdAt || createdAt;
     return {
       chatId,
       title: this.buildChatTitle(turns),
       createdAt,
-      updatedAt: nowIso,
+      updatedAt,
       turns,
     };
   }
@@ -299,8 +304,12 @@ export class AppComponent {
     const hadTurns = this.conversationTurns().length > 0;
     const firstRect = !hadTurns ? this.capturePromptBoxRect() : null;
 
+    const latestRestoredTurn = restoredTurns[restoredTurns.length - 1];
     this.currentChatId.set(chat.chatId);
     this.currentChatCreatedAt.set(chat.createdAt || restoredTurns[0].createdAt);
+    this.currentChatUpdatedAt.set(
+      chat.updatedAt || latestRestoredTurn.createdAt || chat.createdAt || restoredTurns[0].createdAt
+    );
     this.activeRefinementTurnId.set(null);
     this.conversationTurns.set(restoredTurns);
     if (!hadTurns) {
@@ -670,6 +679,7 @@ export class AppComponent {
     this.currentSessionId.set(null);
     this.currentChatId.set(null);
     this.currentChatCreatedAt.set(null);
+    this.currentChatUpdatedAt.set(null);
     this.promptBox()?.clearForm();
     if (hadTurns) {
       this.animatePromptDockTransition(firstRect);
@@ -915,6 +925,8 @@ export class AppComponent {
       this.currentChatId.set(this.createUniqueId('chat'));
       this.currentChatCreatedAt.set(nowIso);
     }
+    // Aggiorna data/ora della chat solo alla creazione di un nuovo turno (inclusi i raffinamenti HITL)
+    this.currentChatUpdatedAt.set(nowIso);
 
     this.activeRefinementTurnId.set(null);
     this.lastGenerationPayload.set(payload);

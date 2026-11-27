@@ -1566,4 +1566,195 @@ describe('AppComponent', () => {
 
     expect(app.savedChats().some(c => c.chatId === 'expired-lazy-chat')).toBeFalse();
   });
+
+  it('should update chat updatedAt only when creating a new turn, preserving it across UI interactions, async responses, and removals', async () => {
+    const historyService = TestBed.inject(ChatHistoryService);
+    const initialUpdatedAt = '2026-11-20T10:00:00.000Z';
+    const newerUpdatedAt = '2026-11-25T10:00:00.000Z';
+
+    await historyService.saveChat({
+      chatId: 'older-chat',
+      title: 'παλαιός [....] λόγος',
+      createdAt: initialUpdatedAt,
+      updatedAt: initialUpdatedAt,
+      turns: [
+        {
+          turnId: 'old-t1',
+          sessionId: 'old-s1',
+          createdAt: initialUpdatedAt,
+          rawText: 'παλαιός *....* λόγος',
+          normalizedText: 'παλαιός [....] λόγος',
+          numTokens: 1,
+          numPredictions: 5,
+          isRefinement: false,
+          parentTurnId: null,
+          appliedHumanFeedback: '',
+          appliedRejectedCandidates: [],
+          modelBoxes: [
+            {
+              modelId: 'm1',
+              modelLabel: 'aristoBERTo',
+              modelType: 'BERT',
+              suggestions: [
+                {
+                  sentence: 'παλαιός ἀγαθός λόγος',
+                  token_str: 'ἀγαθός',
+                  score: 0.9,
+                  tlg_attested: true,
+                },
+              ],
+              pending: false,
+              error: null,
+              submittedFeedback: {},
+            },
+            {
+              modelId: 'm2',
+              modelLabel: 'Qwen2.5',
+              modelType: 'RAG',
+              suggestions: [
+                {
+                  sentence: 'παλαιός καλός λόγος',
+                  token_str: 'καλός',
+                  score: 0.95,
+                  tlg_attested: true,
+                  philological_reasoning: 'Coerenza sintattica e semantica.',
+                  retrieved_passages: ['παλαιός καλός λόγος'],
+                },
+              ],
+              pending: false,
+              error: null,
+              submittedFeedback: {},
+            },
+          ],
+          activeModelId: 'm1',
+          userSelectedTab: false,
+          isCollapsed: false,
+          onlyAttested: true,
+          showRagContext: false,
+          turnRejectedCandidates: ['κακός'],
+          turnHumanFeedback: '',
+        },
+      ],
+    });
+
+    await historyService.saveChat({
+      chatId: 'newer-chat',
+      title: 'νεώτερος [....] λόγος',
+      createdAt: newerUpdatedAt,
+      updatedAt: newerUpdatedAt,
+      turns: [
+        {
+          turnId: 'new-t1',
+          sessionId: 'new-s1',
+          createdAt: newerUpdatedAt,
+          rawText: 'νεώτερος *....* λόγος',
+          normalizedText: 'νεώτερος [....] λόγος',
+          numTokens: 1,
+          numPredictions: 5,
+          isRefinement: false,
+          parentTurnId: null,
+          appliedHumanFeedback: '',
+          appliedRejectedCandidates: [],
+          modelBoxes: [
+            {
+              modelId: 'm1',
+              modelLabel: 'aristoBERTo',
+              modelType: 'BERT',
+              suggestions: [{ sentence: 'νεώτερος σοφός λόγος', token_str: 'σοφός', score: 0.88 }],
+              pending: false,
+              error: null,
+              submittedFeedback: {},
+            },
+          ],
+          activeModelId: 'm1',
+          userSelectedTab: false,
+          isCollapsed: false,
+          turnRejectedCandidates: [],
+          turnHumanFeedback: '',
+        },
+      ],
+    });
+
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    const api = TestBed.inject(ApiService);
+    app.models.set([
+      { _id: 'm1', CHECKPOINT: 'aristoBERTo', TYPE: 'BERT' },
+      { _id: 'm2', CHECKPOINT: 'Qwen/Qwen2.5-72B-Instruct', BACKEND: 'auto', TOP_K_PASSAGES: 5, TYPE: 'RAG' },
+    ]);
+    spyOn(api, 'submitFeedback').and.returnValue(of({ id: 'fb-1', status: 'ok' }));
+    const response$ = new Subject<SuggestionInterface[]>();
+    spyOn(api, 'generateSuggestion').and.returnValue(response$.asObservable());
+
+    await app.flushHistoryPersistence();
+    fixture.detectChanges();
+
+    const olderChat = app.savedChats().find(c => c.chatId === 'older-chat')!;
+    app.loadChatFromHistory(olderChat);
+    fixture.detectChanges();
+
+    // Interazioni che modificano stato UI/feedback senza creare un nuovo turno
+    app.toggleTurnCollapse('old-t1');
+    app.toggleTurnOnlyAttested('old-t1');
+    app.toggleTurnRagContext('old-t1');
+    app.selectTurnModelTab('old-t1', 'm2');
+    app.recordFeedback(
+      { token_str: 'ἀγαθός', sentence: 'παλαιός ἀγαθός λόγος', is_accepted: true },
+      'm1',
+      'aristoBERTo',
+      'BERT',
+      'aristoBERTo',
+      false,
+      'old-t1'
+    );
+    app.removeTurnRejectedCandidate('κακός', 'old-t1');
+    app.closeModelBox('m2', 'old-t1');
+
+    await app.flushHistoryPersistence();
+    fixture.detectChanges();
+
+    const persistedAfterUi = await historyService.getChat('older-chat');
+    expect(persistedAfterUi?.updatedAt).toBe(initialUpdatedAt);
+    expect(app.savedChats()[0].chatId).toBe('newer-chat');
+    const persistedTurn = persistedAfterUi?.turns[0];
+    expect(persistedTurn?.isCollapsed).toBeTrue();
+    expect(persistedTurn?.onlyAttested).toBeFalse();
+    expect(persistedTurn?.showRagContext).toBeTrue();
+    expect(persistedTurn?.turnRejectedCandidates).toEqual([]);
+    expect(persistedTurn?.modelBoxes.length).toBe(1);
+    expect(persistedTurn?.modelBoxes[0].submittedFeedback?.['ἀγαθός']).toBe('accepted');
+
+    // La creazione di un nuovo turno aggiorna updatedAt e sposta la chat in cima
+    app.generateSuggestions({
+      text: 'δεύτερος *...* λόγος',
+      modelID: 'm1',
+      num_tokens: 1,
+      num_predictions: 5,
+    });
+    await app.flushHistoryPersistence();
+    fixture.detectChanges();
+
+    const turnCreatedAt = app.conversationTurns()[1].createdAt;
+    const persistedAfterNewTurn = await historyService.getChat('older-chat');
+    expect(persistedAfterNewTurn?.updatedAt).toBe(turnCreatedAt);
+    expect(Date.parse(turnCreatedAt)).toBeGreaterThan(Date.parse(initialUpdatedAt));
+    expect(app.savedChats()[0].chatId).toBe('older-chat');
+
+    // La risposta asincrona del modello e la rimozione di un turno precedente non devono alterare updatedAt
+    await new Promise(resolve => setTimeout(resolve, 15));
+    response$.next([{ sentence: 'δεύτερος ἀληθής λόγος', token_str: 'ἀληθής', score: 0.92 }]);
+    response$.complete();
+    await app.flushHistoryPersistence();
+    fixture.detectChanges();
+
+    const persistedAfterAsyncResponse = await historyService.getChat('older-chat');
+    expect(persistedAfterAsyncResponse?.updatedAt).toBe(turnCreatedAt);
+
+    app.closeTurn('old-t1');
+    await app.flushHistoryPersistence();
+    fixture.detectChanges();
+
+    const persistedAfterCloseTurn = await historyService.getChat('older-chat');
+    expect(persistedAfterCloseTurn?.updatedAt).toBe(turnCreatedAt);
+  });
 });
