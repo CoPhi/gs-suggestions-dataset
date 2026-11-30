@@ -4,6 +4,8 @@ import { NotificationService } from '../../services/notification.service';
 import {
   BERTModelInterface,
   isBertCheckpoint,
+  isIthacaCheckpoint,
+  isLocalNeuroLexicalCheckpoint,
   IthacaModelInterface,
   modelType,
   NgramsModelInterface,
@@ -42,10 +44,11 @@ export class ModelComponent {
   ithacamodel = computed(() => <IthacaModelInterface>this.model());
   ragmodel = computed(() => <RAGModelInterface>this.model());
   ngramsmodel = computed(() => <NgramsModelInterface>this.model());
+  isIthacaRAG = computed(() => this.isRAG() && isIthacaCheckpoint(this.ragmodel().CHECKPOINT));
   isNeuroLexicalRAG = computed(() => {
     if (!this.isRAG()) return false;
     const rm = this.ragmodel();
-    return rm.BACKEND === 'neuro_lexical' || isBertCheckpoint(rm.CHECKPOINT);
+    return rm.BACKEND === 'neuro_lexical' || isLocalNeuroLexicalCheckpoint(rm.CHECKPOINT);
   });
 
   private removeModelLocally(): void {

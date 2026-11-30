@@ -76,6 +76,26 @@ describe('ModelsBoxComponent', () => {
     });
   });
 
+  it('should set backend to neuro_lexical when Ithaca preset is selected for RAG', () => {
+    component.toggleAddRagForm();
+    fixture.detectChanges();
+
+    spyOn(apiService, 'createModel').and.returnValue(of('67066928e4414eb1d8109bfc'));
+    component.applyPreset('CNR-ILC/gs-ithaca-tlg');
+    expect(component.ragForm.controls.backend.value).toBe('neuro_lexical');
+
+    component.submitRagModel();
+    fixture.detectChanges();
+
+    expect(apiService.createModel).toHaveBeenCalledWith({
+      CHECKPOINT: 'CNR-ILC/gs-ithaca-tlg',
+      BACKEND: 'neuro_lexical',
+      TOP_K_PASSAGES: 5,
+      COMPILED_PROGRAM_PATH: null,
+      TYPE: 'RAG',
+    });
+  });
+
   it('should toggle Confronta mode inside the modal, emit onApplyCompare and select multiple models', () => {
     const applySpy = spyOn(component.onApplyCompare, 'emit');
     fixture.componentRef.setInput('models', [

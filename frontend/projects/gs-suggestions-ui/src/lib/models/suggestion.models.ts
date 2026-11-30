@@ -62,9 +62,29 @@ export function isBertCheckpoint(checkpoint: string | null | undefined): boolean
 }
 
 /**
+ * Riconosce se un checkpoint appartiene al modello BigBird character-level Ithaca
+ * (es. CNR-ILC/gs-ithaca-tlg).
+ */
+export function isIthacaCheckpoint(checkpoint: string | null | undefined): boolean {
+  const clean = (checkpoint || '').trim().toLowerCase();
+  if (!clean) return false;
+  if (['qwen', 'llama', 'gemma', 'deepseek', 'mistral', 'claude', 'gpt-', 'gemini'].some(kw => clean.includes(kw))) {
+    return false;
+  }
+  return clean.includes('ithaca');
+}
+
+/**
+ * Restituisce true se il checkpoint esegue la pipeline neuro-lessicale locale (BERT o Ithaca).
+ */
+export function isLocalNeuroLexicalCheckpoint(checkpoint: string | null | undefined): boolean {
+  return isBertCheckpoint(checkpoint) || isIthacaCheckpoint(checkpoint);
+}
+
+/**
  * Restituisce true solo per i modelli LLM generativi con RAG che supportano il
  * raffinamento del prompt in linguaggio naturale (escludendo Ithaca, N-grammi,
- * BERT puro e il motore neuro-lessicale BERT + RAG).
+ * BERT puro e i motori neuro-lessicali BERT/Ithaca + RAG).
  */
 export function isLlmRefinementSupported(
   modelOrType: modelType | string | null | undefined,
@@ -75,17 +95,17 @@ export function isLlmRefinementSupported(
   if (!modelOrType) return false;
   if (typeof modelOrType === 'object') {
     if (modelOrType.TYPE !== 'RAG') return false;
-    if (modelOrType.BACKEND === 'neuro_lexical' || isBertCheckpoint(modelOrType.CHECKPOINT)) {
+    if (modelOrType.BACKEND === 'neuro_lexical' || isLocalNeuroLexicalCheckpoint(modelOrType.CHECKPOINT)) {
       return false;
     }
     return true;
   }
   const normType = modelOrType.trim();
   if (normType !== 'RAG') return false;
-  if (backend === 'neuro_lexical' || isBertCheckpoint(checkpoint)) {
+  if (backend === 'neuro_lexical' || isLocalNeuroLexicalCheckpoint(checkpoint)) {
     return false;
   }
-  if (useRag && isBertCheckpoint(checkpoint)) {
+  if (useRag && isLocalNeuroLexicalCheckpoint(checkpoint)) {
     return false;
   }
   return true;

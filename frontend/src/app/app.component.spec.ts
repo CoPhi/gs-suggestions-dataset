@@ -619,6 +619,33 @@ describe('AppComponent', () => {
     expect(refineBtnOnIthaca.disabled).toBeTrue();
   });
 
+  it('should resolve Ithaca + RAG label and badge and keep Raffina disabled for Ithaca + RAG', () => {
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    const api = TestBed.inject(ApiService);
+
+    app.models.set([
+      { _id: 'ith_rag', CHECKPOINT: 'CNR-ILC/gs-ithaca-tlg', BACKEND: 'neuro_lexical', TOP_K_PASSAGES: 5, TYPE: 'RAG' }
+    ]);
+    spyOn(api, 'generateSuggestion').and.returnValue(
+      of([{ sentence: 'φυσικὸν τέλος', token_str: 'ον τε', score: 0.91, tlg_attested: true }])
+    );
+
+    app.generateSuggestions({
+      text: 'φυϲικ*....*λοϲ',
+      modelID: 'ith_rag',
+      num_tokens: 4,
+      num_predictions: 5
+    });
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    expect(compiled.querySelector('.model-origin-badge')?.textContent).toContain('gs-ithaca-tlg + RAG');
+    expect(compiled.querySelector('.model-type-origin-badge')?.textContent).toContain('Ithaca + RAG');
+    const refineBtn = compiled.querySelector('.hitl-toggle-btn') as HTMLButtonElement;
+    expect(refineBtn.disabled).toBeTrue();
+  });
+
   it('should move focus and scroll to the new turn on generate and to the suggestions list on model tab click', async () => {
     const fixture = TestBed.createComponent(AppComponent);
     const app = fixture.componentInstance;

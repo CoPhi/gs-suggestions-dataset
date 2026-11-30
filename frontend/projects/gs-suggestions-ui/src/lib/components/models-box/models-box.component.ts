@@ -6,6 +6,7 @@ import { GS_DEFAULT_RAG_PRESETS } from '../../config/gs-ui.config';
 import {
   CreateRAGModelPayload,
   isBertCheckpoint,
+  isLocalNeuroLexicalCheckpoint,
   modelType,
   RagBackendType,
   RAGModelInterface,
@@ -85,6 +86,13 @@ export class ModelsBoxComponent implements OnInit {
       category: 'BERT + RAG',
       recommended: false,
       description: 'Modello BERT (Logion) accostato al sistema RAG con retrieval ibrido BM25+GreBerta e attestazioni TLG',
+    },
+    {
+      id: 'CNR-ILC/gs-ithaca-tlg',
+      name: 'gs-ithaca-tlg + RAG (Neuro-lessicale locale)',
+      category: 'Ithaca + RAG',
+      recommended: true,
+      description: 'Modello BigBird character-level Ithaca accostato al sistema RAG con retrieval ibrido BM25+GreBerta e attestazioni TLG (100% in-process locale)',
     },
     {
       id: 'Qwen/Qwen2.5-72B-Instruct',
@@ -249,7 +257,7 @@ export class ModelsBoxComponent implements OnInit {
 
   applyPreset(checkpoint: string) {
     this.ragForm.controls.checkpoint.setValue(checkpoint);
-    if (isBertCheckpoint(checkpoint)) {
+    if (isLocalNeuroLexicalCheckpoint(checkpoint)) {
       this.ragForm.controls.backend.setValue('neuro_lexical');
     } else if (this.ragForm.controls.backend.value === 'neuro_lexical') {
       this.ragForm.controls.backend.setValue('auto');

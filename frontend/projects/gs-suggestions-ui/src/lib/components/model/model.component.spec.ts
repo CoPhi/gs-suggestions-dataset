@@ -93,6 +93,27 @@ describe('ModelComponent', () => {
     expect(textContent).toContain('top-k = 5');
   });
 
+  it('should render Ithaca + RAG badge and neuro-lexical Ithaca subtitle', () => {
+    const mockIthacaRagModel: RAGModelInterface = {
+      _id: '67066928e4414eb1d8109bfa',
+      CHECKPOINT: 'CNR-ILC/gs-ithaca-tlg',
+      BACKEND: 'neuro_lexical',
+      TOP_K_PASSAGES: 5,
+      COMPILED_PROGRAM_PATH: null,
+      TYPE: 'RAG',
+    };
+    fixture.componentRef.setInput('model', mockIthacaRagModel);
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    const badge = compiled.querySelector('.badge-type');
+    expect(badge?.textContent?.trim()).toBe('Ithaca + RAG');
+
+    const textContent = compiled.textContent || '';
+    expect(textContent).toContain('Modello Ithaca (Neuro-lessicale + RAG)');
+    expect(textContent).toContain('CNR-ILC/gs-ithaca-tlg');
+  });
+
   it('should render compare toggle button and emit onToggleCompare when isCompareMode is enabled', () => {
     const toggleSpy = spyOn(component.onToggleCompare, 'emit');
     fixture.componentRef.setInput('isCompareMode', true);

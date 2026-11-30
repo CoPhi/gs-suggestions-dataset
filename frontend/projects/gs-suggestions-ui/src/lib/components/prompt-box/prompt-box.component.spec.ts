@@ -62,6 +62,14 @@ describe('PromptBoxComponent', () => {
     TYPE: 'BERT',
   };
 
+  const mockIthacaRagModel: RAGModelInterface = {
+    _id: '67066928e4414eb1d8109bf9',
+    CHECKPOINT: 'CNR-ILC/gs-ithaca-tlg',
+    BACKEND: 'neuro_lexical',
+    TOP_K_PASSAGES: 5,
+    TYPE: 'RAG',
+  };
+
   beforeEach(async () => {
     await TestBed.configureTestingModule({
       imports: [PromptBoxComponent],
@@ -171,14 +179,36 @@ describe('PromptBoxComponent', () => {
     const compiled = fixture.nativeElement as HTMLElement;
     const labels = Array.from(compiled.querySelectorAll('.model-dropdown-item')).map(el => el.textContent || '');
     expect(labels.length).toBe(4);
-    expect(labels[0]).toContain('gs-ithaca-tlg');
+    expect(labels[0]).toContain('gs-ithaca-tlg + RAG');
     expect(labels[1]).toContain('Qwen2.5-7B-Instruct');
     expect(labels[2]).toContain('Llama-3.3-70B-Instruct');
     expect(labels[3]).toContain('gs-GreBerta + RAG');
     expect(labels.some(l => l.includes('Ancient-Greek-BERT') || l.includes('N-grammi') || l.includes('gemma'))).toBeFalse();
   });
 
-  it('should fall back to GreBerta BERT entry labeled as GreBerta + RAG and enable coupleBertWithRag on selection', () => {
+  it('should prefer explicit Ithaca RAG entry over pure Ithaca in quick dropdown', () => {
+    fixture.componentRef.setInput('models', [
+      mockIthacaModel,
+      mockIthacaRagModel,
+      mockRagModel,
+    ]);
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    const items = Array.from(compiled.querySelectorAll('.model-dropdown-item')) as HTMLButtonElement[];
+    expect(items.length).toBe(2);
+    expect(items[0].textContent).toContain('gs-ithaca-tlg + RAG');
+    expect(items[0].textContent).toContain('Ithaca + RAG');
+    expect(items[1].textContent).toContain('Qwen2.5-7B-Instruct');
+
+    items[0].click();
+    fixture.detectChanges();
+    expect(component.curr_id()).toBe(mockIthacaRagModel._id);
+    expect(component.coupleBertWithRag()).toBeFalse();
+    expect(component.selectedModelLabel()).toBe('gs-ithaca-tlg + RAG');
+  });
+
+  it('should fall back to GreBerta BERT and Ithaca entries labeled with + RAG and enable coupleBertWithRag on selection', () => {
     fixture.componentRef.setInput('models', [
       mockIthacaModel,
       mockBertModel,
@@ -190,10 +220,19 @@ describe('PromptBoxComponent', () => {
     const compiled = fixture.nativeElement as HTMLElement;
     const items = compiled.querySelectorAll('.model-dropdown-item');
     expect(items.length).toBe(2);
+    expect(items[0].textContent).toContain('gs-ithaca-tlg + RAG');
+    expect(items[0].textContent).toContain('Ithaca + RAG');
     expect(items[1].textContent).toContain('gs-GreBerta + RAG');
     expect(items[1].textContent).toContain('BERT + RAG');
 
-    (items[1] as HTMLButtonElement).click();
+    (items[0] as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(component.curr_id()).toBe(mockIthacaModel._id);
+    expect(component.coupleBertWithRag()).toBeTrue();
+    expect(component.selectedModelLabel()).toBe('gs-ithaca-tlg + RAG');
+
+    const freshItems = compiled.querySelectorAll('.model-dropdown-item');
+    (freshItems[1] as HTMLButtonElement).click();
     fixture.detectChanges();
 
     expect(component.curr_id()).toBe(mockGrebertaBertModel._id);

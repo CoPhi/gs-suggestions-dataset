@@ -12,7 +12,9 @@ import {
   formatNormalizedLacunaForPrompt,
   HitlRefinementOptions,
   isBertCheckpoint,
+  isIthacaCheckpoint,
   isLlmRefinementSupported,
+  isLocalNeuroLexicalCheckpoint,
   ModelSuggestionBoxItem,
   ModelsBoxComponent,
   modelType,
@@ -372,8 +374,8 @@ export class AppComponent {
     if (!m) return modelId;
     if (m.TYPE === 'RAG' || m.TYPE === 'Ithaca' || m.TYPE === 'BERT') {
       const shortName = (m.CHECKPOINT.includes('/') ? m.CHECKPOINT.split('/').pop() : m.CHECKPOINT) || m.CHECKPOINT;
-      const isNeuroLex = m.TYPE === 'RAG' && (m.BACKEND === 'neuro_lexical' || isBertCheckpoint(m.CHECKPOINT));
-      if (isNeuroLex || (m.TYPE === 'BERT' && useRag)) {
+      const isNeuroLex = m.TYPE === 'RAG' && (m.BACKEND === 'neuro_lexical' || isLocalNeuroLexicalCheckpoint(m.CHECKPOINT));
+      if (isNeuroLex || ((m.TYPE === 'BERT' || m.TYPE === 'Ithaca') && useRag)) {
         return `${shortName} + RAG`;
       }
       return shortName;
@@ -384,8 +386,14 @@ export class AppComponent {
   resolveModelTypeBadge(modelId: string, useRag?: boolean): string {
     const m = this.models().find(item => item._id === modelId);
     if (!m) return 'Modello';
+    if (m.TYPE === 'RAG' && isIthacaCheckpoint(m.CHECKPOINT)) {
+      return 'Ithaca + RAG';
+    }
     if (m.TYPE === 'RAG' && (m.BACKEND === 'neuro_lexical' || isBertCheckpoint(m.CHECKPOINT))) {
       return 'BERT + RAG';
+    }
+    if (m.TYPE === 'Ithaca' && useRag) {
+      return 'Ithaca + RAG';
     }
     if (m.TYPE === 'BERT' && useRag) {
       return 'BERT + RAG';

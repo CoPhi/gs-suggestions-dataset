@@ -18,7 +18,9 @@ import { AbstractControl, FormControl, FormGroup, ReactiveFormsModule, Validatio
 import { NotificationService } from '../../services/notification.service';
 import {
   isBertCheckpoint,
+  isIthacaCheckpoint,
   isLlmRefinementSupported,
+  isLocalNeuroLexicalCheckpoint,
   modelType,
   PromptGenerateEvent,
   PromptValidationErrorEvent,
@@ -122,7 +124,11 @@ export class PromptBoxComponent {
   curr_type_model = computed(() => this.selectedModel()?.TYPE);
 
   isNeuroLexicalRag(m: modelType): boolean {
-    return m.TYPE === 'RAG' && (m.BACKEND === 'neuro_lexical' || isBertCheckpoint(m.CHECKPOINT));
+    return m.TYPE === 'RAG' && (m.BACKEND === 'neuro_lexical' || isLocalNeuroLexicalCheckpoint(m.CHECKPOINT));
+  }
+
+  isIthacaRag(m: modelType): boolean {
+    return m.TYPE === 'RAG' && isIthacaCheckpoint(m.CHECKPOINT);
   }
 
   isModelRefinementCompatible(m: modelType): boolean {
@@ -146,18 +152,36 @@ export class PromptBoxComponent {
     return m.TYPE === 'BERT' && this.isGrebertaCheckpoint(m.CHECKPOINT);
   }
 
+  isFallbackIthacaRag(m: modelType): boolean {
+    return m.TYPE === 'Ithaca';
+  }
+
+  private isFallbackLocalRag(m: modelType): boolean {
+    return this.isFallbackGrebertaRag(m) || this.isFallbackIthacaRag(m);
+  }
+
   dropdownModels = computed<modelType[]>(() => {
     const allModels = this.models();
     const hasGrebertaRag = allModels.some(
       m => m.TYPE === 'RAG' && this.isGrebertaCheckpoint(m.CHECKPOINT)
     );
+    const hasIthacaRag = allModels.some(
+      m => m.TYPE === 'RAG' && isIthacaCheckpoint(m.CHECKPOINT)
+    );
     return allModels.filter((m) => {
       if (m.TYPE === 'Ithaca') {
-        return true;
+        // Speculare a GreBerta: mostra l'entry Ithaca pura nel dropdown rapido come fallback '+ RAG'
+        // solo quando in catalogo non è ancora presente il record RAG dedicato per Ithaca.
+        return !hasIthacaRag;
       }
       if (m.TYPE === 'RAG') {
         const ckpt = (m.CHECKPOINT || '').toLowerCase();
-        return ckpt.includes('qwen') || ckpt.includes('llama') || this.isGrebertaCheckpoint(m.CHECKPOINT);
+        return (
+          ckpt.includes('qwen')
+          || ckpt.includes('llama')
+          || this.isGrebertaCheckpoint(m.CHECKPOINT)
+          || isIthacaCheckpoint(m.CHECKPOINT)
+        );
       }
       if (m.TYPE === 'BERT') {
         return !hasGrebertaRag && this.isGrebertaCheckpoint(m.CHECKPOINT);
@@ -167,7 +191,7 @@ export class PromptBoxComponent {
   });
 
   getDropdownModelLabel(m: modelType): string {
-    if (this.isFallbackGrebertaRag(m)) {
+    if (this.isFallbackLocalRag(m)) {
       return `${this.getModelLabel(m)} + RAG`;
     }
     return this.getModelLabel(m);
@@ -176,6 +200,9 @@ export class PromptBoxComponent {
   getDropdownModelBadge(m: modelType): string {
     if (this.isFallbackGrebertaRag(m)) {
       return 'BERT + RAG';
+    }
+    if (this.isFallbackIthacaRag(m)) {
+      return 'Ithaca + RAG';
     }
     return this.getModelBadge(m);
   }
@@ -188,7 +215,7 @@ export class PromptBoxComponent {
     const m = this.selectedModel();
     if (!m) return null;
     const base = this.getModelLabel(m);
-    if (m.TYPE === 'BERT' && this.coupleBertWithRag()) {
+    if ((m.TYPE === 'BERT' || m.TYPE === 'Ithaca') && this.coupleBertWithRag()) {
       return `${base} + RAG`;
     }
     return base;
@@ -206,6 +233,9 @@ export class PromptBoxComponent {
   }
 
   getModelBadge(m: modelType): string {
+    if (this.isIthacaRag(m)) {
+      return 'Ithaca + RAG';
+    }
     if (this.isNeuroLexicalRag(m)) {
       return 'BERT + RAG';
     }
@@ -276,7 +306,7 @@ export class PromptBoxComponent {
     this.curr_id.set(current.length > 0 ? current[0] : null);
     if (current.some(cid => {
       const found = this.models().find(m => m._id === cid);
-      return found ? this.isFallbackGrebertaRag(found) : false;
+      return found ? this.isFallbackLocalRag(found) : false;
     })) {
       this.coupleBertWithRag.set(true);
     }
@@ -305,7 +335,7 @@ export class PromptBoxComponent {
     } else {
       this.selectedModelIds.set(allIds);
       this.curr_id.set(allIds[0] || null);
-      if (eligibleModels.some(m => this.isFallbackGrebertaRag(m))) {
+      if (eligibleModels.some(m => this.isFallbackLocalRag(m))) {
         this.coupleBertWithRag.set(true);
       }
     }
@@ -366,9 +396,9 @@ export class PromptBoxComponent {
       this.toggleModelComparison(id);
       return;
     }
-    if (chosen && this.isFallbackGrebertaRag(chosen)) {
+    if (chosen && this.isFallbackLocalRag(chosen)) {
       this.coupleBertWithRag.set(true);
-    } else if (chosen && chosen.TYPE !== 'BERT') {
+    } else if (chosen && chosen.TYPE !== 'BERT' && chosen.TYPE !== 'Ithaca') {
       this.coupleBertWithRag.set(false);
     }
     this.curr_id.set(id);
@@ -399,7 +429,7 @@ export class PromptBoxComponent {
     this.curr_id.set(modelId || null);
     this.form.controls['modelID'].setValue(modelId || '');
     const chosen = this.models().find(m => m._id === modelId);
-    this.coupleBertWithRag.set(Boolean(useRag && chosen?.TYPE === 'BERT'));
+    this.coupleBertWithRag.set(Boolean(useRag && (chosen?.TYPE === 'BERT' || chosen?.TYPE === 'Ithaca')));
   }
 
   @HostListener('document:click', ['$event'])
@@ -616,7 +646,12 @@ export class PromptBoxComponent {
         return;
       }
       const ids = this.effectiveSelectedIds();
-      const useRag = (this.curr_type_model() === 'BERT' || ids.some(id => this.models().find(m => m._id === id)?.TYPE === 'BERT')) && this.coupleBertWithRag();
+      const supportsLocalUseRag = (m: modelType | undefined) => Boolean(m && (m.TYPE === 'BERT' || m.TYPE === 'Ithaca'));
+      const useRag = (
+        this.curr_type_model() === 'BERT'
+        || this.curr_type_model() === 'Ithaca'
+        || ids.some(id => supportsLocalUseRag(this.models().find(m => m._id === id)))
+      ) && this.coupleBertWithRag();
       this.onRefineSubmit.emit({
         human_feedback: humanFeedback,
         rejected_candidates: rejected,
@@ -672,7 +707,15 @@ export class PromptBoxComponent {
     if (ids.length > 1) {
       payload.modelIDs = ids;
     }
-    if ((this.curr_type_model() === 'BERT' || ids.some(id => this.models().find(m => m._id === id)?.TYPE === 'BERT')) && this.coupleBertWithRag()) {
+    const supportsLocalUseRag = (m: modelType | undefined) => Boolean(m && (m.TYPE === 'BERT' || m.TYPE === 'Ithaca'));
+    if (
+      (
+        this.curr_type_model() === 'BERT'
+        || this.curr_type_model() === 'Ithaca'
+        || ids.some(id => supportsLocalUseRag(this.models().find(m => m._id === id)))
+      )
+      && this.coupleBertWithRag()
+    ) {
       payload.use_rag = true;
     }
     this.onGenerate.emit(payload);
