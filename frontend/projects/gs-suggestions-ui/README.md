@@ -31,7 +31,7 @@ export const appConfig: ApplicationConfig = {
 };
 ```
 
-In alternativa è possibile fornire direttamente i token `GS_API_BASE_URL`, `GS_DEFAULT_RAG_PRESETS`, `GS_CHAT_HISTORY_DB_NAME` e `GS_CHAT_HISTORY_TTL_MS`. In assenza di configurazione esplicita, `ApiService` legge `window.__env?.apiUrl` e ripiega su `http://127.0.0.1:8000`.
+In alternativa è possibile fornire direttamente i token `GS_API_BASE_URL`, `GS_DEFAULT_RAG_PRESETS`, `GS_CHAT_HISTORY_DB_NAME` e `GS_CHAT_HISTORY_TTL_MS`. In assenza di configurazione esplicita, `ApiService` ripiega su `http://127.0.0.1:8000` (la libreria non legge variabili globali come `window.__env`, che restano responsabilità dell'applicazione ospite).
 
 ## Componenti esportati
 

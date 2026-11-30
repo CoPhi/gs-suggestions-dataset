@@ -24,18 +24,14 @@ export class ApiService {
   private readonly apiUrl: string = ApiService.resolveApiUrl(this.configuredApiUrl);
 
   /**
-   * Risolve l'URL base dell'API dando priorità al token DI `GS_API_BASE_URL`,
-   * poi alla configurazione runtime `window.__env?.apiUrl` (SSR-safe) e infine al fallback locale.
+   * Risolve l'URL base dell'API dal token DI `GS_API_BASE_URL`
+   * e ripiega sul fallback locale se assente o vuoto.
    */
   private static resolveApiUrl(configuredUrl?: string | null): string {
-    if (configuredUrl && configuredUrl.trim()) {
-      return configuredUrl.trim().replace(/\/+$/, '');
-    }
-    const envUrl =
-      typeof window !== 'undefined'
-        ? (window as unknown as { __env?: { apiUrl?: string } }).__env?.apiUrl
-        : undefined;
-    const raw = envUrl && envUrl.trim() ? envUrl.trim() : 'http://127.0.0.1:8000';
+    const raw =
+      configuredUrl && configuredUrl.trim()
+        ? configuredUrl.trim()
+        : 'http://127.0.0.1:8000';
     return raw.replace(/\/+$/, '');
   }
 
