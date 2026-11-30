@@ -782,7 +782,7 @@ RAG_SPLIT_OUTPUT_JSON ?= eval/results/rag_test_split_evaluation.json
 RAG_SPLIT_OUTPUT_CSV ?= eval/results/rag_test_split_predictions.csv
 RAG_TEST_AUDIT_MD ?= eval/results/rag_test_dataset_audit.md
 RAG_TEST_GAP_LEN_MODE ?= dots_adaptive
-RAG_TEST_MODELS ?= CNR-ILC/gs-GreBerta,CNR-ILC/gs-aristoBERTo,CNR-ILC/gs-Logion
+RAG_TEST_MODELS ?= CNR-ILC/gs-GreBerta,CNR-ILC/gs-aristoBERTo,CNR-ILC/gs-Logion,CNR-ILC/gs-ithaca-tlg
 RAG_TEST_LLM_MODELS ?= Qwen/Qwen2.5-72B-Instruct,meta-llama/Llama-3.3-70B-Instruct
 RAG_TEST_COMPILED_MAP ?= Qwen/Qwen2.5-72B-Instruct=models/rag/checkpoints/compiled_rag_qwen2_5_72b_instruct.json
 RAG_TEST_LLM_WORKERS ?= 4
@@ -943,8 +943,8 @@ rag-eval-retrieval:
 		--output-json "$(RAG_TEST_RETRIEVAL_OUTPUT_JSON)"
 
 rag-eval-dataset:
-	@echo "=== Valutazione Multi-Modello BERT+RAG (No-RAG vs With-RAG) su [$(RAG_TEST_CSV)] ==="
-	GS_MAX_BERT_MODELS=$(RAG_EVAL_MAX_BERT_MODELS) uv run --no-sync python -m models.rag.evaluation \
+	@echo "=== Valutazione Multi-Modello BERT/Ithaca + RAG (No-RAG vs With-RAG) su [$(RAG_TEST_CSV)] ==="
+	XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.40 GS_MAX_BERT_MODELS=$(RAG_EVAL_MAX_BERT_MODELS) uv run --no-sync python -m models.rag.evaluation \
 		--rag-test-csv "$(RAG_TEST_CSV)" \
 		--models "$(RAG_TEST_MODELS)" \
 		--top-k-passages $(RAG_TOP_K_PASSAGES) \

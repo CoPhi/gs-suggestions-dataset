@@ -40,7 +40,11 @@ from models.bert.evaluation.metrics import (
     evaluate_bertscore_topk_text,
     evaluate_topK_text,
 )
-from models.rag.inference import fill_mask_rag, is_bert_checkpoint
+from models.rag.inference import (
+    fill_mask_rag,
+    is_bert_checkpoint,
+    is_local_neuro_lexical_checkpoint,
+)
 from models.rag.lm import is_cloud_frontier_model
 from models.rag.modules import _greek_char_len, extract_lacuna_metadata
 from models.rag.optimizer import (
@@ -1850,9 +1854,9 @@ def evaluate_model_on_rag_test_cases(
     Supporta esecuzione parallela tramite thread pool per modelli LLM remoti,
     tracciamento token/costi e stop sicuro su `--max-cost-usd`.
     """
-    is_local_model = is_bert_checkpoint(checkpoint) or backend == "local"
+    is_local_model = is_local_neuro_lexical_checkpoint(checkpoint) or backend == "local"
     requested_workers = max(1, int(workers))
-    # I modelli locali/BERT condividono GPU/VRAM in-process: forziamo 1 worker per evitare contesa
+    # I modelli locali (BERT / Ithaca) condividono GPU/VRAM in-process: forziamo 1 worker per evitare contesa
     effective_workers = 1 if is_local_model else requested_workers
     if requested_workers > 1 and effective_workers == 1:
         print(f"[{checkpoint}] workers forzato a 1 per modello locale/BERT")
@@ -1872,7 +1876,7 @@ def evaluate_model_on_rag_test_cases(
     if include_no_rag:
         modes.append(("no_rag", None))
     modes.append(("with_rag", None))
-    if compiled_program_path and not is_bert_checkpoint(checkpoint):
+    if compiled_program_path and not is_local_neuro_lexical_checkpoint(checkpoint):
         c_path = Path(compiled_program_path)
         if c_path.is_file():
             modes.append(("with_rag_compiled", c_path))
@@ -2280,7 +2284,12 @@ def evaluate_model_on_rag_test_cases(
 
 def evaluate_models_on_rag_test_dataset(
     csv_path: str | Path = "rag-test-dataset.csv",
-    models: Sequence[str] = ("CNR-ILC/gs-GreBerta", "CNR-ILC/gs-aristoBERTo", "CNR-ILC/gs-Logion"),
+    models: Sequence[str] = (
+        "CNR-ILC/gs-GreBerta",
+        "CNR-ILC/gs-aristoBERTo",
+        "CNR-ILC/gs-Logion",
+        "CNR-ILC/gs-ithaca-tlg",
+    ),
     lm_overrides: dict[str, dspy.BaseLM] | None = None,
     compiled_map: dict[str, str] | str | None = None,
     backend: Literal["auto", "hf_api", "local", "openai_compatible", "cloud_api"] = RAG_DEFAULT_BACKEND,

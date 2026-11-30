@@ -17,6 +17,9 @@
 | `CNR-ILC/gs-Logion` | No-RAG ($k=0$) | 250 | 12.40% | 20.00% | 30.80% | 14.40% | 21.60% | 8.41% | 16.25% | 95.2% | 0.0% | 51.9% | 0.0% |
 | `CNR-ILC/gs-Logion` | **With-RAG ($k=5$)** | 250 | 39.20% | 57.20% | 65.60% | 42.00% | 61.20% | 43.75% | 46.88% | 98.8% | 74.4% | 56.9% | 0.0% |
 | `CNR-ILC/gs-Logion` | *Delta ($\Delta$ RAG)* | 250 | +26.80% (***) | +37.20% (***) | +34.80% | +27.60% (***) | +39.60% (***) | +35.34% | +30.63% | +3.6% | +74.4% | +5.0% | — |
+| `CNR-ILC/gs-ithaca-tlg` | No-RAG ($k=0$) | 250 | 48.00% | 58.00% | 67.20% | 50.80% | 59.60% | 59.22% | 52.72% | 100.0% | 0.0% | 53.8% | 0.0% |
+| `CNR-ILC/gs-ithaca-tlg` | **With-RAG ($k=5$)** | 250 | 53.60% | 66.00% | 75.60% | 56.80% | 68.00% | 62.96% | 59.47% | 100.0% | 76.4% | 57.0% | 0.0% |
+| `CNR-ILC/gs-ithaca-tlg` | *Delta ($\Delta$ RAG)* | 250 | +5.60% (*) | +8.00% (***) | +8.40% | +6.00% (**) | +8.40% (***) | +3.74% | +6.75% | +0.0% | +76.4% | +3.2% | — |
 
 ## 2. Breakdown per Difficoltà (`1`, `2`, `3`)
 
@@ -31,6 +34,9 @@
 | `CNR-ILC/gs-Logion` | 1 | 92 | 21.74% | **58.70%** | — | +36.96% | **83.70%** | — | 83.70% |
 | `CNR-ILC/gs-Logion` | 2 | 92 | 9.78% | **35.87%** | — | +26.09% | **54.35%** | — | 61.96% |
 | `CNR-ILC/gs-Logion` | 3 | 66 | 3.03% | **16.67%** | — | +13.64% | **24.24%** | — | 28.79% |
+| `CNR-ILC/gs-ithaca-tlg` | 1 | 92 | 85.87% | **88.04%** | — | +2.17% | **95.65%** | — | 95.65% |
+| `CNR-ILC/gs-ithaca-tlg` | 2 | 92 | 41.30% | **47.83%** | — | +6.53% | **65.22%** | — | 68.48% |
+| `CNR-ILC/gs-ithaca-tlg` | 3 | 66 | 4.55% | **13.64%** | — | +9.09% | **25.76%** | — | 28.79% |
 
 ## 3. Breakdown Single-Word vs Multi-Word
 
@@ -42,6 +48,8 @@
 | `CNR-ILC/gs-aristoBERTo` | `multi_word` | 62 | 0.00% | **11.29%** | — | 20.97% | 21.81% |
 | `CNR-ILC/gs-Logion` | `single_word` | 188 | 16.49% | **47.87%** | — | 69.15% | 50.55% |
 | `CNR-ILC/gs-Logion` | `multi_word` | 62 | 0.00% | **12.90%** | — | 20.97% | 23.14% |
+| `CNR-ILC/gs-ithaca-tlg` | `single_word` | 188 | 63.83% | **67.02%** | — | 79.26% | 73.73% |
+| `CNR-ILC/gs-ithaca-tlg` | `multi_word` | 62 | 0.00% | **12.90%** | — | 25.81% | 30.32% |
 
 ## 4. Breakdown per Papiro e Copertura nel Corpus RAG
 
@@ -59,6 +67,10 @@
 | `CNR-ILC/gs-Logion` | **PHerc. 1018** | 19 | 0.00% | **21.05%** | — | 36.84% |
 | `CNR-ILC/gs-Logion` | **PHerc. 1020** | 74 | 24.32% | **51.35%** | — | 72.97% |
 | `CNR-ILC/gs-Logion` | **PHerc. 1032** | 126 | 9.52% | **34.13%** | — | 52.38% |
+| `CNR-ILC/gs-ithaca-tlg` | **PHerc. 1004** | 31 | 45.16% | **51.61%** | — | 61.29% |
+| `CNR-ILC/gs-ithaca-tlg` | **PHerc. 1018** | 19 | 26.32% | **36.84%** | — | 47.37% |
+| `CNR-ILC/gs-ithaca-tlg` | **PHerc. 1020** | 74 | 60.81% | **68.92%** | — | 78.38% |
+| `CNR-ILC/gs-ithaca-tlg` | **PHerc. 1032** | 126 | 44.44% | **47.62%** | — | 62.70% |
 
 ### Copertura Lessicale del Gold nel Corpus (`Attested` vs `Unattested`)
 
@@ -70,6 +82,8 @@
 | `CNR-ILC/gs-aristoBERTo` | 60.4% | Non Attestato | 99 | 5.05% | **12.12%** | +7.07% | 18.18% |
 | `CNR-ILC/gs-Logion` | 60.4% | Attestato nel Corpus | 151 | 18.54% | **58.28%** | +39.74% | 82.78% |
 | `CNR-ILC/gs-Logion` | 60.4% | Non Attestato | 99 | 3.03% | **10.10%** | +7.07% | 18.18% |
+| `CNR-ILC/gs-ithaca-tlg` | 60.4% | Attestato nel Corpus | 151 | 67.55% | **72.85%** | +5.30% | 85.43% |
+| `CNR-ILC/gs-ithaca-tlg` | 60.4% | Non Attestato | 99 | 18.18% | **24.24%** | +6.06% | 36.36% |
 
 ## 5. Attribuzione Retrieval × Generazione (3 Fasce Disgiunte)
 
@@ -84,6 +98,9 @@
 | `CNR-ILC/gs-Logion` | Gold in Top-5 Passages | 98 | 39.2% | 21.43% | **76.53%** | +55.10% | 35.71% | **97.96%** | +62.25% |
 | `CNR-ILC/gs-Logion` | Solo Indice Globale (Mancato in Top-K) | 53 | 21.2% | 13.21% | **24.53%** | +11.32% | 15.09% | **54.72%** | +39.63% |
 | `CNR-ILC/gs-Logion` | Non Attestato nel Corpus | 99 | 39.6% | 3.03% | **10.10%** | +7.07% | 7.07% | **18.18%** | +11.11% |
+| `CNR-ILC/gs-ithaca-tlg` | Gold in Top-5 Passages | 98 | 39.2% | 78.57% | **89.80%** | +11.23% | 88.78% | **97.96%** | +9.18% |
+| `CNR-ILC/gs-ithaca-tlg` | Solo Indice Globale (Mancato in Top-K) | 53 | 21.2% | 47.17% | **41.51%** | -5.66% | 60.38% | **62.26%** | +1.88% |
+| `CNR-ILC/gs-ithaca-tlg` | Non Attestato nel Corpus | 99 | 39.6% | 18.18% | **24.24%** | +6.06% | 26.26% | **36.36%** | +10.10% |
 
 ## 6. Analisi Statistica Accoppiata (Helped/Hurt, McNemar Esatto & Bootstrap CI 95%)
 
@@ -98,6 +115,9 @@
 | `CNR-ILC/gs-Logion` | No-RAG vs With-RAG | Top-1 Strict | 250 | 29 | 69 | 2 | 150 | +26.80% [+21.20, +32.80] | 0.000000 | `***` |
 | `CNR-ILC/gs-Logion` | No-RAG vs With-RAG | Top-5 Strict | 250 | 49 | 94 | 1 | 106 | +37.20% [+31.60, +43.21] | 0.000000 | `***` |
 | `CNR-ILC/gs-Logion` | No-RAG vs With-RAG | Top-5 Plaus. | 250 | 53 | 100 | 1 | 96 | +39.60% [+33.60, +45.60] | 0.000000 | `***` |
+| `CNR-ILC/gs-ithaca-tlg` | No-RAG vs With-RAG | Top-1 Strict | 250 | 113 | 21 | 7 | 109 | +5.60% [+1.20, +9.60] | 0.012541 | `*` |
+| `CNR-ILC/gs-ithaca-tlg` | No-RAG vs With-RAG | Top-5 Strict | 250 | 142 | 23 | 3 | 82 | +8.00% [+4.39, +12.00] | 0.000088 | `***` |
+| `CNR-ILC/gs-ithaca-tlg` | No-RAG vs With-RAG | Top-5 Plaus. | 250 | 147 | 23 | 2 | 78 | +8.40% [+4.80, +12.40] | 0.000019 | `***` |
 
 ## 7. Breakdown per Categoria/Tag di Ragionamento (`by_motivation`)
 
@@ -121,6 +141,12 @@
 | `CNR-ILC/gs-Logion` | `paleografia` | 85 | 35.29% | — | — | 47.06% | — | 55.3% | — |
 | `CNR-ILC/gs-Logion` | `attestazioni` | 117 | 41.88% | — | — | 56.41% | — | 61.2% | — |
 | `CNR-ILC/gs-Logion` | `contesto` | 59 | 30.51% | — | — | 45.76% | — | 53.6% | — |
+| `CNR-ILC/gs-ithaca-tlg` | `spazio` | 237 | 54.43% | — | — | 66.24% | — | 57.2% | — |
+| `CNR-ILC/gs-ithaca-tlg` | `grammatica` | 203 | 53.20% | — | — | 66.01% | — | 56.9% | — |
+| `CNR-ILC/gs-ithaca-tlg` | `sintassi` | 218 | 51.83% | — | — | 65.14% | — | 56.4% | — |
+| `CNR-ILC/gs-ithaca-tlg` | `paleografia` | 85 | 48.24% | — | — | 60.00% | — | 55.5% | — |
+| `CNR-ILC/gs-ithaca-tlg` | `attestazioni` | 117 | 49.57% | — | — | 65.81% | — | 61.1% | — |
+| `CNR-ILC/gs-ithaca-tlg` | `contesto` | 59 | 37.29% | — | — | 54.24% | — | 53.3% | — |
 
 ## 8. Efficienza, Token e Costi API
 
@@ -132,3 +158,5 @@
 | `CNR-ILC/gs-aristoBERTo` | **With-RAG ($k=5$)** | 250 | 1999.3 | 0 | 0 | $0.0000 | $0.0000 | 0.0% |
 | `CNR-ILC/gs-Logion` | No-RAG ($k=0$) | 250 | 1031.9 | 0 | 0 | $0.0000 | $0.0000 | 0.0% |
 | `CNR-ILC/gs-Logion` | **With-RAG ($k=5$)** | 250 | 1813.5 | 0 | 0 | $0.0000 | $0.0000 | 0.0% |
+| `CNR-ILC/gs-ithaca-tlg` | No-RAG ($k=0$) | 250 | 2704.0 | 0 | 0 | $0.0000 | $0.0000 | 0.0% |
+| `CNR-ILC/gs-ithaca-tlg` | **With-RAG ($k=5$)** | 250 | 3466.3 | 0 | 0 | $0.0000 | $0.0000 | 0.0% |

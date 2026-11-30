@@ -55,6 +55,8 @@ def _model_family(checkpoint: str) -> str:
     if _is_frontier_model(checkpoint):
         return "Frontier API (Upper Bound)"
     low = (checkpoint or "").strip().lower()
+    if "ithaca" in low:
+        return "Local Ithaca + RAG"
     if any(kw in low for kw in ("qwen", "llama", "gemma", "deepseek", "mistral")):
         return "Open LLM (70B)"
     return "Local BERT + RAG"
@@ -837,6 +839,7 @@ def plot_cost_latency_tradeoff(
 
     family_styles: dict[str, tuple[str, str]] = {
         "Local BERT + RAG": ("#1f77b4", "o"),
+        "Local Ithaca + RAG": ("#9467bd", "^"),
         "Open LLM (70B)": ("#2ca02c", "s"),
         "Frontier API (Upper Bound)": ("#d97706", "D"),
     }
