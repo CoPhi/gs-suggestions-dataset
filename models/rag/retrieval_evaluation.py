@@ -410,27 +410,26 @@ def evaluate_retriever_ablation(
         if has_parallel:
             parallel_count += 1
 
-        # Replica l'arricchimento morfologico di GreekHybridRetriever.forward
-        affix_parts = [part for part in (w_pref, w_suff) if part]
-        if w_pref or w_suff:
-            gap_match = re.search(r"\[(\.+|\-+)\]", clean_ctx)
-            min_g = len(gap_match.group(1)) if gap_match else 1
-            max_g = min_g if gap_match else 15
-            expanded = retriever.lexical_index.match_affix_words(
-                word_prefix=w_pref,
-                word_suffix=w_suff,
-                min_gap_chars=min_g,
-                max_gap_chars=max_g,
-                top_n=5,
-            )
-            affix_parts.extend(w for w, _supp, _df in expanded)
-        enriched_query = f"{clean_ctx} {' '.join(affix_parts)}".strip()
-        query_norm = normalize_for_retrieval(clean_ctx)
+        # Costruisce il piano di query condiviso con GreekHybridRetriever.forward (Dual-Path + Multi-View)
+        t_plan0 = time.perf_counter()
+        plan = retriever.prepare_query_plan(
+            query=clean_ctx,
+            word_prefix=w_pref,
+            word_suffix=w_suff,
+            min_chars=meta.get("min_chars"),
+            max_chars=meta.get("max_chars"),
+            exclude_query_overlap=True,
+        )
+        plan_ms = (time.perf_counter() - t_plan0) * 1000.0
 
         precomputed[case.case_id] = {
             "clean_context": clean_ctx,
-            "enriched_query": enriched_query,
-            "query_norm": query_norm,
+            "enriched_query": plan["enriched_query"],
+            "query_norm": plan["query_norm"],
+            "dense_queries": plan["dense_queries"],
+            "span_doc_ranking": plan["span_doc_ranking"],
+            "eff_span_weight": float(plan["eff_span_weight"]),
+            "plan_latency_ms": plan_ms,
             "word_prefix": w_pref,
             "word_suffix": w_suff,
             "gold_targets": gold_targets,
@@ -459,7 +458,7 @@ def evaluate_retriever_ablation(
             lex_latency_by_id[case.case_id] = (time.perf_counter() - t0) * 1000.0
         print(f"[Retrieval] Ranking BM25 completato per {len(cases)} query", flush=True)
 
-    # 2. Un solo passaggio denso per tutti i casi (batch embedding + prodotto matriciale BLAS quando disponibile)
+    # 2. Un solo passaggio denso Multi-View batched per tutti i casi
     dense_indices_by_id: dict[str, list[int]] = {}
     dense_latency_by_id: dict[str, float] = {}
     if dense_ready and cases and any(sem_w > 0 for _n, _l, sem_w in configs):
@@ -471,13 +470,31 @@ def evaluate_retriever_ablation(
             and retriever.dspy_embedder is not None
         ):
             t_dense_start = time.perf_counter()
-            dense_queries = [
-                precomputed[c.case_id]["query_norm"] or precomputed[c.case_id]["enriched_query"]
-                for c in cases
-            ]
-            q_embs = np.asarray(retriever.dspy_embedder(dense_queries), dtype=np.float32)
-            q_norms = np.maximum(np.linalg.norm(q_embs, axis=1, keepdims=True), 1e-12)
-            q_embs_norm = q_embs / q_norms
+            flat_queries: list[str] = []
+            case_slices: list[tuple[int, int]] = []
+            for c in cases:
+                d_qs = precomputed[c.case_id]["dense_queries"] or [
+                    precomputed[c.case_id]["query_norm"] or precomputed[c.case_id]["enriched_query"]
+                ]
+                start_i = len(flat_queries)
+                flat_queries.extend(d_qs)
+                case_slices.append((start_i, len(flat_queries)))
+
+            all_q_embs = np.asarray(retriever.dspy_embedder(flat_queries), dtype=np.float32)
+            all_q_norms = np.maximum(np.linalg.norm(all_q_embs, axis=1, keepdims=True), 1e-12)
+            all_q_normed = all_q_embs / all_q_norms
+
+            w_h = min(0.8, max(0.0, float(getattr(retriever, "dense_hypothesis_weight", 0.40))))
+            fused_rows: list[np.ndarray] = []
+            for start_i, end_i in case_slices:
+                if end_i - start_i > 1:
+                    hyp_mean = np.mean(all_q_normed[start_i + 1 : end_i], axis=0)
+                    fused = (1.0 - w_h) * all_q_normed[start_i] + w_h * hyp_mean
+                    fused = fused / max(float(np.linalg.norm(fused)), 1e-12)
+                    fused_rows.append(fused.astype(np.float32))
+                else:
+                    fused_rows.append(all_q_normed[start_i].astype(np.float32))
+            q_embs_norm = np.vstack(fused_rows)
 
             c_embs = np.asarray(corpus_emb, dtype=np.float32)
             c_norms = np.maximum(np.linalg.norm(c_embs, axis=1, keepdims=True), 1e-12)
@@ -501,9 +518,10 @@ def evaluate_retriever_ablation(
             for case in cases:
                 info = precomputed[case.case_id]
                 t0 = time.perf_counter()
-                retriever.dspy_embeddings.k = candidate_pool_size
-                dense_pred = retriever.dspy_embeddings(info["query_norm"] or info["enriched_query"])
-                dense_indices_by_id[case.case_id] = [int(i) for i in dense_pred.indices]
+                dense_indices_by_id[case.case_id] = retriever._search_dense_multi_view(
+                    dense_queries=info["dense_queries"],
+                    top_k=candidate_pool_size,
+                )
                 dense_latency_by_id[case.case_id] = (time.perf_counter() - t0) * 1000.0
         print(f"[Retrieval] Ranking Dense completato per {len(cases)} query", flush=True)
 
@@ -541,6 +559,11 @@ def evaluate_retriever_ablation(
                     for rank_idx, (doc_idx, _score) in enumerate(lex_results_by_id.get(case.case_id, ())):
                         rrf_scores[int(doc_idx)] += float(lex_w) / (rrf_k + rank_idx + 1)
 
+                    eff_span_w = info["eff_span_weight"]
+                    if eff_span_w > 0 and info["span_doc_ranking"]:
+                        for rank_idx, doc_idx in enumerate(info["span_doc_ranking"][:candidate_pool_size]):
+                            rrf_scores[int(doc_idx)] += eff_span_w / (rrf_k + rank_idx + 1)
+
                 if sem_w > 0 and dense_ready:
                     for rank_idx, doc_idx in enumerate(dense_indices_by_id.get(case.case_id, ())):
                         rrf_scores[int(doc_idx)] += float(sem_w) / (rrf_k + rank_idx + 1)
@@ -561,7 +584,8 @@ def evaluate_retriever_ablation(
 
                 rrf_ms = (time.perf_counter() - t_rrf0) * 1000.0
                 est_latency_ms = round(
-                    (lex_latency_by_id.get(case.case_id, 0.0) if lex_w > 0 else 0.0)
+                    info["plan_latency_ms"]
+                    + (lex_latency_by_id.get(case.case_id, 0.0) if lex_w > 0 else 0.0)
                     + (dense_latency_by_id.get(case.case_id, 0.0) if (sem_w > 0 and dense_ready) else 0.0)
                     + rrf_ms,
                     2,

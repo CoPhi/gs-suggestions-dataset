@@ -901,13 +901,17 @@ def _build_neuro_lexical_rag_prediction(
                 if mw_cand not in cand_scores:
                     continue
                 prior_sc = cand_scores[mw_cand]
-                # Fonde score documentario e coerenza grammaticale PLL
-                blended = min(0.94, 0.65 * prior_sc + 0.35 * (0.35 + 0.60 * pll_norm))
+                compact_mw = _compact_supplement_key(
+                    _normalize_supplement_key(mw_cand, case_folding="fold", strip_diacritics_flag=True)
+                )
+                # Mantiene `is_index_only=True` per gli span non attestati nei `retrieved_passages`,
+                # evitando che ricevano il pieno bonus Tier 2 (+0.22) sopra i candidati single-word HCB.
+                if compact_mw in passage_att_norms:
+                    blended = min(0.94, 0.65 * prior_sc + 0.35 * (0.35 + 0.60 * pll_norm))
+                else:
+                    blended = min(0.72, 0.70 * prior_sc + 0.30 * (0.30 + 0.45 * pll_norm))
                 cand_scores[mw_cand] = blended
                 if pll_norm >= 0.65:
-                    index_only_norms.discard(_compact_supplement_key(
-                        _normalize_supplement_key(mw_cand, case_folding="fold", strip_diacritics_flag=True)
-                    ))
                     if mw_cand in cand_rationales and bert_short_name not in cand_rationales[mw_cand]:
                         cand_rationales[mw_cand] = (
                             f"{cand_rationales[mw_cand]} Accordo contestuale validato via PLL da {bert_short_name}."

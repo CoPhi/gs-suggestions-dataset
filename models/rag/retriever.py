@@ -116,6 +116,130 @@ def normalize_for_retrieval(text: str) -> str:
     return cleaned
 
 
+_TARGET_GAP_RE = re.compile(r"\[(\.+|\-+)\]")
+_LATIN_OR_DIGIT_REGEX = re.compile(r"[a-zA-Z0-9]")
+
+
+def _extract_context_neighbors(
+    query: str,
+    word_prefix: str = "",
+    word_suffix: str = "",
+) -> tuple[str, str, list[str]]:
+    """
+    Estrae i token immediatamente adiacenti alla lacuna target (`left_neighbor`, `right_neighbor`)
+    e la lista ordinata delle parole integre di contesto, escludendo eventuali monconi troncati
+    (`word_prefix` / `word_suffix`) attaccati alla lacuna.
+    """
+    cleaned_q = _strip_passage_header(query or "")
+    gap_match = _TARGET_GAP_RE.search(cleaned_q)
+    if not gap_match:
+        norm_all = normalize_for_retrieval(cleaned_q)
+        words = [w for w in norm_all.split() if w and w.upper() != "UNK" and not _LATIN_OR_DIGIT_REGEX.search(w)]
+        return (words[-1] if words else ""), "", words
+
+    left_raw = cleaned_q[: gap_match.start()]
+    right_raw = cleaned_q[gap_match.end() :]
+    if word_prefix and left_raw.endswith(word_prefix):
+        left_raw = left_raw[: -len(word_prefix)]
+    if word_suffix and right_raw.startswith(word_suffix):
+        right_raw = right_raw[len(word_suffix) :]
+
+    left_norm = normalize_for_retrieval(left_raw)
+    right_norm = normalize_for_retrieval(right_raw)
+    left_words = [
+        w for w in left_norm.split() if w and w != "unk" and not _LATIN_OR_DIGIT_REGEX.search(w)
+    ]
+    right_words = [
+        w for w in right_norm.split() if w and w != "unk" and not _LATIN_OR_DIGIT_REGEX.search(w)
+    ]
+
+    left_neighbor = left_words[-1] if left_words else ""
+    right_neighbor = right_words[0] if right_words else ""
+    return left_neighbor, right_neighbor, left_words + right_words
+
+
+def build_centered_dense_query(
+    query: str,
+    word_prefix: str = "",
+    word_suffix: str = "",
+    max_words: int = 120,
+) -> str:
+    """
+    Costruisce una query densa centrata attorno alla lacuna (evitando che il troncamento a
+    `max_length=256` tagli la zona target) e rimuove i frammenti troncati troppo corti (`<= 2`
+    lettere base) adiacenti alla lacuna che introducono rumore nel mean-pooling di BERT.
+    """
+    cleaned_q = _strip_passage_header(query or "")
+    gap_match = _TARGET_GAP_RE.search(cleaned_q)
+    if not gap_match:
+        return normalize_for_retrieval(cleaned_q)
+
+    left_raw = cleaned_q[: gap_match.start()]
+    right_raw = cleaned_q[gap_match.end() :]
+
+    norm_pref = (
+        normalize_greek(word_prefix, case_folding="fold", strip_diacritics_flag=True).strip()
+        if word_prefix
+        else ""
+    )
+    norm_suff = (
+        normalize_greek(word_suffix, case_folding="fold", strip_diacritics_flag=True).strip()
+        if word_suffix
+        else ""
+    )
+
+    if word_prefix and left_raw.endswith(word_prefix):
+        left_raw = left_raw[: -len(word_prefix)]
+    if word_suffix and right_raw.startswith(word_suffix):
+        right_raw = right_raw[len(word_suffix) :]
+
+    left_words = [w for w in normalize_for_retrieval(left_raw).split() if w and w != "unk"]
+    right_words = [w for w in normalize_for_retrieval(right_raw).split() if w and w != "unk"]
+
+    # Preserva gli affissi solo se abbastanza lunghi da veicolare un morfema riconoscibile (>= 3 lettere)
+    if len(norm_pref) >= 3:
+        left_words.append(norm_pref)
+    if len(norm_suff) >= 3:
+        right_words.insert(0, norm_suff)
+
+    half_budget = max(10, max_words // 2)
+    centered = left_words[-half_budget:] + right_words[:half_budget]
+    result = " ".join(centered).strip()
+    return result or normalize_for_retrieval(cleaned_q)
+
+
+def build_pseudo_completed_query(
+    query: str,
+    reconstructed_span: str,
+    word_prefix: str = "",
+    word_suffix: str = "",
+    max_words: int = 120,
+) -> str:
+    """
+    Genera una vista pseudo-completata sostituendo alla lacuna (e ai relativi affissi adiacenti)
+    una forma ricostruita single/multi-word e centrando la finestra di contesto attorno allo span.
+    """
+    cleaned_q = _strip_passage_header(query or "")
+    gap_match = _TARGET_GAP_RE.search(cleaned_q)
+    if not gap_match:
+        return normalize_for_retrieval(f"{cleaned_q} {reconstructed_span}")
+
+    left_raw = cleaned_q[: gap_match.start()]
+    right_raw = cleaned_q[gap_match.end() :]
+    if word_prefix and left_raw.endswith(word_prefix):
+        left_raw = left_raw[: -len(word_prefix)]
+    if word_suffix and right_raw.startswith(word_suffix):
+        right_raw = right_raw[len(word_suffix) :]
+
+    left_words = [w for w in normalize_for_retrieval(left_raw).split() if w and w != "unk"]
+    span_words = [w for w in normalize_for_retrieval(reconstructed_span).split() if w]
+    right_words = [w for w in normalize_for_retrieval(right_raw).split() if w and w != "unk"]
+
+    half_budget = max(10, max_words // 2)
+    centered = left_words[-half_budget:] + span_words + right_words[:half_budget]
+    return " ".join(centered).strip()
+
+
 def extract_lexical_features(text: str, char_ngram_range: tuple[int, int] = (3, 5)) -> list[str]:
     """
     Estrae sia i word token greci sia gli n-grammi di caratteri (per catturare radici,
@@ -138,9 +262,6 @@ def extract_lexical_features(text: str, char_ngram_range: tuple[int, int] = (3, 
                 features.append(f"c:{padded[i : i + n]}")
 
     return features
-
-
-_LATIN_OR_DIGIT_REGEX = re.compile(r"[a-zA-Z0-9]")
 
 
 class _CSRPostingsView(Mapping[str, list[tuple[int, int]]]):
@@ -441,6 +562,52 @@ class GreekLexicalBM25Index:
                 matches.append((word, supp, int(self._word_dfs[idx])))
 
         matches.sort(key=lambda item: item[2], reverse=True)
+        return matches[:top_n]
+
+    def match_affix_tokens(
+        self,
+        prefix: str = "",
+        suffix: str = "",
+        min_extra_chars: int = 0,
+        max_extra_chars: int = 15,
+        top_n: int = 120,
+    ) -> list[tuple[str, int]]:
+        """
+        Restituisce i token `(parola, doc_freq)` del vocabolario che iniziano per `prefix`
+        oppure terminano per `suffix` entro un budget di caratteri aggiuntivi, utilizzati come
+        ancore selettive per il matching di span multi-parola senza ricostruire l'indice v2.
+        """
+        base_prefix = (
+            normalize_greek(prefix, case_folding="fold", strip_diacritics_flag=True)
+            if prefix
+            else ""
+        )
+        base_suffix = (
+            normalize_greek(suffix, case_folding="fold", strip_diacritics_flag=True)
+            if suffix
+            else ""
+        )
+        if not base_prefix and not base_suffix:
+            return []
+
+        matches: list[tuple[str, int]] = []
+        anchor_len = len(base_prefix) if base_prefix else len(base_suffix)
+        min_len = anchor_len + max(0, int(min_extra_chars))
+        max_len = anchor_len + max(0, int(max_extra_chars))
+
+        for idx, word in enumerate(self._word_terms):
+            w_len = len(word)
+            if w_len < min_len or w_len > max_len:
+                continue
+            if base_prefix and not word.startswith(base_prefix):
+                continue
+            if base_suffix and not word.endswith(base_suffix):
+                continue
+            if _LATIN_OR_DIGIT_REGEX.search(word):
+                continue
+            matches.append((word, int(self._word_dfs[idx])))
+
+        matches.sort(key=lambda item: item[1], reverse=True)
         return matches[:top_n]
 
     def to_bytes(self) -> bytes:
@@ -922,6 +1089,33 @@ def _is_overlapping_leakage(query_norm: str, passage_norm: str, threshold: float
     return overlap >= threshold
 
 
+def _find_contiguous_span_surface(
+    clean_passage: str,
+    target_tokens: Sequence[str],
+) -> tuple[int, int, str] | None:
+    """
+    Individua in `clean_passage` la prima sequenza contigua di parole che coincide (a meno
+    di spiriti, accenti e maiuscole/minuscole) con `target_tokens`, restituendo `(start, end, surface)`.
+    """
+    if not clean_passage or not target_tokens:
+        return None
+    matches = list(re.finditer(r"[^\W\d_]+", clean_passage))
+    n_tok = len(target_tokens)
+    if len(matches) < n_tok:
+        return None
+
+    norm_words = [
+        normalize_greek(m.group(0), case_folding="fold", strip_diacritics_flag=True)
+        for m in matches
+    ]
+    for idx in range(len(norm_words) - n_tok + 1):
+        if norm_words[idx : idx + n_tok] == list(target_tokens):
+            start_c = matches[idx].start()
+            end_c = matches[idx + n_tok - 1].end()
+            return start_c, end_c, clean_passage[start_c:end_c]
+    return None
+
+
 def highlight_attestation_in_passage(
     passage: str,
     attested_form: str = "",
@@ -929,8 +1123,8 @@ def highlight_attestation_in_passage(
 ) -> str:
     """
     Evidenzia in grassetto Markdown (`**...**`) tutte le occorrenze della forma greca
-    attestata all'interno dell'estratto testuale (`passage`), confrontando i token in modo
-    insensibile a spiriti, accenti e maiuscole/minuscole ma preservando la grafia originale del chunk.
+    (singola parola o sequenza multi-parola) attestata all'interno di `passage`, preservando
+    la grafia e i diacritici originali del chunk.
     """
     if not passage:
         return ""
@@ -940,21 +1134,51 @@ def highlight_attestation_in_passage(
         if attested_form
         else ""
     )
-    norm_target = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", norm_target).strip()
+    norm_target = re.sub(r"[\u200B-\u200D\uFEFF]+", "", norm_target)
+    norm_target = re.sub(r"\s+", " ", norm_target).strip()
     if not norm_target:
         return passage
 
-    def _replace_word(match: re.Match[str]) -> str:
-        word = match.group(0)
-        w_norm = normalize_greek(word, case_folding="fold", strip_diacritics_flag=True)
-        if w_norm == norm_target:
-            return f"**{word}**"
-        return word
-
     # Evita di ri-avvolgere token già racchiusi tra **...**
-    if f"**{attested_form}**" in passage and attested_form:
+    if attested_form and f"**{attested_form}**" in passage:
         return passage
-    return re.sub(r"[^\W\d_]+", _replace_word, passage)
+
+    if " " not in norm_target:
+        def _replace_word(match: re.Match[str]) -> str:
+            word = match.group(0)
+            w_norm = normalize_greek(word, case_folding="fold", strip_diacritics_flag=True)
+            if w_norm == norm_target:
+                return f"**{word}**"
+            return word
+
+        return re.sub(r"[^\W\d_]+", _replace_word, passage)
+
+    # Evidenziazione multi-parola contigua preservando eventuali elisioni o punteggiatura intermedia
+    target_tokens = norm_target.split()
+    matches = list(re.finditer(r"[^\W\d_]+", passage))
+    n_tok = len(target_tokens)
+    if len(matches) < n_tok:
+        return passage
+
+    norm_words = [
+        normalize_greek(m.group(0), case_folding="fold", strip_diacritics_flag=True)
+        for m in matches
+    ]
+    out_parts: list[str] = []
+    cursor = 0
+    idx = 0
+    while idx <= len(norm_words) - n_tok:
+        if norm_words[idx : idx + n_tok] == target_tokens:
+            span_start = matches[idx].start()
+            span_end = matches[idx + n_tok - 1].end()
+            out_parts.append(passage[cursor:span_start])
+            out_parts.append(f"**{passage[span_start:span_end]}**")
+            cursor = span_end
+            idx += n_tok
+        else:
+            idx += 1
+    out_parts.append(passage[cursor:])
+    return "".join(out_parts)
 
 
 def resolve_candidate_attestations(
@@ -971,7 +1195,7 @@ def resolve_candidate_attestations(
     è attestato nella collezione di documenti del corpus definita per il RAG:
     1. Ispeziona prioritariamente i passi paralleli recuperati (`retrieved_passages`) per la query.
     2. Interroga l'indice invertito `GreekLexicalBM25Index` sull'intero corpus indicizzato
-       (`retriever.corpus`) per individuare i documenti che attestano la forma lessicale.
+       (`retriever.corpus`) per individuare i documenti che attestano la forma (singola o multi-parola).
     """
     if not supplement or not isinstance(supplement, str):
         return []
@@ -982,31 +1206,82 @@ def resolve_candidate_attestations(
         case_folding="fold",
         strip_diacritics_flag=True,
     )
-    target_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", target_norm).strip()
+    target_norm = re.sub(r"[\u200B-\u200D\uFEFF]+", "", target_norm)
+    target_norm = re.sub(r"\s+", " ", target_norm).strip()
     if not target_norm:
         return []
 
     query_norm = normalize_for_retrieval(exclude_query) if exclude_query else ""
+    target_tokens = target_norm.split()
+    is_multi_word = len(target_tokens) > 1
 
-    # Determina la frequenza documentale globale nel corpus se l'indice BM25 è disponibile
+    # Determina i documenti candidati e la frequenza documentale globale nel corpus
     postings_list: list[tuple[int, int]] = []
+    candidate_doc_ids: list[int] = []
+    global_doc_freq = 0
+
     if retriever is not None and hasattr(retriever, "lexical_index"):
         lex_idx = retriever.lexical_index
-        if hasattr(lex_idx, "get_postings"):
-            postings_list = lex_idx.get_postings(f"w:{target_norm}")
+        if not is_multi_word:
+            if hasattr(lex_idx, "get_postings"):
+                postings_list = lex_idx.get_postings(f"w:{target_norm}")
+            else:
+                postings_list = list(lex_idx.postings.get(f"w:{target_norm}", ()))
+            candidate_doc_ids = [int(doc_idx) for doc_idx, _tf in postings_list]
+            global_doc_freq = len(postings_list)
         else:
-            postings_list = list(lex_idx.postings.get(f"w:{target_norm}", ()))
-    global_doc_freq = len(postings_list)
+            # Per sequenze multi-parola interseca le posting list partendo dal token più raro
+            token_doc_sets: list[list[int]] = []
+            for tok in target_tokens:
+                if hasattr(lex_idx, "get_postings"):
+                    plist = lex_idx.get_postings(f"w:{tok}")
+                else:
+                    plist = list(lex_idx.postings.get(f"w:{tok}", ()))
+                if not plist:
+                    token_doc_sets = []
+                    break
+                token_doc_sets.append([int(d) for d, _tf in plist])
+            if token_doc_sets:
+                token_doc_sets.sort(key=len)
+                common_docs = set(token_doc_sets[0])
+                for doc_list in token_doc_sets[1:]:
+                    common_docs.intersection_update(doc_list)
+                    if not common_docs:
+                        break
+                candidate_doc_ids = sorted(common_docs)
 
     attestations: list[dict[str, Any]] = []
     seen_passages: set[str] = set()
 
     def _find_surface_word(clean_passage: str) -> str:
-        for w in re.findall(r"[^\W\d_]+", clean_passage):
-            w_norm = normalize_greek(w, case_folding="fold", strip_diacritics_flag=True)
-            if w_norm == target_norm:
-                return w
-        return ""
+        if not is_multi_word:
+            for w in re.findall(r"[^\W\d_]+", clean_passage):
+                w_norm = normalize_greek(w, case_folding="fold", strip_diacritics_flag=True)
+                if w_norm == target_norm:
+                    return w
+            return ""
+        span_hit = _find_contiguous_span_surface(clean_passage, target_tokens)
+        return span_hit[2] if span_hit is not None else ""
+
+    # Per il caso multi-parola verifica la reale frequenza di adiacenza sui documenti candidati (tetto 500)
+    verified_corpus_hits: list[tuple[int, str, dict[str, str], str, str]] = []
+    if is_multi_word and retriever is not None and candidate_doc_ids:
+        for doc_idx in candidate_doc_ids[:500]:
+            if doc_idx < 0 or doc_idx >= len(retriever.corpus):
+                continue
+            raw_p = retriever.corpus[doc_idx]
+            meta = parse_passage_metadata(raw_p)
+            clean_p = meta["passage"]
+            if not clean_p:
+                continue
+            surface_w = _find_surface_word(clean_p)
+            if not surface_w:
+                continue
+            p_norm = normalize_for_retrieval(clean_p)
+            if query_norm and _is_overlapping_leakage(query_norm, p_norm):
+                continue
+            verified_corpus_hits.append((doc_idx, surface_w, meta, clean_p, p_norm))
+        global_doc_freq = len(verified_corpus_hits)
 
     # 1. Attestazioni dirette nei passi paralleli recuperati per il contesto corrente
     for raw_p in retrieved_passages or ():
@@ -1037,7 +1312,27 @@ def resolve_candidate_attestations(
                 return attestations
 
     # 2. Attestazioni nell'indice invertito dell'intera collezione di documenti (corpus)
-    if retriever is not None and postings_list:
+    if is_multi_word:
+        for _doc_idx, surface_w, meta, clean_p, p_norm in verified_corpus_hits:
+            if p_norm in seen_passages:
+                continue
+            seen_passages.add(p_norm)
+            attestations.append(
+                {
+                    "corpus_id": meta["corpus_id"],
+                    "source_id": meta["source_id"],
+                    "attested_form": surface_w,
+                    "passage": clean_p,
+                    "highlighted_passage": highlight_attestation_in_passage(
+                        clean_p, surface_w, target_norm
+                    ),
+                    "doc_freq": max(1, global_doc_freq),
+                    "source_type": "corpus_index",
+                }
+            )
+            if len(attestations) >= max_attestations:
+                break
+    elif retriever is not None and postings_list:
         for doc_idx, _tf in postings_list:
             if doc_idx < 0 or doc_idx >= len(retriever.corpus):
                 continue
@@ -1091,6 +1386,10 @@ class GreekHybridRetriever:
         dspy_embeddings: dspy.Embeddings | None = None,
         lexical_index: GreekLexicalBM25Index | None = None,
         embedder_batch_size: int = 32,
+        span_weight: float = 0.25,
+        dense_hypothesis_weight: float = 0.40,
+        max_dense_hypotheses: int = 3,
+        enable_multi_word: bool = True,
     ) -> None:
         if not corpus:
             raise ValueError("Il corpus per GreekHybridRetriever non può essere vuoto.")
@@ -1103,8 +1402,15 @@ class GreekHybridRetriever:
         self.enable_dense = enable_dense
         self.embedder_checkpoint = embedder_checkpoint
         self.embedder_batch_size = max(1, int(embedder_batch_size))
+        self.span_weight = float(span_weight)
+        self.dense_hypothesis_weight = float(dense_hypothesis_weight)
+        self.max_dense_hypotheses = max(0, int(max_dense_hypotheses))
+        self.enable_multi_word = bool(enable_multi_word)
         # Serializza la mutazione di `dspy_embeddings.k` e il forward PyTorch/tokenizer durante l'esecuzione multi-thread
         self._dense_lock = threading.Lock()
+        # Cache lazy thread-safe delle parole normalizzate per documento (evita rebuild dell'indice v2)
+        self._doc_words_cache: dict[int, tuple[str, ...]] = {}
+        self._doc_words_lock = threading.Lock()
 
         self.lexical_index = (
             lexical_index
@@ -1152,6 +1458,554 @@ class GreekHybridRetriever:
             memo[id(self)] = self
         return self
 
+    def _get_doc_norm_words(self, doc_idx: int) -> tuple[str, ...]:
+        """Restituisce in modo lazy e thread-safe i token greci normalizzati del documento `doc_idx`."""
+        cache = getattr(self, "_doc_words_cache", None)
+        lock = getattr(self, "_doc_words_lock", None)
+        if cache is not None:
+            if lock is not None:
+                with lock:
+                    cached = cache.get(doc_idx)
+            else:
+                cached = cache.get(doc_idx)
+            if cached is not None:
+                return cached
+
+        if doc_idx < 0 or doc_idx >= len(self.corpus):
+            return ()
+        clean_p = _strip_passage_header(self.corpus[doc_idx])
+        norm_p = normalize_for_retrieval(clean_p)
+        words = tuple(
+            w for w in norm_p.split() if w and not _LATIN_OR_DIGIT_REGEX.search(w)
+        )
+        if cache is not None:
+            if lock is not None:
+                with lock:
+                    # Limita la cache in RAM per evitare crescita indefinita in processi long-running
+                    if len(cache) >= 8192:
+                        cache.clear()
+                    cache[doc_idx] = words
+            else:
+                cache[doc_idx] = words
+        return words
+
+    def _collect_anchor_doc_pool(
+        self,
+        prefix: str = "",
+        suffix: str = "",
+        max_extra_chars: int = 12,
+        max_tokens: int = 80,
+        max_postings_total: int = 2500,
+    ) -> set[int]:
+        """Raccoglie l'insieme dei `doc_idx` dalle posting list CSR per un'ancora prefix/suffix."""
+        if not hasattr(self.lexical_index, "match_affix_tokens"):
+            return set()
+        # Evita espansioni globali su prefissi/suffissi di 1 sola lettera (migliaia di parole)
+        if len(prefix or suffix) < 2:
+            return set()
+        tokens = self.lexical_index.match_affix_tokens(
+            prefix=prefix,
+            suffix=suffix,
+            min_extra_chars=0,
+            max_extra_chars=max_extra_chars,
+            top_n=max_tokens,
+        )
+        docs: set[int] = set()
+        for word, _df in tokens:
+            plist = self.lexical_index.get_postings(f"w:{word}")
+            for d_idx, _tf in plist:
+                docs.add(int(d_idx))
+            if len(docs) >= max_postings_total:
+                break
+        return docs
+
+    def find_multi_word_spans(
+        self,
+        query: str,
+        word_prefix: str = "",
+        word_suffix: str = "",
+        min_chars: int = 2,
+        max_chars: int = 12,
+        exclude_query_overlap: bool = False,
+        max_span_words: int = 4,
+        max_candidate_docs: int = 400,
+        top_n: int = 15,
+    ) -> list[dict[str, Any]]:
+        """
+        Cerca sull'indice v2 esistente (zero-rebuild) sequenze contigue di 2..4 parole
+        compatibili con i vincoli della lacuna (`both`, `prefix_only`, `suffix_only`, `neither`),
+        ancorando la selezione dei documenti sul vincolo più selettivo nelle posting list CSR.
+        """
+        if not self.corpus or max_chars < 2:
+            return []
+
+        base_prefix = (
+            normalize_greek(word_prefix, case_folding="fold", strip_diacritics_flag=True).strip()
+            if word_prefix
+            else ""
+        )
+        base_suffix = (
+            normalize_greek(word_suffix, case_folding="fold", strip_diacritics_flag=True).strip()
+            if word_suffix
+            else ""
+        )
+        left_neighbor, right_neighbor, context_words = _extract_context_neighbors(
+            query, word_prefix=word_prefix, word_suffix=word_suffix
+        )
+        query_norm = normalize_for_retrieval(query)
+        distinctive_ctx = {w for w in context_words if len(w) >= 3}
+
+        # Costruzione dei pool ancorati alle posting list CSR esistenti
+        prefix_docs = self._collect_anchor_doc_pool(prefix=base_prefix, max_extra_chars=max_chars)
+        suffix_docs = self._collect_anchor_doc_pool(suffix=base_suffix, max_extra_chars=max_chars)
+        left_docs = (
+            {int(d) for d, _tf in self.lexical_index.get_postings(f"w:{left_neighbor}")}
+            if left_neighbor and hasattr(self.lexical_index, "get_postings")
+            else set()
+        )
+        right_docs = (
+            {int(d) for d, _tf in self.lexical_index.get_postings(f"w:{right_neighbor}")}
+            if right_neighbor and hasattr(self.lexical_index, "get_postings")
+            else set()
+        )
+
+        # Selezione gerarchica delle ancore: Priorità 1 = intersezione di due ancore indipendenti,
+        # Priorità 2 = pool morfologico principale (o vicino più selettivo) fino a `max_candidate_docs`,
+        # così da non scartare mai match paralleli validi quando l'altro pool contiene solo overlap/leakage.
+        primary_inter: set[int] = set()
+        secondary_pool: set[int] = set()
+        if base_prefix and base_suffix:
+            if prefix_docs and suffix_docs:
+                primary_inter = prefix_docs & suffix_docs
+                secondary_pool = prefix_docs if len(prefix_docs) <= len(suffix_docs) else suffix_docs
+            else:
+                secondary_pool = prefix_docs or suffix_docs
+        elif base_prefix:
+            if prefix_docs and right_docs:
+                primary_inter = prefix_docs & right_docs
+                secondary_pool = right_docs if len(right_docs) <= len(prefix_docs) else prefix_docs
+            else:
+                secondary_pool = prefix_docs or right_docs
+        elif base_suffix:
+            if suffix_docs and left_docs:
+                primary_inter = suffix_docs & left_docs
+                secondary_pool = suffix_docs if suffix_docs else left_docs
+            else:
+                secondary_pool = suffix_docs or left_docs
+        else:
+            if left_docs and right_docs:
+                primary_inter = left_docs & right_docs
+                secondary_pool = left_docs if len(left_docs) <= len(right_docs) else right_docs
+            else:
+                secondary_pool = left_docs or right_docs
+
+        # Ordina dando precedenza ai documenti che compaiono anche nel pool BM25 del contesto
+        bm25_ctx_results = self.lexical_index.search(query, top_k=max_candidate_docs)
+        bm25_ctx_order = [int(d) for d, _s in bm25_ctx_results]
+        bm25_ctx_rank = {d: idx for idx, d in enumerate(bm25_ctx_order)}
+
+        candidate_doc_ids: list[int] = []
+        seen_cand_docs: set[int] = set()
+        for pool in (primary_inter, secondary_pool):
+            if not pool or len(candidate_doc_ids) >= max_candidate_docs:
+                continue
+            ordered_pool = sorted(
+                (d for d in pool if d not in seen_cand_docs),
+                key=lambda d: (bm25_ctx_rank.get(d, max_candidate_docs + 1), d),
+            )
+            for d in ordered_pool:
+                candidate_doc_ids.append(d)
+                seen_cand_docs.add(d)
+                if len(candidate_doc_ids) >= max_candidate_docs:
+                    break
+
+        if not candidate_doc_ids:
+            candidate_doc_ids = bm25_ctx_order[:max_candidate_docs]
+
+        agg: dict[str, dict[str, Any]] = {}
+        eff_max_words = max_span_words if (base_prefix or base_suffix) else min(3, max_span_words)
+
+        def _record_match(
+            supp: str,
+            reconstructed_span: str,
+            doc_idx: int,
+            neighbor_score: float,
+            ctx_overlap: float,
+        ) -> None:
+            if not supp or " " not in supp or _LATIN_OR_DIGIT_REGEX.search(supp):
+                return
+            entry = agg.get(supp)
+            if entry is None:
+                agg[supp] = {
+                    "supplement": supp,
+                    "reconstructed_span": reconstructed_span,
+                    "doc_indices": [doc_idx],
+                    "doc_set": {doc_idx},
+                    "neighbor_score": neighbor_score,
+                    "max_ctx_overlap": ctx_overlap,
+                }
+            else:
+                if doc_idx not in entry["doc_set"]:
+                    entry["doc_set"].add(doc_idx)
+                    entry["doc_indices"].append(doc_idx)
+                if neighbor_score > entry["neighbor_score"]:
+                    entry["neighbor_score"] = neighbor_score
+                if ctx_overlap > entry["max_ctx_overlap"]:
+                    entry["max_ctx_overlap"] = ctx_overlap
+
+        for doc_idx in candidate_doc_ids:
+            doc_words = self._get_doc_norm_words(doc_idx)
+            n_words = len(doc_words)
+            if n_words < 2:
+                continue
+            if exclude_query_overlap and query_norm:
+                if _is_overlapping_leakage(query_norm, " ".join(doc_words)):
+                    continue
+
+            if distinctive_ctx:
+                doc_word_set = set(doc_words)
+                ctx_overlap = sum(1 for w in distinctive_ctx if w in doc_word_set) / len(distinctive_ctx)
+            else:
+                ctx_overlap = 0.0
+
+            # 1. Profilo `both` (prefix + suffix)
+            if base_prefix and base_suffix:
+                p_len = len(base_prefix)
+                s_len = len(base_suffix)
+                for i in range(n_words - 1):
+                    w_first = doc_words[i]
+                    if len(w_first) <= p_len or not w_first.startswith(base_prefix):
+                        continue
+                    rem_first_len = len(w_first) - p_len
+                    if rem_first_len > max_chars:
+                        continue
+                    mid_chars = 0
+                    for j in range(i + 1, min(n_words, i + eff_max_words)):
+                        if j > i + 1:
+                            mid_chars += len(doc_words[j - 1])
+                            if rem_first_len + mid_chars >= max_chars:
+                                break
+                        w_last = doc_words[j]
+                        if len(w_last) <= s_len or not w_last.endswith(base_suffix):
+                            continue
+                        rem_last_len = len(w_last) - s_len
+                        gap_len = rem_first_len + mid_chars + rem_last_len
+                        if min_chars <= gap_len <= max_chars:
+                            recon = " ".join(doc_words[i : j + 1])
+                            supp = recon[p_len : len(recon) - s_len].strip()
+                            left_ok = bool(left_neighbor and i > 0 and doc_words[i - 1] == left_neighbor)
+                            right_ok = bool(right_neighbor and j + 1 < n_words and doc_words[j + 1] == right_neighbor)
+                            n_score = (0.35 if left_ok else 0.0) + (0.35 if right_ok else 0.0)
+                            _record_match(supp, recon, doc_idx, n_score, ctx_overlap)
+
+            # 2. Profilo `prefix_only`
+            elif base_prefix:
+                p_len = len(base_prefix)
+                for i in range(n_words - 1):
+                    w_first = doc_words[i]
+                    if len(w_first) <= p_len or not w_first.startswith(base_prefix):
+                        continue
+                    rem_first_len = len(w_first) - p_len
+                    if rem_first_len >= max_chars:
+                        continue
+                    acc_chars = rem_first_len
+                    for j in range(i + 1, min(n_words, i + eff_max_words)):
+                        acc_chars += len(doc_words[j])
+                        if acc_chars > max_chars:
+                            break
+                        if acc_chars < min_chars:
+                            continue
+                        left_ok = bool(left_neighbor and i > 0 and doc_words[i - 1] == left_neighbor)
+                        right_ok = bool(right_neighbor and j + 1 < n_words and doc_words[j + 1] == right_neighbor)
+                        # Richiede ancoraggio sul vicino opposto o forte segnale contestuale per evitare rumore
+                        if right_neighbor and not right_ok and not (left_ok and ctx_overlap >= 0.25):
+                            continue
+                        if not right_neighbor and not left_ok and ctx_overlap < 0.25:
+                            continue
+                        recon = " ".join(doc_words[i : j + 1])
+                        supp = recon[p_len:].strip()
+                        n_score = (0.35 if left_ok else 0.0) + (0.45 if right_ok else 0.0)
+                        _record_match(supp, recon, doc_idx, n_score, ctx_overlap)
+
+            # 3. Profilo `suffix_only`
+            elif base_suffix:
+                s_len = len(base_suffix)
+                for j in range(1, n_words):
+                    w_last = doc_words[j]
+                    if len(w_last) <= s_len or not w_last.endswith(base_suffix):
+                        continue
+                    rem_last_len = len(w_last) - s_len
+                    if rem_last_len >= max_chars:
+                        continue
+                    acc_chars = rem_last_len
+                    for i in range(j - 1, max(-1, j - eff_max_words), -1):
+                        acc_chars += len(doc_words[i])
+                        if acc_chars > max_chars:
+                            break
+                        if acc_chars < min_chars:
+                            continue
+                        left_ok = bool(left_neighbor and i > 0 and doc_words[i - 1] == left_neighbor)
+                        right_ok = bool(right_neighbor and j + 1 < n_words and doc_words[j + 1] == right_neighbor)
+                        # Suffissi lunghi e rari (es. -ελεγχεισ) restano validi anche senza match esatto del vicino sinistro
+                        if left_neighbor and not left_ok and not (right_ok or s_len >= 5):
+                            continue
+                        if not left_neighbor and not right_ok and s_len < 4 and ctx_overlap < 0.25:
+                            continue
+                        recon = " ".join(doc_words[i : j + 1])
+                        supp = recon[: len(recon) - s_len].strip()
+                        n_score = (0.45 if left_ok else 0.0) + (0.35 if right_ok else 0.0)
+                        _record_match(supp, recon, doc_idx, n_score, ctx_overlap)
+
+            # 4. Profilo `neither` (senza affissi, ancorato a left_neighbor / right_neighbor)
+            else:
+                if not left_neighbor and not right_neighbor:
+                    continue
+                for i in range(n_words - 1):
+                    left_ok = bool(left_neighbor and i > 0 and doc_words[i - 1] == left_neighbor)
+                    if left_neighbor and not left_ok and not right_neighbor:
+                        continue
+                    acc_chars = len(doc_words[i])
+                    if acc_chars >= max_chars:
+                        continue
+                    for j in range(i + 1, min(n_words, i + eff_max_words)):
+                        acc_chars += len(doc_words[j])
+                        if acc_chars > max_chars:
+                            break
+                        if acc_chars < min_chars:
+                            continue
+                        right_ok = bool(right_neighbor and j + 1 < n_words and doc_words[j + 1] == right_neighbor)
+                        if not (left_ok or right_ok):
+                            continue
+                        if left_neighbor and right_neighbor and not (left_ok and right_ok) and ctx_overlap < 0.20:
+                            continue
+                        recon = " ".join(doc_words[i : j + 1])
+                        n_score = (0.40 if left_ok else 0.0) + (0.40 if right_ok else 0.0)
+                        _record_match(recon, recon, doc_idx, n_score, ctx_overlap)
+
+        ranked: list[dict[str, Any]] = []
+        for entry in agg.values():
+            doc_freq = len(entry["doc_indices"])
+            rank_score = (
+                entry["neighbor_score"]
+                + 0.45 * entry["max_ctx_overlap"]
+                + min(0.30, 0.08 * math.log1p(doc_freq))
+            )
+            ranked.append(
+                {
+                    "supplement": entry["supplement"],
+                    "reconstructed_span": entry["reconstructed_span"],
+                    "doc_indices": entry["doc_indices"],
+                    "doc_freq": doc_freq,
+                    "neighbor_score": entry["neighbor_score"],
+                    "max_ctx_overlap": entry["max_ctx_overlap"],
+                    "rank_score": float(rank_score),
+                }
+            )
+
+        ranked.sort(key=lambda item: (item["rank_score"], item["doc_freq"]), reverse=True)
+        return ranked[:top_n]
+
+    def prepare_query_plan(
+        self,
+        query: str,
+        word_prefix: str = "",
+        word_suffix: str = "",
+        min_chars: int | None = None,
+        max_chars: int | None = None,
+        exclude_query_overlap: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Costruisce il piano di interrogazione condiviso tra runtime (`forward`) e benchmark IR:
+        - Espansione single-word (`match_affix_words`) con il reale range `[min_chars, max_chars]`.
+        - Attivazione adattiva del Dual-Path multi-parola (`find_multi_word_spans`).
+        - Query lessicale BM25 arricchita (`enriched_query`).
+        - Multi-View Dense Queries (`[base_centered, *pseudo_completed_hypotheses]`).
+        - Ranking documentale per il 3° canale RRF adattivo (`span_doc_ranking`, `eff_span_weight`).
+        """
+        gap_match = _TARGET_GAP_RE.search(query or "")
+        default_g = len(gap_match.group(1)) if gap_match else None
+        min_g = max(1, int(min_chars)) if min_chars is not None else (default_g if default_g is not None else 1)
+        max_g = max(min_g, int(max_chars)) if max_chars is not None else (default_g if default_g is not None else 15)
+        center_g = default_g if default_g is not None else ((min_g + max_g) // 2)
+
+        # Cerca prima sulla lunghezza puntuale per evitare che forme off-by-1 più frequenti
+        # (sotto tolleranza ±1) sovrastino i target single-word esatti in BM25 e Tier 1.
+        single_word_matches: list[tuple[str, str, int]] = []
+        if word_prefix or word_suffix:
+            single_word_matches = self.lexical_index.match_affix_words(
+                word_prefix=word_prefix,
+                word_suffix=word_suffix,
+                min_gap_chars=center_g,
+                max_gap_chars=center_g,
+                top_n=5,
+            )
+            if not single_word_matches and (min_g < center_g or max_g > center_g):
+                single_word_matches = self.lexical_index.match_affix_words(
+                    word_prefix=word_prefix,
+                    word_suffix=word_suffix,
+                    min_gap_chars=min_g,
+                    max_gap_chars=max_g,
+                    top_n=5,
+                )
+
+        multi_word_spans: list[dict[str, Any]] = []
+        if getattr(self, "enable_multi_word", True) and max_g >= 2:
+            # Attiva sempre se nessun candidato single-word soddisfa i vincoli; sui casi ambigui (>= 3 lettere)
+            # cerca anche possibili sequenze multi-parola assegnando un peso prudente nel 3° canale RRF.
+            if len(single_word_matches) == 0 or max_g >= 3:
+                multi_word_spans = self.find_multi_word_spans(
+                    query=query,
+                    word_prefix=word_prefix,
+                    word_suffix=word_suffix,
+                    min_chars=min_g,
+                    max_chars=max_g,
+                    exclude_query_overlap=exclude_query_overlap,
+                )
+
+        # Costruzione query lessicale BM25: preserva l'espansione single-word se presente,
+        # integrando le parole degli span multi-parola quando il single-word è assente o scarso.
+        affix_parts: list[str] = [part for part in (word_prefix, word_suffix) if part]
+        if single_word_matches:
+            affix_parts.extend(w for w, _supp, _df in single_word_matches)
+            if len(single_word_matches) <= 2 and multi_word_spans:
+                for span in multi_word_spans[:2]:
+                    if span["neighbor_score"] > 0 or span["max_ctx_overlap"] >= 0.25:
+                        affix_parts.extend(span["reconstructed_span"].split())
+        elif multi_word_spans:
+            for span in multi_word_spans[:5]:
+                affix_parts.extend(span["reconstructed_span"].split())
+
+        seen_parts: set[str] = set()
+        dedup_parts: list[str] = []
+        for p in affix_parts:
+            if p and p not in seen_parts:
+                seen_parts.add(p)
+                dedup_parts.append(p)
+        affix_hint = " ".join(dedup_parts)
+        enriched_query = f"{query} {affix_hint}".strip()
+        query_norm = normalize_for_retrieval(query)
+
+        # Costruzione Multi-View Dense Queries (contesto centrato + fino a 3 ipotesi completate)
+        base_dense = build_centered_dense_query(
+            query=query,
+            word_prefix=word_prefix,
+            word_suffix=word_suffix,
+        ) or query_norm or enriched_query
+
+        hyp_spans: list[str] = []
+        max_hyps = int(getattr(self, "max_dense_hypotheses", 3))
+        if max_hyps > 0:
+            if single_word_matches and not multi_word_spans:
+                hyp_spans = [w for w, _supp, _df in single_word_matches[:max_hyps]]
+            elif not single_word_matches and multi_word_spans:
+                hyp_spans = [s["reconstructed_span"] for s in multi_word_spans[:max_hyps]]
+            elif single_word_matches and multi_word_spans:
+                # Mix bilanciato nei casi ambigui
+                hyp_spans.append(single_word_matches[0][0])
+                hyp_spans.append(multi_word_spans[0]["reconstructed_span"])
+                for w, _s, _df in single_word_matches[1:]:
+                    if len(hyp_spans) < max_hyps:
+                        hyp_spans.append(w)
+
+        dense_queries: list[str] = [base_dense]
+        seen_dq = {base_dense}
+        for hyp in hyp_spans[:max_hyps]:
+            pseudo_q = build_pseudo_completed_query(
+                query=query,
+                reconstructed_span=hyp,
+                word_prefix=word_prefix,
+                word_suffix=word_suffix,
+            )
+            if pseudo_q and pseudo_q not in seen_dq:
+                seen_dq.add(pseudo_q)
+                dense_queries.append(pseudo_q)
+
+        # Costruzione ranking documentale per il 3° canale RRF adattivo
+        doc_best_score: dict[int, float] = {}
+        for span in multi_word_spans:
+            s_score = float(span["rank_score"])
+            for d_idx in span["doc_indices"]:
+                if s_score > doc_best_score.get(d_idx, -1.0):
+                    doc_best_score[d_idx] = s_score
+        span_doc_ranking = [
+            d_idx
+            for d_idx, _sc in sorted(doc_best_score.items(), key=lambda x: x[1], reverse=True)
+        ]
+
+        base_span_w = float(getattr(self, "span_weight", 0.25))
+        if not span_doc_ranking or base_span_w <= 0:
+            eff_span_weight = 0.0
+        elif not single_word_matches:
+            eff_span_weight = base_span_w
+        else:
+            eff_span_weight = 0.35 * base_span_w
+
+        return {
+            "enriched_query": enriched_query,
+            "query_norm": query_norm,
+            "dense_queries": dense_queries,
+            "single_word_matches": single_word_matches,
+            "multi_word_spans": multi_word_spans,
+            "span_doc_ranking": span_doc_ranking,
+            "eff_span_weight": eff_span_weight,
+            "min_chars": min_g,
+            "max_chars": max_g,
+        }
+
+    def _search_dense_multi_view(
+        self,
+        dense_queries: Sequence[str],
+        top_k: int,
+    ) -> list[int]:
+        """
+        Esegue il retrieval denso fondendo in un unico mini-batch il vettore della query centrata
+        con le eventuali viste pseudo-completate, preservando la compatibilità con indici mock.
+        """
+        if not dense_queries or self.dspy_embeddings is None:
+            return []
+
+        dense_lock = getattr(self, "_dense_lock", None)
+
+        def _run_locked() -> list[int]:
+            self.dspy_embeddings.k = top_k
+            corpus_emb = getattr(self.dspy_embeddings, "corpus_embeddings", None)
+            embedder_fn = getattr(self.dspy_embeddings, "embedder", None)
+            rerank_fn = getattr(self.dspy_embeddings, "_rerank_and_predict", None)
+            if (
+                len(dense_queries) > 1
+                and callable(embedder_fn)
+                and callable(rerank_fn)
+                and isinstance(corpus_emb, np.ndarray)
+                and corpus_emb.ndim == 2
+                and corpus_emb.shape[0] == len(self.corpus)
+            ):
+                q_embs = np.asarray(embedder_fn(list(dense_queries)), dtype=np.float32)
+                if q_embs.ndim == 2 and q_embs.shape[0] >= 2:
+                    norms = np.maximum(np.linalg.norm(q_embs, axis=1, keepdims=True), 1e-10)
+                    q_normed = q_embs / norms
+                    w_h = min(0.8, max(0.0, float(getattr(self, "dense_hypothesis_weight", 0.40))))
+                    hyp_mean = np.mean(q_normed[1:], axis=0)
+                    fused = (1.0 - w_h) * q_normed[0] + w_h * hyp_mean
+                    f_norm = max(float(np.linalg.norm(fused)), 1e-10)
+                    fused_mat = (fused / f_norm).reshape(1, -1).astype(np.float32)
+                    faiss_idx = getattr(self.dspy_embeddings, "index", None)
+                    faiss_fn = getattr(self.dspy_embeddings, "_faiss_search", None)
+                    pids = (
+                        faiss_fn(fused_mat, top_k * 10)
+                        if (faiss_idx is not None and callable(faiss_fn))
+                        else None
+                    )
+                    res = rerank_fn(fused_mat, pids)
+                    return [int(i) for i in res[0][1]]
+
+            dense_pred = self.dspy_embeddings(dense_queries[0])
+            return [int(i) for i in dense_pred.indices]
+
+        if dense_lock is not None:
+            with dense_lock:
+                return _run_locked()
+        return _run_locked()
+
     def __call__(
         self,
         query: str,
@@ -1159,6 +2013,8 @@ class GreekHybridRetriever:
         word_prefix: str = "",
         word_suffix: str = "",
         exclude_query_overlap: bool = False,
+        min_chars: int | None = None,
+        max_chars: int | None = None,
     ) -> dspy.Prediction:
         return self.forward(
             query=query,
@@ -1166,6 +2022,8 @@ class GreekHybridRetriever:
             word_prefix=word_prefix,
             word_suffix=word_suffix,
             exclude_query_overlap=exclude_query_overlap,
+            min_chars=min_chars,
+            max_chars=max_chars,
         )
 
     def forward(
@@ -1175,32 +2033,26 @@ class GreekHybridRetriever:
         word_prefix: str = "",
         word_suffix: str = "",
         exclude_query_overlap: bool = False,
+        min_chars: int | None = None,
+        max_chars: int | None = None,
     ) -> dspy.Prediction:
         """
         Esegue la ricerca ibrida sul corpus greco e restituisce un `dspy.Prediction`
-        con campi `passages`, `indices` e `scores`.
+        con campi `passages`, `indices`, `scores` e `multi_word_spans`.
         """
         top_k = k or self.k
         candidate_pool_size = min(len(self.corpus), max(top_k * 5, 25))
 
-        # Costruiamo la query arricchita con prefisso e/o suffisso della parola lacunosa
-        # ed espandiamo i termini lessicali compatibili con il pattern morfologico nel corpus
-        affix_parts = [part for part in (word_prefix, word_suffix) if part]
-        if word_prefix or word_suffix:
-            gap_match = re.search(r"\[(\.+|\-+)\]", query)
-            min_g = len(gap_match.group(1)) if gap_match else 1
-            max_g = min_g if gap_match else 15
-            expanded = self.lexical_index.match_affix_words(
-                word_prefix=word_prefix,
-                word_suffix=word_suffix,
-                min_gap_chars=min_g,
-                max_gap_chars=max_g,
-                top_n=5,
-            )
-            affix_parts.extend(w for w, _supp, _df in expanded)
-        affix_hint = " ".join(affix_parts)
-        enriched_query = f"{query} {affix_hint}".strip()
-        query_norm = normalize_for_retrieval(query)
+        plan = self.prepare_query_plan(
+            query=query,
+            word_prefix=word_prefix,
+            word_suffix=word_suffix,
+            min_chars=min_chars,
+            max_chars=max_chars,
+            exclude_query_overlap=exclude_query_overlap,
+        )
+        enriched_query = plan["enriched_query"]
+        query_norm = plan["query_norm"]
 
         rrf_scores: dict[int, float] = defaultdict(float)
 
@@ -1210,18 +2062,19 @@ class GreekHybridRetriever:
             for rank_idx, (doc_idx, _score) in enumerate(lex_results):
                 rrf_scores[doc_idx] += self.lexical_weight / (self.rrf_k + rank_idx + 1)
 
-        # 2. Ranking Semantico Denso tramite dspy.Embeddings
+            # 3° Canale RRF adattivo per match esatti di span multi-parola
+            eff_span_weight = plan["eff_span_weight"]
+            if eff_span_weight > 0 and plan["span_doc_ranking"]:
+                for rank_idx, doc_idx in enumerate(plan["span_doc_ranking"][:candidate_pool_size]):
+                    rrf_scores[int(doc_idx)] += eff_span_weight / (self.rrf_k + rank_idx + 1)
+
+        # 2. Ranking Semantico Denso Multi-View tramite dspy.Embeddings
         if self.enable_dense and self.dspy_embeddings is not None and self.semantic_weight > 0:
-            # Protegge la mutazione di `dspy_embeddings.k` e il forward PyTorch/tokenizer in esecuzione multi-thread
-            dense_lock = getattr(self, "_dense_lock", None)
-            if dense_lock is not None:
-                with dense_lock:
-                    self.dspy_embeddings.k = candidate_pool_size
-                    dense_pred = self.dspy_embeddings(query_norm or enriched_query)
-            else:
-                self.dspy_embeddings.k = candidate_pool_size
-                dense_pred = self.dspy_embeddings(query_norm or enriched_query)
-            for rank_idx, doc_idx in enumerate(dense_pred.indices):
+            dense_indices = self._search_dense_multi_view(
+                dense_queries=plan["dense_queries"],
+                top_k=candidate_pool_size,
+            )
+            for rank_idx, doc_idx in enumerate(dense_indices):
                 rrf_scores[int(doc_idx)] += self.semantic_weight / (self.rrf_k + rank_idx + 1)
 
         # Fallback nel caso in cui nessun termine lessicale corrisponda e dense sia disabilitato
@@ -1258,6 +2111,7 @@ class GreekHybridRetriever:
             all_passages=all_passages,
             all_indices=all_indices,
             all_scores=all_scores,
+            multi_word_spans=plan["multi_word_spans"],
         )
 
     def find_attestations(

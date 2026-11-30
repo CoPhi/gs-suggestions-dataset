@@ -316,6 +316,43 @@ def extract_parallel_attestations(
     extracted: list[GreekCandidate] = []
     seen_supps: set[str] = set()
 
+    def _add_candidate(
+        supp: str,
+        surface_form: str,
+        target_norm_str: str,
+        clean_p: str,
+        p_meta: dict[str, str],
+        conf: float,
+        rationale: str,
+    ) -> None:
+        if not supp or supp in seen_supps:
+            return
+        seen_supps.add(supp)
+        loc_label = (
+            f"{p_meta['corpus_id']} | {p_meta['source_id']}"
+            if p_meta.get("source_id")
+            else p_meta.get("corpus_id", "corpus")
+        )
+        att_item = CorpusAttestation(
+            corpus_id=p_meta["corpus_id"],
+            source_id=p_meta["source_id"],
+            attested_form=surface_form,
+            passage=clean_p,
+            highlighted_passage=highlight_attestation_in_passage(
+                clean_p, surface_form, target_norm_str
+            ),
+            doc_freq=1,
+            source_type="retrieved_passage",
+        )
+        extracted.append(
+            GreekCandidate(
+                supplement=supp,
+                confidence=conf,
+                rationale=rationale.format(loc_label=loc_label),
+                attestations=[att_item],
+            )
+        )
+
     for p_idx, raw_passage in enumerate(retrieved_passages):
         p_meta = parse_passage_metadata(raw_passage)
         clean_p = p_meta["passage"]
@@ -327,10 +364,11 @@ def extract_parallel_attestations(
             normalize_greek(w, case_folding="fold", strip_diacritics_flag=True)
             for w in words
         ]
+        n_words = len(norm_words)
 
         for w_idx, norm_w in enumerate(norm_words):
             surface_w = words[w_idx]
-            # Caso 1: Lacuna intra-parola con prefisso e/o suffisso
+            # Caso 1: Lacuna intra-parola singola con prefisso e/o suffisso
             if base_prefix or base_suffix:
                 if base_prefix and not norm_w.startswith(base_prefix):
                     continue
@@ -341,81 +379,197 @@ def extract_parallel_attestations(
                 if end_i <= start_i:
                     continue
                 supp = norm_w[start_i:end_i]
-                if min_chars <= len(supp) <= max_chars and supp not in seen_supps:
-                    seen_supps.add(supp)
-                    # Bonus se anche i vicini contestuali coincidono
+                if min_chars <= len(supp) <= max_chars:
                     neighbor_bonus = 0.0
                     if left_neighbor and w_idx > 0 and norm_words[w_idx - 1] == left_neighbor:
                         neighbor_bonus += 0.15
-                    if right_neighbor and w_idx + 1 < len(norm_words) and norm_words[w_idx + 1] == right_neighbor:
+                    if right_neighbor and w_idx + 1 < n_words and norm_words[w_idx + 1] == right_neighbor:
                         neighbor_bonus += 0.15
                     conf = min(0.95, max(0.35, 0.75 - p_idx * 0.05 + neighbor_bonus))
-                    loc_label = (
-                        f"{p_meta['corpus_id']} | {p_meta['source_id']}"
-                        if p_meta.get("source_id")
-                        else p_meta.get("corpus_id", "corpus")
-                    )
-                    att_item = CorpusAttestation(
-                        corpus_id=p_meta["corpus_id"],
-                        source_id=p_meta["source_id"],
-                        attested_form=surface_w,
-                        passage=clean_p,
-                        highlighted_passage=highlight_attestation_in_passage(
-                            clean_p, surface_w, norm_w
+                    _add_candidate(
+                        supp=supp,
+                        surface_form=surface_w,
+                        target_norm_str=norm_w,
+                        clean_p=clean_p,
+                        p_meta=p_meta,
+                        conf=conf,
+                        rationale=(
+                            f"Integra la forma **{surface_w}** attestata direttamente nel passo parallelo "
+                            f"[{{loc_label}}] e rispetta il vincolo di {len(supp)} lettere."
                         ),
-                        doc_freq=1,
-                        source_type="retrieved_passage",
                     )
-                    extracted.append(
-                        GreekCandidate(
-                            supplement=supp,
-                            confidence=conf,
-                            rationale=(
-                                f"Integra la forma **{surface_w}** attestata direttamente nel passo parallelo "
-                                f"[{loc_label}] e rispetta il vincolo di {len(supp)} lettere."
-                            ),
-                            attestations=[att_item],
-                        )
-                    )
-
-            # Caso 2: Lacuna inter-parola (parola intera affiancata da left_neighbor o right_neighbor)
+            # Caso 2: Lacuna inter-parola singola affiancata da left_neighbor o right_neighbor
             else:
                 if not (min_chars <= len(norm_w) <= max_chars):
                     continue
                 left_match = bool(left_neighbor and w_idx > 0 and norm_words[w_idx - 1] == left_neighbor)
                 right_match = bool(
-                    right_neighbor and w_idx + 1 < len(norm_words) and norm_words[w_idx + 1] == right_neighbor
+                    right_neighbor and w_idx + 1 < n_words and norm_words[w_idx + 1] == right_neighbor
                 )
-                if (left_match or right_match) and norm_w not in seen_supps:
-                    seen_supps.add(norm_w)
+                if left_match or right_match:
                     conf = 0.85 if (left_match and right_match) else max(0.30, 0.65 - p_idx * 0.05)
-                    loc_label = (
-                        f"{p_meta['corpus_id']} | {p_meta['source_id']}"
-                        if p_meta.get("source_id")
-                        else p_meta.get("corpus_id", "corpus")
-                    )
-                    att_item = CorpusAttestation(
-                        corpus_id=p_meta["corpus_id"],
-                        source_id=p_meta["source_id"],
-                        attested_form=surface_w,
-                        passage=clean_p,
-                        highlighted_passage=highlight_attestation_in_passage(
-                            clean_p, surface_w, norm_w
+                    _add_candidate(
+                        supp=norm_w,
+                        surface_form=surface_w,
+                        target_norm_str=norm_w,
+                        clean_p=clean_p,
+                        p_meta=p_meta,
+                        conf=conf,
+                        rationale=(
+                            f"Parola **{surface_w}** attestata in iunctura contestuale nel passo parallelo "
+                            f"[{{loc_label}}] e conforme alla lacuna di {len(norm_w)} lettere."
                         ),
-                        doc_freq=1,
-                        source_type="retrieved_passage",
                     )
-                    extracted.append(
-                        GreekCandidate(
-                            supplement=norm_w,
-                            confidence=conf,
+
+        # Caso 3: Span multi-parola adiacenti (2..4 parole intra-parola, 2..3 inter-parola)
+        if max_chars >= 2 and n_words >= 2:
+            if base_prefix and base_suffix:
+                p_len, s_len = len(base_prefix), len(base_suffix)
+                for i in range(n_words - 1):
+                    if len(norm_words[i]) <= p_len or not norm_words[i].startswith(base_prefix):
+                        continue
+                    rem_first = len(norm_words[i]) - p_len
+                    if rem_first > max_chars:
+                        continue
+                    mid_chars = 0
+                    for j in range(i + 1, min(n_words, i + 4)):
+                        if j > i + 1:
+                            mid_chars += len(norm_words[j - 1])
+                            if rem_first + mid_chars >= max_chars:
+                                break
+                        if len(norm_words[j]) <= s_len or not norm_words[j].endswith(base_suffix):
+                            continue
+                        gap_len = rem_first + mid_chars + (len(norm_words[j]) - s_len)
+                        if min_chars <= gap_len <= max_chars:
+                            span_norm = " ".join(norm_words[i : j + 1])
+                            span_surface = " ".join(words[i : j + 1])
+                            supp = span_norm[p_len : len(span_norm) - s_len].strip()
+                            if " " not in supp:
+                                continue
+                            n_bonus = 0.0
+                            if left_neighbor and i > 0 and norm_words[i - 1] == left_neighbor:
+                                n_bonus += 0.12
+                            if right_neighbor and j + 1 < n_words and norm_words[j + 1] == right_neighbor:
+                                n_bonus += 0.12
+                            conf = min(0.94, max(0.40, 0.72 - p_idx * 0.05 + n_bonus))
+                            _add_candidate(
+                                supp=supp,
+                                surface_form=span_surface,
+                                target_norm_str=span_norm,
+                                clean_p=clean_p,
+                                p_meta=p_meta,
+                                conf=conf,
+                                rationale=(
+                                    f"Ricostruisce la sequenza **{span_surface}** attestata nel passo parallelo "
+                                    f"[{{loc_label}}] ({gap_len} lettere)."
+                                ),
+                            )
+            elif base_prefix:
+                p_len = len(base_prefix)
+                for i in range(n_words - 1):
+                    if len(norm_words[i]) <= p_len or not norm_words[i].startswith(base_prefix):
+                        continue
+                    acc_chars = len(norm_words[i]) - p_len
+                    if acc_chars >= max_chars:
+                        continue
+                    for j in range(i + 1, min(n_words, i + 4)):
+                        acc_chars += len(norm_words[j])
+                        if acc_chars > max_chars:
+                            break
+                        if acc_chars < min_chars:
+                            continue
+                        left_ok = bool(left_neighbor and i > 0 and norm_words[i - 1] == left_neighbor)
+                        right_ok = bool(right_neighbor and j + 1 < n_words and norm_words[j + 1] == right_neighbor)
+                        if right_neighbor and not right_ok and not left_ok:
+                            continue
+                        if not right_neighbor and not left_ok:
+                            continue
+                        span_norm = " ".join(norm_words[i : j + 1])
+                        span_surface = " ".join(words[i : j + 1])
+                        supp = span_norm[p_len:].strip()
+                        if " " not in supp:
+                            continue
+                        conf = min(0.92, max(0.38, 0.68 - p_idx * 0.05 + (0.12 if left_ok else 0.0) + (0.12 if right_ok else 0.0)))
+                        _add_candidate(
+                            supp=supp,
+                            surface_form=span_surface,
+                            target_norm_str=span_norm,
+                            clean_p=clean_p,
+                            p_meta=p_meta,
+                            conf=conf,
                             rationale=(
-                                f"Parola **{surface_w}** attestata in iunctura contestuale nel passo parallelo "
-                                f"[{loc_label}] e conforme alla lacuna di {len(norm_w)} lettere."
+                                f"Ricostruisce la sequenza **{span_surface}** attestata nel passo parallelo "
+                                f"[{{loc_label}}] ({acc_chars} lettere)."
                             ),
-                            attestations=[att_item],
                         )
-                    )
+            elif base_suffix:
+                s_len = len(base_suffix)
+                for j in range(1, n_words):
+                    if len(norm_words[j]) <= s_len or not norm_words[j].endswith(base_suffix):
+                        continue
+                    acc_chars = len(norm_words[j]) - s_len
+                    if acc_chars >= max_chars:
+                        continue
+                    for i in range(j - 1, max(-1, j - 4), -1):
+                        acc_chars += len(norm_words[i])
+                        if acc_chars > max_chars:
+                            break
+                        if acc_chars < min_chars:
+                            continue
+                        left_ok = bool(left_neighbor and i > 0 and norm_words[i - 1] == left_neighbor)
+                        right_ok = bool(right_neighbor and j + 1 < n_words and norm_words[j + 1] == right_neighbor)
+                        if left_neighbor and not left_ok and not (right_ok or s_len >= 4):
+                            continue
+                        if not left_neighbor and not right_ok and s_len < 4:
+                            continue
+                        span_norm = " ".join(norm_words[i : j + 1])
+                        span_surface = " ".join(words[i : j + 1])
+                        supp = span_norm[: len(span_norm) - s_len].strip()
+                        if " " not in supp:
+                            continue
+                        conf = min(0.92, max(0.38, 0.66 - p_idx * 0.05 + (0.14 if left_ok else 0.0) + (0.10 if right_ok else 0.0)))
+                        _add_candidate(
+                            supp=supp,
+                            surface_form=span_surface,
+                            target_norm_str=span_norm,
+                            clean_p=clean_p,
+                            p_meta=p_meta,
+                            conf=conf,
+                            rationale=(
+                                f"Ricostruisce la sequenza **{span_surface}** attestata nel passo parallelo "
+                                f"[{{loc_label}}] ({acc_chars} lettere)."
+                            ),
+                        )
+            else:
+                for i in range(n_words - 1):
+                    left_ok = bool(left_neighbor and i > 0 and norm_words[i - 1] == left_neighbor)
+                    acc_chars = len(norm_words[i])
+                    if acc_chars >= max_chars:
+                        continue
+                    for j in range(i + 1, min(n_words, i + 3)):
+                        acc_chars += len(norm_words[j])
+                        if acc_chars > max_chars:
+                            break
+                        if acc_chars < min_chars:
+                            continue
+                        right_ok = bool(right_neighbor and j + 1 < n_words and norm_words[j + 1] == right_neighbor)
+                        if not (left_ok or right_ok):
+                            continue
+                        span_norm = " ".join(norm_words[i : j + 1])
+                        span_surface = " ".join(words[i : j + 1])
+                        conf = 0.85 if (left_ok and right_ok) else max(0.32, 0.62 - p_idx * 0.05)
+                        _add_candidate(
+                            supp=span_norm,
+                            surface_form=span_surface,
+                            target_norm_str=span_norm,
+                            clean_p=clean_p,
+                            p_meta=p_meta,
+                            conf=conf,
+                            rationale=(
+                                f"Sequenza **{span_surface}** attestata in iunctura contestuale nel passo parallelo "
+                                f"[{{loc_label}}] ({acc_chars} lettere)."
+                            ),
+                        )
 
     return extracted
 
@@ -507,18 +661,31 @@ class GreekRAGInfiller(dspy.Module):
         # 2. Retrieval Ibrido dei passi paralleli (loci similes) da TLG e MAAT
         retrieved_passages: list[str] = []
         all_retrieved_passages: list[str] = []
+        retrieved_multi_spans: list[dict[str, typing.Any]] = []
         if self.retriever is not None:
-            ret_pred = self.retriever(
-                query=clean_context,
-                k=self.top_k_passages,
-                word_prefix=w_prefix,
-                word_suffix=w_suffix,
-                exclude_query_overlap=eff_exclude_overlap,
-            )
+            try:
+                ret_pred = self.retriever(
+                    query=clean_context,
+                    k=self.top_k_passages,
+                    word_prefix=w_prefix,
+                    word_suffix=w_suffix,
+                    exclude_query_overlap=eff_exclude_overlap,
+                    min_chars=req_min,
+                    max_chars=req_max,
+                )
+            except TypeError:
+                ret_pred = self.retriever(
+                    query=clean_context,
+                    k=self.top_k_passages,
+                    word_prefix=w_prefix,
+                    word_suffix=w_suffix,
+                    exclude_query_overlap=eff_exclude_overlap,
+                )
             retrieved_passages = list(getattr(ret_pred, "passages", []) or [])
             all_retrieved_passages = list(
                 getattr(ret_pred, "all_passages", None) or retrieved_passages
             )
+            retrieved_multi_spans = list(getattr(ret_pred, "multi_word_spans", []) or [])
 
         # 3. Generazione Chain-of-Thought tramite GreekInfillingSignature
         gen_pred = self.generate_infill(
@@ -657,6 +824,23 @@ class GreekRAGInfiller(dspy.Module):
                     )
             except Exception:
                 logger.exception("Errore durante la ricerca nell'indice lessicale")
+
+        for span_info in retrieved_multi_spans[: max(num_candidates, 8)]:
+            mw_supp = str(span_info.get("supplement") or "").strip()
+            mw_recon = str(span_info.get("reconstructed_span") or mw_supp).strip()
+            mw_df = int(span_info.get("doc_freq", 1) or 1)
+            if mw_supp:
+                mw_conf = min(0.67, 0.54 + 0.02 * min(mw_df, 6))
+                index_attestation_cands.append(
+                    GreekCandidate(
+                        supplement=mw_supp,
+                        confidence=mw_conf,
+                        rationale=(
+                            f"Ricostruisce la sequenza multi-parola **{mw_recon}** attestata in {mw_df} "
+                            f"{'documento' if mw_df == 1 else 'documenti'} del corpus."
+                        ),
+                    )
+                )
 
         existing_by_norm: dict[str, GreekCandidate] = {}
         for c in valid_candidates:
