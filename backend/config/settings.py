@@ -59,10 +59,16 @@ RAG_DEFAULT_MAX_PASSAGES = int(os.getenv("RAG_DEFAULT_MAX_PASSAGES", "20000"))
 RAG_COMPILED_DIR = Path("models/rag/checkpoints")
 RAG_DEFAULT_LM = os.getenv("RAG_DEFAULT_LM", "Qwen/Qwen2.5-72B-Instruct")
 RAG_DEFAULT_BERT = os.getenv("RAG_DEFAULT_BERT", "CNR-ILC/gs-GreBerta")
+RAG_DEFAULT_ITHACA = os.getenv("RAG_DEFAULT_ITHACA", "CNR-ILC/gs-ithaca-tlg")
 RAG_DEFAULT_BACKEND = os.getenv("RAG_DEFAULT_BACKEND", "auto")
 RAG_DEFAULT_EMBEDDER = os.getenv("RAG_DEFAULT_EMBEDDER", "CNR-ILC/gs-GreBerta")
 RAG_TOP_K_PASSAGES = int(os.getenv("RAG_TOP_K_PASSAGES", "5"))
-RAG_CHECKPOINTS = [RAG_DEFAULT_LM, "meta-llama/Llama-3.3-70B-Instruct", RAG_DEFAULT_BERT]
+RAG_CHECKPOINTS = [
+    RAG_DEFAULT_LM,
+    "meta-llama/Llama-3.3-70B-Instruct",
+    RAG_DEFAULT_BERT,
+    RAG_DEFAULT_ITHACA,
+]
 
 
 def parse_rag_compiled_programs_env(raw: str | None = None) -> dict[str, str]:
@@ -127,6 +133,13 @@ RAG_SUPPORTED_LMS: list[dict[str, Any]] = [
         "category": "BERT + RAG",
         "recommended": False,
         "description": "Modello BERT (Logion) accostato al sistema RAG con retrieval ibrido BM25+GreBerta e attestazioni TLG (in-process locale)",
+    },
+    {
+        "id": "CNR-ILC/gs-ithaca-tlg",
+        "name": "gs-ithaca-tlg + RAG (Neuro-lessicale locale)",
+        "category": "Ithaca + RAG",
+        "recommended": True,
+        "description": "Modello BigBird character-level Ithaca accostato al sistema RAG con retrieval ibrido BM25+GreBerta, attestazioni TLG e HCB Beam Search (100% in-process locale)",
     },
     {
         "id": "Qwen/Qwen2.5-72B-Instruct",

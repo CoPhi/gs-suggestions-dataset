@@ -292,9 +292,30 @@ class SuggestionsService:
                             model, context, num_predictions
                         )
                 elif model_type == ModelType.ITHACA:
-                    predictions = await self._predict_ithaca(
-                        model, context, num_predictions
-                    )
+                    if use_rag:
+                        # Accosta esplicitamente Ithaca al sistema RAG (modalità neuro-lessicale locale)
+                        rag_ithaca_model = {
+                            **model,
+                            "BACKEND": "neuro_lexical",
+                            "TOP_K_PASSAGES": int(model.get("TOP_K_PASSAGES", 5)),
+                        }
+                        rag_extra: dict[str, Any] = {}
+                        if session_id:
+                            rag_extra["session_id"] = session_id
+                        if normalized_categories:
+                            rag_extra["text_categories"] = normalized_categories
+                        predictions = await self._predict_rag(
+                            rag_ithaca_model,
+                            context,
+                            num_predictions,
+                            human_feedback=human_feedback,
+                            rejected_candidates=rejected_candidates,
+                            **rag_extra,
+                        )
+                    else:
+                        predictions = await self._predict_ithaca(
+                            model, context, num_predictions
+                        )
                 elif model_type == ModelType.RAG:
                     rag_extra = {}
                     if session_id:
@@ -362,20 +383,18 @@ class SuggestionsService:
     @staticmethod
     def _format_model_label(model: dict, use_rag: bool = False) -> str:
         """Costruisce un'etichetta leggibile del modello per le suggestion box comparative."""
-        from models.rag.inference import is_bert_checkpoint
+        from models.rag.inference import is_local_neuro_lexical_checkpoint
 
         raw_type = model.get("TYPE", "")
         m_type = raw_type.value if isinstance(raw_type, ModelType) else str(raw_type)
         ckpt = str(model.get("CHECKPOINT", ""))
         short_name = ckpt.split("/")[-1] if "/" in ckpt else ckpt
         if m_type == ModelType.RAG.value:
-            if model.get("BACKEND") == "neuro_lexical" or is_bert_checkpoint(ckpt):
+            if model.get("BACKEND") == "neuro_lexical" or is_local_neuro_lexical_checkpoint(ckpt):
                 return f"{short_name} + RAG"
             return short_name
-        if m_type == ModelType.BERT.value:
+        if m_type in (ModelType.BERT.value, ModelType.ITHACA.value):
             return f"{short_name} + RAG" if use_rag else short_name
-        if m_type == ModelType.ITHACA.value:
-            return short_name
         n_order = model.get("N")
         return f"N-grammi (n={n_order})" if n_order else "N-grammi"
 
@@ -438,21 +457,31 @@ class SuggestionsService:
                 except Exception:
                     pass
 
+            from models.rag.inference import is_ithaca_checkpoint
+
             raw_type = model_doc.get("TYPE", "Unknown")
             m_type = raw_type.value if isinstance(raw_type, ModelType) else str(raw_type)
             ckpt = model_doc.get("CHECKPOINT")
             effective_rag = (m_type == ModelType.RAG.value) or (
-                m_type == ModelType.BERT.value and bool(use_rag)
+                m_type in (ModelType.BERT.value, ModelType.ITHACA.value) and bool(use_rag)
             )
             label = (
                 self._format_model_label(model_doc, use_rag=bool(use_rag))
                 if model_doc
                 else mid
             )
+            if m_type == ModelType.ITHACA.value and use_rag:
+                display_type = "Ithaca + RAG"
+            elif m_type == ModelType.RAG.value and is_ithaca_checkpoint(str(ckpt or "")):
+                display_type = "Ithaca + RAG"
+            elif m_type == ModelType.BERT.value and use_rag:
+                display_type = "BERT + RAG"
+            else:
+                display_type = m_type
             return {
                 "model_id": mid,
                 "model_label": label,
-                "model_type": "BERT + RAG" if (m_type == ModelType.BERT.value and use_rag) else m_type,
+                "model_type": display_type,
                 "checkpoint": ckpt,
                 "use_rag": effective_rag,
                 "predictions": preds,

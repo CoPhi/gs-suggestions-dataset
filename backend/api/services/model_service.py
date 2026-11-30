@@ -34,7 +34,7 @@ from backend.config.settings import (
 )
 from backend.core.model_cache import shared_bert_cache
 from models.ngrams.train.training import pipeline_train
-from models.rag.inference import is_bert_checkpoint
+from models.rag.inference import is_bert_checkpoint, is_local_neuro_lexical_checkpoint
 from backend.api.services.suggestions_service import SuggestionsService
 
 logger = logging.getLogger(__name__)
@@ -133,12 +133,12 @@ class ModelService:
             try:
                 rag_backend = (
                     "neuro_lexical"
-                    if is_bert_checkpoint(checkpoint)
+                    if is_local_neuro_lexical_checkpoint(checkpoint)
                     else RAG_DEFAULT_BACKEND
                 )
                 opt_in_path: str | None = None
                 raw_opt_in = RAG_COMPILED_PROGRAMS.get(checkpoint)
-                if raw_opt_in and not is_bert_checkpoint(checkpoint):
+                if raw_opt_in and not is_local_neuro_lexical_checkpoint(checkpoint):
                     try:
                         opt_in_path = validate_compiled_program_path(raw_opt_in)
                     except ValueError as exc:
