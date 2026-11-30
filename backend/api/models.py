@@ -28,11 +28,11 @@ class IthacaModel(BaseModel):
 
 class RAGModel(BaseModel):
     CHECKPOINT: str = Field(
-        description="Nome del modello LLM o BERT su Hugging Face (es. 'Qwen/Qwen2.5-72B-Instruct', 'CNR-ILC/gs-GreBerta')"
+        description="Nome del modello LLM open/cloud (es. 'Qwen/Qwen2.5-72B-Instruct', 'anthropic/claude-opus-4-6', 'openai/gpt-5.4') o BERT ('CNR-ILC/gs-GreBerta')"
     )
-    BACKEND: Literal["auto", "hf_api", "local", "openai_compatible", "neuro_lexical"] = Field(
+    BACKEND: Literal["auto", "hf_api", "local", "openai_compatible", "cloud_api", "neuro_lexical"] = Field(
         default="auto",
-        description="Modalità di esecuzione: 'auto', 'hf_api', 'local' (Transformers GPU), 'openai_compatible' (vLLM/Ollama) o 'neuro_lexical' (BERT + RAG in-process)",
+        description="Modalità di esecuzione: 'auto', 'hf_api', 'local' (Transformers GPU), 'openai_compatible' (vLLM/Ollama), 'cloud_api' (provider frontier) o 'neuro_lexical' (BERT + RAG in-process)",
     )
     TOP_K_PASSAGES: int = Field(
         default=5,
@@ -239,7 +239,7 @@ class FeedbackCreateRequest(BaseModel):
     )
     rag_backend: str | None = Field(
         default=None,
-        description="Backend di esecuzione RAG ('neuro_lexical', 'local', 'openai_compatible', 'hf_api')",
+        description="Backend di esecuzione RAG ('neuro_lexical', 'local', 'openai_compatible', 'hf_api', 'cloud_api')",
     )
     top_k: int | None = Field(
         default=None,

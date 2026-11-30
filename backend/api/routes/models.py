@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
 
 from backend.api.models import Model, ModelsResponse, RAGModelUpdate
 from backend.api.services.model_service import ModelService
-from backend.config.settings import RAG_SUPPORTED_LMS
+from backend.config.settings import get_supported_rag_lms as build_supported_rag_lms
 
 router = APIRouter(prefix="/models", tags=["Models"])
 
@@ -20,17 +20,17 @@ def get_service() -> ModelService:
     summary="Lista dei modelli LLM supportati e verificati per il sistema DSPy RAG",
     responses={
         200: {
-            "description": "Catalogo dei modelli LLM per Hugging Face Router e Ollama locale",
+            "description": "Catalogo dei modelli LLM per Hugging Face Router, Ollama locale ed eventuali provider cloud opt-in",
         }
     },
 )
 async def get_supported_rag_lms():
     """
     Restituisce l'elenco dei modelli LLM verificati e compatibili per il sistema DSPy RAG,
-    inclusi modelli da Hugging Face Inference Providers (Qwen 72B, Llama 3.3/3.1, Gemma 3/4, DeepSeek)
-    e runtime Ollama locali.
+    inclusi modelli da Hugging Face Inference Providers (Qwen 72B, Llama 3.3/3.1, Gemma 3/4, DeepSeek),
+    runtime Ollama locali ed eventuali modelli cloud di frontiera configurati server-side nel `.env`.
     """
-    return JSONResponse(status_code=200, content={"models": RAG_SUPPORTED_LMS})
+    return JSONResponse(status_code=200, content={"models": build_supported_rag_lms()})
 
 
 @router.get(

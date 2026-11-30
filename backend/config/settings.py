@@ -186,6 +186,69 @@ RAG_SUPPORTED_LMS: list[dict[str, Any]] = [
     },
 ]
 
+# Preset opt-in per modelli cloud di frontiera (Anthropic, OpenAI, Google Gemini):
+# restano nascosti all'utente finale (Thin-Client) finché la relativa API key non è configurata nel .env server-side.
+RAG_FRONTIER_ANTHROPIC_MODEL = os.getenv(
+    "RAG_FRONTIER_ANTHROPIC_MODEL", "anthropic/claude-opus-4-6"
+)
+RAG_FRONTIER_OPENAI_MODEL = os.getenv(
+    "RAG_FRONTIER_OPENAI_MODEL", "openai/gpt-5.4"
+)
+RAG_FRONTIER_GEMINI_MODEL = os.getenv(
+    "RAG_FRONTIER_GEMINI_MODEL", "gemini/gemini-2.5-pro"
+)
+
+RAG_FRONTIER_LMS: list[dict[str, Any]] = [
+    {
+        "id": RAG_FRONTIER_ANTHROPIC_MODEL,
+        "name": "Claude Opus 4.6 (Anthropic Frontier)",
+        "category": "Frontier (Anthropic)",
+        "recommended": False,
+        "tier": "frontier",
+        "backend": "cloud_api",
+        "required_env_vars": ("ANTHROPIC_API_KEY",),
+        "description": "Modello di frontiera Anthropic (opt-in server-side via ANTHROPIC_API_KEY) per upper-bound filologico con DSPy RAG",
+    },
+    {
+        "id": RAG_FRONTIER_OPENAI_MODEL,
+        "name": "GPT-5.4 (OpenAI Frontier)",
+        "category": "Frontier (OpenAI)",
+        "recommended": False,
+        "tier": "frontier",
+        "backend": "cloud_api",
+        "required_env_vars": ("OPENAI_API_KEY",),
+        "description": "Modello di frontiera OpenAI (opt-in server-side via OPENAI_API_KEY) per upper-bound filologico con DSPy RAG",
+    },
+    {
+        "id": RAG_FRONTIER_GEMINI_MODEL,
+        "name": "Gemini 2.5 Pro (Google Frontier)",
+        "category": "Frontier (Google)",
+        "recommended": False,
+        "tier": "frontier",
+        "backend": "cloud_api",
+        "required_env_vars": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        "description": "Modello di frontiera Google Gemini (opt-in server-side via GEMINI_API_KEY / GOOGLE_API_KEY) per upper-bound filologico con DSPy RAG",
+    },
+]
+
+
+def get_supported_rag_lms(include_configured_frontier: bool = True) -> list[dict[str, Any]]:
+    """
+    Restituisce il catalogo dei modelli RAG supportati da `gs-api`, includendo i preset
+    di frontiera (`RAG_FRONTIER_LMS`) solo quando almeno una relativa API key server-side
+    è valorizzata nell'ambiente (principio Thin-Client).
+    """
+    catalog: list[dict[str, Any]] = [dict(entry) for entry in RAG_SUPPORTED_LMS]
+    if not include_configured_frontier:
+        return catalog
+
+    for entry in RAG_FRONTIER_LMS:
+        req_vars = entry.get("required_env_vars") or ()
+        if any((os.getenv(var_name) or "").strip() for var_name in req_vars):
+            public_entry = {k: v for k, v in entry.items() if k != "required_env_vars"}
+            catalog.append(public_entry)
+    return catalog
+
 
 def get_ngram_checkpoint_path(
     lm_type: str,
