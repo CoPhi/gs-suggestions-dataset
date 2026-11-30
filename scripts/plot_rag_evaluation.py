@@ -23,6 +23,7 @@ import seaborn as sns
 DEFAULT_PLOT_INPUTS: tuple[str, ...] = (
     "eval/results/rag_test_evaluation.json",
     "eval/results/rag_test_llm_evaluation.json",
+    "eval/results/rag_test_frontier_evaluation.json",
 )
 DEFAULT_RETRIEVAL_INPUT = Path("eval/results/rag_test_retrieval_evaluation.json")
 DEFAULT_PLOT_DIR = Path("eval/results/plots")
@@ -40,9 +41,31 @@ _MODE_LABELS: dict[str, str] = {
 }
 
 
+_FRONTIER_PREFIXES: tuple[str, ...] = ("openai/", "anthropic/", "gemini/", "openrouter/")
+
+
+def _is_frontier_model(checkpoint: str) -> bool:
+    """Restituisce True se il checkpoint appartiene a un provider cloud di frontiera."""
+    low = (checkpoint or "").strip().lower()
+    return low.startswith(_FRONTIER_PREFIXES)
+
+
+def _model_family(checkpoint: str) -> str:
+    """Classifica il modello nella famiglia architetturale per legenda e bande Upper Bound."""
+    if _is_frontier_model(checkpoint):
+        return "Frontier API (Upper Bound)"
+    low = (checkpoint or "").strip().lower()
+    if any(kw in low for kw in ("qwen", "llama", "gemma", "deepseek", "mistral")):
+        return "Open LLM (70B)"
+    return "Local BERT + RAG"
+
+
 def _short_model_name(checkpoint: str) -> str:
-    """Riduce il nome Hugging Face a un'etichetta compatta leggibile nei grafici."""
-    name = checkpoint.split("/")[-1].strip()
+    """Riduce il nome modello (HF o provider/model) a un'etichetta compatta leggibile nei grafici."""
+    cleaned = (checkpoint or "").strip()
+    if cleaned.lower().startswith("openrouter/"):
+        cleaned = cleaned.split("/", 1)[1]
+    name = cleaned.split("/")[-1].strip()
     return name.replace("-Instruct", "")
 
 
@@ -179,8 +202,39 @@ def plot_overall_rag_impact(
     fig, axes = plt.subplots(1, 3, figsize=(14.5, 4.4), sharey=False)
     x = np.arange(len(model_names))
     width = 0.72 / max(1, len(modes))
+    frontier_indices = [idx for idx, m in enumerate(model_names) if _is_frontier_model(m)]
+    has_mixed_frontier = bool(frontier_indices) and len(frontier_indices) < len(model_names)
+
+    # Calcola gli intervalli contigui dei modelli di frontiera per evidenziare la banda Upper Bound
+    frontier_spans: list[tuple[int, int]] = []
+    for f_idx in frontier_indices:
+        if frontier_spans and frontier_spans[-1][1] == f_idx - 1:
+            frontier_spans[-1] = (frontier_spans[-1][0], f_idx)
+        else:
+            frontier_spans.append((f_idx, f_idx))
 
     for ax, (metric_key, title) in zip(axes, metrics):
+        if has_mixed_frontier:
+            for s_idx, (start_i, end_i) in enumerate(frontier_spans):
+                ax.axvspan(
+                    start_i - 0.45,
+                    end_i + 0.45,
+                    color="#fff8e1",
+                    alpha=0.9,
+                    zorder=0,
+                )
+                if s_idx == 0 and ax is axes[0]:
+                    ax.text(
+                        (start_i + end_i) / 2.0,
+                        97.5,
+                        "Frontier Upper Bound",
+                        ha="center",
+                        va="top",
+                        fontsize=7.5,
+                        fontweight="bold",
+                        color="#92400e",
+                    )
+
         for idx, mode_key in enumerate(modes):
             vals = [
                 float(
@@ -200,8 +254,29 @@ def plot_overall_rag_impact(
                 label=_MODE_LABELS.get(mode_key, mode_key),
                 edgecolor="white",
                 linewidth=0.6,
+                zorder=2,
             )
             _annotate_bars(ax, bars)
+
+        if has_mixed_frontier and "with_rag" in modes:
+            frontier_best = max(
+                float(
+                    (models_map[model_names[fi]].get("modes") or {})
+                    .get("with_rag", {})
+                    .get("overall", {})
+                    .get(metric_key, 0.0)
+                )
+                for fi in frontier_indices
+            )
+            if frontier_best > 0:
+                ax.axhline(
+                    frontier_best,
+                    linestyle=":",
+                    linewidth=1.1,
+                    color="#b45309",
+                    alpha=0.85,
+                    zorder=1,
+                )
 
         ax.set_title(title)
         ax.set_xticks(x)
@@ -716,6 +791,203 @@ def plot_attribution_and_helped_hurt(
     return _save_figure(fig, out_dir, "fig7_attribution_and_helped_hurt", formats=formats, dpi=dpi)
 
 
+def plot_cost_latency_tradeoff(
+    merged: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """
+    Figura 8: Trade-off Accuratezza (With-RAG) vs Latenza Media (ms) e Costo per 100 Casi (USD),
+    evidenziando le famiglie architetturali e la frontiera di Pareto.
+    """
+    models_map = merged.get("models") or {}
+    if not models_map:
+        return []
+
+    points: list[dict[str, Any]] = []
+    for ckpt, res in models_map.items():
+        modes = res.get("modes") or {}
+        overall = (modes.get("with_rag") or next(iter(modes.values()), {})).get("overall") or {}
+        if not overall:
+            continue
+        lat = float(overall.get("mean_latency_ms", 0.0) or 0.0)
+        cost_100 = float(overall.get("cost_per_100_cases_usd", 0.0) or 0.0)
+        if cost_100 <= 0.0:
+            tot_cost = float(overall.get("total_cost_usd", 0.0) or 0.0)
+            n_comp = float(overall.get("num_completed", 0.0) or 0.0)
+            if tot_cost > 0.0 and n_comp > 0.0:
+                cost_100 = (tot_cost / n_comp) * 100.0
+        points.append(
+            {
+                "checkpoint": ckpt,
+                "short": _short_model_name(ckpt),
+                "family": _model_family(ckpt),
+                "top1": float(overall.get("top1", 0.0) or 0.0),
+                "top5": float(overall.get("top5", 0.0) or 0.0),
+                "latency_ms": lat,
+                "cost_per_100_usd": cost_100,
+            }
+        )
+
+    if not points:
+        return []
+    if all(p["latency_ms"] <= 0.0 for p in points) and all(p["cost_per_100_usd"] <= 0.0 for p in points):
+        return []
+
+    family_styles: dict[str, tuple[str, str]] = {
+        "Local BERT + RAG": ("#1f77b4", "o"),
+        "Open LLM (70B)": ("#2ca02c", "s"),
+        "Frontier API (Upper Bound)": ("#d97706", "D"),
+    }
+
+    has_costs = any(p["cost_per_100_usd"] > 0.0 for p in points)
+    fig, axes = plt.subplots(1, 2, figsize=(13.8, 4.8))
+
+    def _compute_pareto_front(pts: list[dict[str, Any]], x_key: str, y_key: str) -> list[dict[str, Any]]:
+        ordered = sorted(pts, key=lambda item: (item[x_key], -item[y_key]))
+        front: list[dict[str, Any]] = []
+        best_y = -1.0
+        for item in ordered:
+            if item[y_key] > best_y:
+                front.append(item)
+                best_y = item[y_key]
+        return front
+
+    # Pannello A: Top-1 vs Latenza Media (ms)
+    ax0 = axes[0]
+    lat_points = [p for p in points if p["latency_ms"] > 0.0] or points
+    for fam, (col, marker) in family_styles.items():
+        sub = [p for p in lat_points if p["family"] == fam]
+        if not sub:
+            continue
+        ax0.scatter(
+            [p["latency_ms"] for p in sub],
+            [p["top1"] for p in sub],
+            color=col,
+            marker=marker,
+            s=80,
+            edgecolor="white",
+            linewidth=0.8,
+            label=fam,
+            zorder=3,
+        )
+    for p in lat_points:
+        ax0.annotate(
+            p["short"],
+            xy=(p["latency_ms"], p["top1"]),
+            xytext=(5, 4),
+            textcoords="offset points",
+            fontsize=8.0,
+        )
+    pareto_lat = _compute_pareto_front(lat_points, "latency_ms", "top1")
+    if len(pareto_lat) >= 2:
+        ax0.plot(
+            [p["latency_ms"] for p in pareto_lat],
+            [p["top1"] for p in pareto_lat],
+            linestyle="--",
+            color="#374151",
+            linewidth=1.1,
+            alpha=0.75,
+            label="Pareto Frontier",
+            zorder=2,
+        )
+    pos_lats = [p["latency_ms"] for p in lat_points if p["latency_ms"] > 0.0]
+    if pos_lats and (max(pos_lats) / max(1e-6, min(pos_lats))) > 5.0:
+        ax0.set_xscale("log")
+    ax0.set_title("Accuracy vs Mean Latency (With-RAG)")
+    ax0.set_xlabel("Mean Latency per Case (ms)")
+    ax0.set_ylabel("Top-1 Strict EM (%)")
+    ax0.set_ylim(0, max(100.0, max((p["top1"] for p in lat_points), default=50.0) * 1.15))
+    ax0.legend(frameon=False, fontsize=8.0, loc="lower right")
+
+    # Pannello B: Top-1 vs Costo per 100 Casi (USD), oppure Top-5 vs Latenza se tutti i costi sono 0
+    ax1 = axes[1]
+    if has_costs:
+        for fam, (col, marker) in family_styles.items():
+            sub = [p for p in points if p["family"] == fam]
+            if not sub:
+                continue
+            ax1.scatter(
+                [p["cost_per_100_usd"] for p in sub],
+                [p["top1"] for p in sub],
+                color=col,
+                marker=marker,
+                s=80,
+                edgecolor="white",
+                linewidth=0.8,
+                label=fam,
+                zorder=3,
+            )
+        for p in points:
+            ax1.annotate(
+                f"{p['short']} (${p['cost_per_100_usd']:.2f})",
+                xy=(p["cost_per_100_usd"], p["top1"]),
+                xytext=(5, 4),
+                textcoords="offset points",
+                fontsize=7.8,
+            )
+        pareto_cost = _compute_pareto_front(points, "cost_per_100_usd", "top1")
+        if len(pareto_cost) >= 2:
+            ax1.plot(
+                [p["cost_per_100_usd"] for p in pareto_cost],
+                [p["top1"] for p in pareto_cost],
+                linestyle="--",
+                color="#374151",
+                linewidth=1.1,
+                alpha=0.75,
+                label="Pareto Frontier",
+                zorder=2,
+            )
+        max_cost = max((p["cost_per_100_usd"] for p in points), default=1.0)
+        ax1.set_xlim(-max(0.05, max_cost * 0.08), max(0.2, max_cost * 1.28))
+        ax1.set_title("Accuracy vs API Cost (With-RAG)")
+        ax1.set_xlabel("Estimated Cost per 100 Cases (USD)")
+        ax1.set_ylabel("Top-1 Strict EM (%)")
+        ax1.set_ylim(0, max(100.0, max((p["top1"] for p in points), default=50.0) * 1.15))
+        ax1.legend(frameon=False, fontsize=8.0, loc="lower right")
+    else:
+        for fam, (col, marker) in family_styles.items():
+            sub = [p for p in lat_points if p["family"] == fam]
+            if not sub:
+                continue
+            ax1.scatter(
+                [p["latency_ms"] for p in sub],
+                [p["top5"] for p in sub],
+                color=col,
+                marker=marker,
+                s=80,
+                edgecolor="white",
+                linewidth=0.8,
+                label=fam,
+                zorder=3,
+            )
+        for p in lat_points:
+            ax1.annotate(
+                p["short"],
+                xy=(p["latency_ms"], p["top5"]),
+                xytext=(5, 4),
+                textcoords="offset points",
+                fontsize=8.0,
+            )
+        if pos_lats and (max(pos_lats) / max(1e-6, min(pos_lats))) > 5.0:
+            ax1.set_xscale("log")
+        ax1.set_title("Top-5 Accuracy vs Mean Latency (With-RAG)")
+        ax1.set_xlabel("Mean Latency per Case (ms)")
+        ax1.set_ylabel("Top-5 Strict EM (%)")
+        ax1.set_ylim(0, max(100.0, max((p["top5"] for p in lat_points), default=50.0) * 1.15))
+        ax1.legend(frameon=False, fontsize=8.0, loc="lower right")
+
+    fig.suptitle(
+        "Accuracy–Efficiency Trade-Off: Local Models vs Frontier Upper Bound",
+        y=1.03,
+        fontsize=12.5,
+        fontweight="bold",
+    )
+    fig.tight_layout()
+    return _save_figure(fig, out_dir, "fig8_cost_latency_tradeoff", formats=formats, dpi=dpi)
+
+
 def generate_all_rag_plots(
     input_paths: Sequence[str | Path] = DEFAULT_PLOT_INPUTS,
     output_dir: str | Path = DEFAULT_PLOT_DIR,
@@ -742,6 +1014,7 @@ def generate_all_rag_plots(
             generated.extend(plot_retrieval_ablation(ret_payload, out_dir, formats=formats, dpi=dpi))
 
     generated.extend(plot_attribution_and_helped_hurt(merged, out_dir, formats=formats, dpi=dpi))
+    generated.extend(plot_cost_latency_tradeoff(merged, out_dir, formats=formats, dpi=dpi))
     return generated
 
 

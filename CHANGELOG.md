@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Integrazione Modelli Cloud di Frontiera come Upper Bound nel Framework DSPy RAG (`models/rag/`, `backend/`, `scripts/plot_rag_evaluation.py`, `Makefile`, `tests/test_frontier_dspy_rag.py`)**:
+  - Esteso [`lm.py`](./models/rag/lm.py) con `CLOUD_API_PROVIDER_ENV_VARS`, `parse_cloud_provider`, `is_cloud_frontier_model`, `resolve_cloud_api_key`, `is_openai_reasoning_model_name`, `resolve_cloud_lm_kwargs` e supporto `backend="cloud_api"` (più routing automatico su `backend="auto"`) per `openai/`, `anthropic/`, `gemini/` e `openrouter/` tramite `.env` (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENROUTER_API_KEY`), con sanitizzazione automatica di `temperature`/`max_tokens` per modelli reasoning OpenAI/Anthropic e supporto `--reasoning-effort`.
+  - Aggiunto in [`inference.py`](./models/rag/inference.py) il collector thread-safe `_InvocationUsageCollector` (token input/output/totali, cache hit e stima costo USD tramite `litellm.cost_per_token`) esposto in `details["usage"]` e da CLI (`--backend cloud_api`, `--reasoning-effort`, `--max-tokens`).
+  - Esteso [`evaluation.py`](./models/rag/evaluation.py) con salvataggio per-caso di token/costi nei checkpoint JSONL, metriche aggregate di spesa (`total_cost_usd`, `cost_per_100_cases_usd`, `cache_hit_rate`), sezione `## 8. Efficienza, Token e Costi API` nel report Markdown, colonne CSV dedicate e flag `--limit` e `--max-cost-usd` (`_RunBudgetTracker` con finestra scorrevole thread-safe e resume incrementale).
+  - Introdotti in [`settings.py`](./backend/config/settings.py), [`models.py`](./backend/api/models.py) e [`routes/models.py`](./backend/api/routes/models.py) i preset opt-in `RAG_FRONTIER_LMS` e `get_supported_rag_lms()`, esposti da `GET /models/rag/supported-lms` solo quando la relativa API key server-side è presente nel `.env` (principio Thin-Client).
+  - Aggiornato [`plot_rag_evaluation.py`](./scripts/plot_rag_evaluation.py) con banda visiva e soglia *Frontier Upper Bound* in `fig1_overall_rag_impact` e nuova figura `fig8_cost_latency_tradeoff.{png,svg}` con frontiera di Pareto su accuratezza vs latenza/costo; aggiunti i target `rag-eval-dataset-frontier` e `rag-recompute-dataset-frontier` nel [`Makefile`](./Makefile) e la suite offline [`test_frontier_dspy_rag.py`](./tests/test_frontier_dspy_rag.py).
+
+### Changed
+- **Osservabilità Endpoint Cloud & Circuit-Breaker HF Isolato (`models/rag/llm_logging.py`, `models/rag/inference.py`, `models/rag/optimizer.py`)**:
+  - Aggiunti in [`llm_logging.py`](./models/rag/llm_logging.py) gli endpoint di riferimento per provider cloud, isolato il circuit-breaker `mark_hf_api_unavailable()` alle sole chiamate `huggingface/` e aggiunti `--backend cloud_api`, `--reasoning-effort` e `--max-tokens` in [`optimizer.py`](./models/rag/optimizer.py).
+
 ## [0.11.0] - 2026-11-27
 
 ### Added
