@@ -109,6 +109,10 @@ def get_or_load_ithaca(checkpoint: str) -> tuple:
             _ITHACA_LAST_USED[resolved] = time.monotonic()
             return _LOADED_MODELS[resolved]
 
+        # Evita che JAX preallochi il 75% della VRAM impedendo la coesistenza in-process con PyTorch (GreBerta)
+        os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+        os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.40")
+
         import jax
         import jax.numpy as jnp
         from models.ithaca.finetuning.checkpoint import load_ithaca_checkpoint
@@ -820,4 +824,248 @@ def get_ithaca_contextual_embeddings(
         pooled_tensors.append(torch.from_numpy(span_vec))
 
     return pooled_tensors
+
+
+def score_candidates_ithaca_pll(
+    context_with_gap: str,
+    candidates: list[str],
+    checkpoint: str = "CNR-ILC/gs-ithaca-tlg",
+    max_candidates: int = 16,
+    max_masked_chars_per_cand: int = 4,
+    params_override: Any | None = None,
+    alphabet_override: Any | None = None,
+    config_override: dict | None = None,
+    forward_fn_override: Any | None = None,
+) -> dict[str, float]:
+    """
+    Valuta l'accordo morfo-sintattico contestuale dei candidati multi-parola tramite
+    Pseudo-Log-Likelihood (PLL) character-level sulla `forward_fn` JAX di Ithaca
+    in micro-batch a forma fissa (`GS_ITHACA_MICRO_BATCH`) per evitare ricompilazioni JIT.
+    Restituisce una mappa `{candidato: score_normalizzato_0_1}` (oppure `{}` se non applicabile).
+    """
+    selected = [c for c in candidates if c and isinstance(c, str)][:max_candidates]
+    if not selected:
+        return {}
+
+    match = re.search(r"\[(\.+|\-+)\]", context_with_gap or "")
+    if not match:
+        match = re.search(r"(\-{1,})", context_with_gap or "")
+    if not match:
+        return {}
+
+    try:
+        if (
+            params_override is not None
+            and alphabet_override is not None
+            and config_override is not None
+            and forward_fn_override is not None
+        ):
+            params = params_override
+            alphabet = alphabet_override
+            config = config_override
+            forward_fn = forward_fn_override
+        else:
+            _, loaded_params, loaded_alphabet, loaded_config, loaded_forward_fn = get_or_load_ithaca(checkpoint)
+            params = params_override if params_override is not None else loaded_params
+            alphabet = alphabet_override if alphabet_override is not None else loaded_alphabet
+            config = config_override if config_override is not None else loaded_config
+            forward_fn = forward_fn_override if forward_fn_override is not None else loaded_forward_fn
+    except Exception:
+        return {}
+
+    max_len = int(config.get("max_len", 768))
+    unk_char = str(getattr(alphabet, "unk", "^"))
+    missing_char = str(getattr(alphabet, "missing", "-"))
+    sos_char = str(getattr(alphabet, "sos", "<"))
+    pad_char = str(getattr(alphabet, "pad", " "))
+
+    char2idx = getattr(alphabet, "char2idx", None) or {
+        c: i for i, c in enumerate(alphabet.idx2char)
+    }
+    word2idx = getattr(alphabet, "word2idx", None) or {
+        w: i for i, w in enumerate(alphabet.idx2word)
+    }
+    pad_char_id = char2idx.get(pad_char, 0)
+    unk_char_id = char2idx.get(unk_char, 1)
+    unk_word_id = word2idx.get(unk_char, 1)
+    mask_char_id = char2idx.get(missing_char, 4)
+
+    prefix = context_with_gap[: match.start()]
+    suffix = context_with_gap[match.end() :]
+
+    def _clean_secondary(s: str) -> str:
+        s = re.sub(r"<[^>]+>", unk_char, s)
+        s = re.sub(r"\[(\.+|\-+)\]", lambda m: unk_char * len(m.group(1)), s)
+        s = re.sub(r"(?<!\.)\.{2,}(?!\.)", lambda m: unk_char * len(m.group(0)), s)
+        s = re.sub(r"\-+", lambda m: unk_char * len(m.group(0)), s)
+        return s
+
+    prefix_norm = normalize_greek(
+        _clean_secondary(prefix), case_folding="lower", strip_diacritics_flag=True
+    )
+    suffix_norm = normalize_greek(
+        _clean_secondary(suffix), case_folding="lower", strip_diacritics_flag=True
+    )
+
+    norm_cands: list[tuple[str, str]] = []
+    for cand in selected:
+        c_norm = normalize_greek(cand, case_folding="lower", strip_diacritics_flag=True)
+        c_norm = _normalize_contextual_sigma(c_norm, next_char_after_gap=suffix_norm[:1])
+        if c_norm:
+            norm_cands.append((cand, c_norm))
+    if not norm_cands:
+        return {}
+
+    # Individua fino a `max_masked_chars_per_cand` posizioni informative (privilegiando i caratteri
+    # in cui i candidati differiscono tra loro e le lettere di bordo parola).
+    min_cand_len = min(len(cn) for _, cn in norm_cands)
+    diff_positions = [
+        pos for pos in range(min_cand_len) if len({cn[pos] for _, cn in norm_cands}) > 1
+    ]
+
+    max_batch_rows = 32
+    use_joint_only = len(norm_cands) * max(1, min(max_masked_chars_per_cand, 4)) > max_batch_rows
+
+    batch_char_rows: list[np.ndarray] = []
+    batch_word_rows: list[np.ndarray] = []
+    batch_meta: list[tuple[str, list[tuple[int, int]]]] = []
+
+    for raw_cand, cand_norm in norm_cands:
+        full_clean = prefix_norm + cand_norm + suffix_norm
+        span_start_raw = len(prefix_norm)
+        span_end_raw = span_start_raw + len(cand_norm)
+
+        # Centra la finestra se il frammento eccede `max_len - 1` (riserva 1 slot per SOS)
+        max_body = max(16, max_len - 1)
+        if len(full_clean) > max_body:
+            center = (span_start_raw + span_end_raw) // 2
+            w_start = max(0, center - (max_body // 2))
+            w_end = w_start + max_body
+            if w_end > len(full_clean):
+                w_end = len(full_clean)
+                w_start = max(0, w_end - max_body)
+            body_slice = full_clean[w_start:w_end]
+            s_start = 1 + max(0, span_start_raw - w_start)
+            s_end = 1 + min(len(body_slice), span_end_raw - w_start)
+        else:
+            body_slice = full_clean
+            s_start = 1 + span_start_raw
+            s_end = 1 + span_end_raw
+
+        text_with_sos = sos_char + body_slice
+        text_padded = (text_with_sos + pad_char * max(0, max_len - len(text_with_sos)))[:max_len]
+
+        base_char_row = np.full(max_len, pad_char_id, dtype=np.int32)
+        for i, ch in enumerate(text_padded):
+            base_char_row[i] = char2idx.get(ch, unk_char_id)
+
+        cand_positions = [p for p in range(s_start, min(s_end, max_len))]
+        if not cand_positions:
+            continue
+
+        # Seleziona le posizioni da mascherare dentro lo span del candidato
+        rel_diff = [s_start + dp for dp in diff_positions if s_start <= s_start + dp < s_end]
+        chosen_positions: list[int] = []
+        for p in rel_diff:
+            if p not in chosen_positions and len(chosen_positions) < max_masked_chars_per_cand:
+                chosen_positions.append(p)
+        if len(chosen_positions) < max_masked_chars_per_cand:
+            # Completa con posizioni equispaziate sullo span (privilegiando le lettere non spazio)
+            letter_pos = [p for p in cand_positions if text_padded[p] != " "] or cand_positions
+            step = max(1, len(letter_pos) // max(1, max_masked_chars_per_cand))
+            for p in letter_pos[::step]:
+                if p not in chosen_positions and len(chosen_positions) < max_masked_chars_per_cand:
+                    chosen_positions.append(p)
+        if not chosen_positions:
+            chosen_positions = cand_positions[:max_masked_chars_per_cand]
+
+        def _build_word_row(masked_text_str: str) -> np.ndarray:
+            w_row = np.full(max_len, unk_word_id, dtype=np.int32)
+            for m in re.finditer(r"\w+", masked_text_str):
+                w_str = m.group()
+                if w_str in word2idx:
+                    w_row[m.start() : m.end()] = word2idx[w_str]
+            return w_row
+
+        if use_joint_only:
+            if len(batch_char_rows) >= max_batch_rows:
+                break
+            c_row = base_char_row.copy()
+            text_list = list(text_padded)
+            pairs: list[tuple[int, int]] = []
+            for pos in chosen_positions:
+                pairs.append((pos, int(c_row[pos])))
+                c_row[pos] = mask_char_id
+                text_list[pos] = missing_char
+            batch_char_rows.append(c_row)
+            batch_word_rows.append(_build_word_row("".join(text_list)))
+            batch_meta.append((raw_cand, pairs))
+        else:
+            for pos in chosen_positions:
+                if len(batch_char_rows) >= max_batch_rows:
+                    break
+                c_row = base_char_row.copy()
+                true_id = int(c_row[pos])
+                c_row[pos] = mask_char_id
+                text_list = list(text_padded)
+                text_list[pos] = missing_char
+                batch_char_rows.append(c_row)
+                batch_word_rows.append(_build_word_row("".join(text_list)))
+                batch_meta.append((raw_cand, [(pos, true_id)]))
+
+    if not batch_char_rows:
+        return {}
+
+    try:
+        char_mat = np.stack(batch_char_rows, axis=0)
+        word_mat = np.stack(batch_word_rows, axis=0)
+        total_rows = char_mat.shape[0]
+        mb = int(GS_ITHACA_MICRO_BATCH) if (forward_fn_override is None and GS_ITHACA_MICRO_BATCH > 0) else total_rows
+
+        if forward_fn_override is None:
+            import jax.numpy as jnp
+
+            chunk_logs: list[np.ndarray] = []
+            for start_i in range(0, total_rows, mb):
+                c_chunk = char_mat[start_i : start_i + mb]
+                w_chunk = word_mat[start_i : start_i + mb]
+                actual_len = c_chunk.shape[0]
+                if actual_len < mb:
+                    pad_reps = mb - actual_len
+                    c_chunk = np.concatenate([c_chunk, np.repeat(c_chunk[-1:], pad_reps, axis=0)], axis=0)
+                    w_chunk = np.concatenate([w_chunk, np.repeat(w_chunk[-1:], pad_reps, axis=0)], axis=0)
+                out_chunk = np.asarray(forward_fn(params, jnp.array(c_chunk), jnp.array(w_chunk)))
+                chunk_logs.append(out_chunk[:actual_len])
+            log_probs = np.concatenate(chunk_logs, axis=0)
+        else:
+            log_probs = np.asarray(forward_fn(params, char_mat, word_mat))
+
+        raw_pll_sums: dict[str, float] = {}
+        raw_pll_counts: dict[str, int] = {}
+        for row_idx, (raw_cand, pairs) in enumerate(batch_meta):
+            for pos, true_id in pairs:
+                lp = float(log_probs[row_idx, pos, true_id])
+                if np.isfinite(lp):
+                    raw_pll_sums[raw_cand] = raw_pll_sums.get(raw_cand, 0.0) + lp
+                    raw_pll_counts[raw_cand] = raw_pll_counts.get(raw_cand, 0) + 1
+    except Exception:
+        return {}
+
+    mean_pll = {
+        c: raw_pll_sums[c] / max(1, raw_pll_counts[c])
+        for c in raw_pll_sums
+        if raw_pll_counts.get(c, 0) > 0
+    }
+    if not mean_pll:
+        return {}
+
+    vals = list(mean_pll.values())
+    min_v = min(vals)
+    max_v = max(vals)
+    if max_v - min_v > 1e-6:
+        return {c: float((v - min_v) / (max_v - min_v)) for c, v in mean_pll.items()}
+    return {
+        c: float(1.0 / (1.0 + np.exp(-max(-8.0, min(8.0, (v + 4.0) * 0.5)))))
+        for c, v in mean_pll.items()
+    }
 

@@ -191,6 +191,30 @@ def is_bert_checkpoint(checkpoint: str) -> bool:
     )
 
 
+def is_ithaca_checkpoint(checkpoint: str) -> bool:
+    """
+    Verifica se il checkpoint identifica un modello BigBird character-level Ithaca
+    (es. `'CNR-ILC/gs-ithaca-tlg'` o percorso locale `checkpoint_tlg.pkl`).
+    """
+    clean = (checkpoint or "").strip().lower()
+    if not clean or clean.startswith(("openai/", "anthropic/", "gemini/", "openrouter/")):
+        return False
+    for prefix in ("huggingface/", "local/"):
+        if clean.startswith(prefix):
+            clean = clean[len(prefix) :]
+    if any(
+        llm_kw in clean
+        for llm_kw in ("qwen", "llama", "gemma", "deepseek", "mistral", "claude", "gpt-", "gemini")
+    ):
+        return False
+    return "ithaca" in clean
+
+
+def is_local_neuro_lexical_checkpoint(checkpoint: str) -> bool:
+    """Restituisce True se il checkpoint esegue la pipeline neuro-lessicale locale (BERT o Ithaca)."""
+    return is_bert_checkpoint(checkpoint) or is_ithaca_checkpoint(checkpoint)
+
+
 class _CaseUsageTracker(UsageTracker):
     """
     Tracker isolato per singola invocazione di `fill_mask_rag`, capace di distinguere
@@ -815,7 +839,8 @@ def _build_neuro_lexical_rag_prediction(
         if len(attested_forms_info) < 3:
             attested_forms_info.append(f"**{recon_span}** (supplemento **{san}**, {doc_freq} occorrenze nel corpus)")
 
-    # 3. Completamento contestuale tramite HCB Beam Search con il modello MLM greco
+    # 3. Completamento contestuale tramite HCB Beam Search (BERT MLM o Ithaca BigBird)
+    use_ithaca = is_ithaca_checkpoint(embedder_checkpoint)
     bert_short_name = (
         embedder_checkpoint.split("/")[-1]
         if "/" in embedder_checkpoint
@@ -823,16 +848,30 @@ def _build_neuro_lexical_rag_prediction(
     )
     fallback_candidates: list[GreekCandidate] = []
     try:
-        mlm_model, mlm_tokenizer = _get_cached_mlm(embedder_checkpoint)
-        mlm_raw = fill_mask(
-            text=context_with_gap,
-            model=mlm_model,
-            tokenizer=mlm_tokenizer,
-            checkpoint=embedder_checkpoint,
-            n_chars=(min_chars, max_chars),
-            K=max(num_candidates * 2, 15),
-            normalize_probs=False,
-        )
+        if use_ithaca:
+            # Import lazy per evitare il caricamento del runtime JAX quando si usano solo modelli BERT/LLM
+            from models.ithaca.inference.predict import (
+                fill_mask_ithaca,
+                score_candidates_ithaca_pll,
+            )
+
+            mlm_raw = fill_mask_ithaca(
+                text=context_with_gap,
+                checkpoint=embedder_checkpoint,
+                K=max(num_candidates * 2, 15),
+            )
+            mlm_model, mlm_tokenizer = None, None
+        else:
+            mlm_model, mlm_tokenizer = _get_cached_mlm(embedder_checkpoint)
+            mlm_raw = fill_mask(
+                text=context_with_gap,
+                model=mlm_model,
+                tokenizer=mlm_tokenizer,
+                checkpoint=embedder_checkpoint,
+                n_chars=(min_chars, max_chars),
+                K=max(num_candidates * 2, 15),
+                normalize_probs=False,
+            )
         norm_to_cand_key: dict[str, str] = {
             _compact_supplement_key(_normalize_supplement_key(k, case_folding="fold", strip_diacritics_flag=True)): k
             for k in cand_scores
@@ -859,7 +898,7 @@ def _build_neuro_lexical_rag_prediction(
                 compact_san = _compact_supplement_key(norm_san)
                 existing_key = san if san in cand_scores else norm_to_cand_key.get(compact_san)
                 if existing_key is not None:
-                    # La conferma contestuale di BERT promuove il candidato fuori dal gruppo index-only
+                    # La conferma contestuale del modello locale promuove il candidato fuori dal gruppo index-only
                     index_only_norms.discard(compact_san)
                     cand_scores[existing_key] = min(
                         0.96, max(cand_scores[existing_key], mlm_conf) + 0.08
@@ -881,22 +920,29 @@ def _build_neuro_lexical_rag_prediction(
                 fb_rank += 1
                 fallback_candidates.append(GreekCandidate(supplement=san, confidence=fb_conf))
 
-        # 3b. Rescoring contestuale BERT (Masked PLL) sui candidati multi-parola per valutare
-        # l'accordo morfo-sintattico col contesto senza alterare la decodifica single-word HCB.
+        # 3b. Rescoring contestuale (Masked PLL) sui candidati multi-parola per valutare
+        # l'accordo morfo-sintattico col contesto senza alterare la decodifica HCB.
         multi_word_cands = [
             c for c, _sc in sorted(cand_scores.items(), key=lambda item: item[1], reverse=True)
             if " " in c
         ][:16]
         if multi_word_cands:
-            pll_scores = _score_candidates_with_mlm_pll(
-                context_with_gap=context_with_gap,
-                candidates=multi_word_cands,
-                mlm_model=mlm_model,
-                mlm_tokenizer=mlm_tokenizer,
-                word_prefix=word_prefix,
-                word_suffix=word_suffix,
-                checkpoint=embedder_checkpoint,
-            )
+            if use_ithaca:
+                pll_scores = score_candidates_ithaca_pll(
+                    context_with_gap=context_with_gap,
+                    candidates=multi_word_cands,
+                    checkpoint=embedder_checkpoint,
+                )
+            else:
+                pll_scores = _score_candidates_with_mlm_pll(
+                    context_with_gap=context_with_gap,
+                    candidates=multi_word_cands,
+                    mlm_model=mlm_model,
+                    mlm_tokenizer=mlm_tokenizer,
+                    word_prefix=word_prefix,
+                    word_suffix=word_suffix,
+                    checkpoint=embedder_checkpoint,
+                )
             for mw_cand, pll_norm in pll_scores.items():
                 if mw_cand not in cand_scores:
                     continue
@@ -957,10 +1003,15 @@ def _build_neuro_lexical_rag_prediction(
         if valid_candidates
         else "nessun candidato di lunghezza esatta"
     )
+    engine_desc = (
+        f"Retrieval Ibrido BM25+GreBerta + {bert_short_name} (Ithaca HCB)"
+        if use_ithaca
+        else f"Retrieval Ibrido BM25+{bert_short_name} + HCB Beam Search"
+    )
     reasoning = (
         f"{morph_desc}{attestation_desc} "
         f"Sintesi filologica eseguita in modalità neuro-lessicale locale "
-        f"(Retrieval Ibrido BM25+{bert_short_name} + HCB Beam Search{f' per fallback automatico da {fallback_reason}' if fallback_reason else ''}): "
+        f"({engine_desc}{f' per fallback automatico da {fallback_reason}' if fallback_reason else ''}): "
         f"supplementi prioritari {top_supp_preview}."
     )
 
@@ -1063,12 +1114,12 @@ def fill_mask_rag(
         except Exception:
             active_retriever = None
 
-    # Se il modello selezionato a priori è un checkpoint BERT (o il backend è 'neuro_lexical')
+    # Se il modello selezionato a priori è un checkpoint locale BERT o Ithaca (o il backend è 'neuro_lexical')
     # e non è stato iniettato un LM mock esplicito, esegue direttamente la pipeline
-    # neuro-lessicale locale (Retrieval Ibrido BM25+GreBerta + HCB Beam Search con il modello BERT scelto)
+    # neuro-lessicale locale (Retrieval Ibrido BM25+GreBerta + HCB Beam Search con il modello scelto)
     # senza tentare la connessione a provider LLM esterni.
     is_explicit_neuro_lexical = (lm is None) and (
-        backend == "neuro_lexical" or is_bert_checkpoint(checkpoint)
+        backend == "neuro_lexical" or is_local_neuro_lexical_checkpoint(checkpoint)
     )
     trace_recorder: ConversationTraceRecorder | None = None
     usage_collector = _InvocationUsageCollector()
@@ -1079,7 +1130,7 @@ def fill_mask_rag(
 
     if is_explicit_neuro_lexical:
         target_mlm_ckpt = (
-            checkpoint if is_bert_checkpoint(checkpoint) else embedder_checkpoint
+            checkpoint if is_local_neuro_lexical_checkpoint(checkpoint) else embedder_checkpoint
         )
         effective_backend = "neuro_lexical"
         effective_model = target_mlm_ckpt
