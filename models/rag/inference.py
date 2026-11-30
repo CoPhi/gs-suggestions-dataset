@@ -10,13 +10,18 @@ e dei passi paralleli recuperati.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
 import re
+import threading
 import time
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Iterator, Literal, Sequence
 
 import dspy
+from dspy.utils.callback import BaseCallback
+from dspy.utils.usage_tracker import UsageTracker
+import torch
 
 from backend.config.settings import (
     RAG_DEFAULT_BACKEND,
@@ -25,12 +30,15 @@ from backend.config.settings import (
     RAG_INDEX_DIR,
     RAG_TOP_K_PASSAGES,
 )
+from backend.core import UNK_TOKEN
 from backend.core.model_cache import shared_bert_cache
 from backend.core.preprocess import (
     normalize_greek,
+    process_editorial_marks,
     remove_punctuation,
     strip_diacritics,
 )
+from models.bert.finetuning import get_model_config
 from models.bert.inference.predict import fill_mask
 from models.bert.inference.vocab import (
     check_tlg_attestation,
@@ -161,12 +169,14 @@ def is_bert_checkpoint(checkpoint: str) -> bool:
     'pranaydeeps/Ancient-Greek-BERT'), distinguendolo dagli LLM causali/instruct.
     """
     clean = (checkpoint or "").strip().lower()
+    if clean.startswith(("openai/", "anthropic/", "gemini/", "openrouter/")):
+        return False
     for prefix in ("huggingface/", "local/"):
         if clean.startswith(prefix):
             clean = clean[len(prefix) :]
     if any(
         llm_kw in clean
-        for llm_kw in ("qwen", "llama", "gemma", "deepseek", "mistral", "ithaca")
+        for llm_kw in ("qwen", "llama", "gemma", "deepseek", "mistral", "ithaca", "claude", "gpt-", "gemini")
     ):
         return False
     return any(
@@ -181,12 +191,441 @@ def is_bert_checkpoint(checkpoint: str) -> bool:
     )
 
 
+class _CaseUsageTracker(UsageTracker):
+    """
+    Tracker isolato per singola invocazione di `fill_mask_rag`, capace di distinguere
+    le chiamate effettive (`add_usage`) dai cache hit di DSPy e di propagare al parent tracker.
+    """
+
+    def __init__(self, parent_tracker: UsageTracker | None = None) -> None:
+        super().__init__()
+        self._parent_tracker = parent_tracker
+        self.live_calls: int = 0
+        self.last_usage: dict[str, Any] | None = None
+
+    def add_usage(self, lm: str, usage_entry: dict[str, Any]) -> None:
+        self.live_calls += 1
+        self.last_usage = self._flatten_usage_entry(usage_entry or {})
+        super().add_usage(lm, usage_entry)
+        if self._parent_tracker is not None:
+            try:
+                self._parent_tracker.add_usage(lm, usage_entry)
+            except Exception:
+                pass
+
+
+class _InvocationUsageCollector(BaseCallback):
+    """
+    Callback leggero thread-safe che raccoglie token (input/output/total) e costo USD
+    per tutte le chiamate LLM eseguite all'interno di una singola invocazione `fill_mask_rag`.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: dict[str, dict[str, Any]] = {}
+        self.input_tokens: int = 0
+        self.output_tokens: int = 0
+        self.total_tokens: int = 0
+        self.cost_usd: float = 0.0
+        self.lm_calls: int = 0
+        self.cache_hits: int = 0
+        self._active_tracker: _CaseUsageTracker | None = None
+
+    def on_lm_start(self, call_id: str, instance: Any, inputs: dict[str, Any]) -> None:
+        history = getattr(instance, "history", None)
+        start_hist_len = len(history) if isinstance(history, list) else 0
+        tracker = self._active_tracker
+        start_live_calls = tracker.live_calls if tracker is not None else None
+        model_name = getattr(instance, "model", None) or getattr(instance, "model_id", None) or "unknown"
+        with self._lock:
+            self._pending[call_id] = {
+                "instance": instance,
+                "model": str(model_name),
+                "start_hist_len": start_hist_len,
+                "start_live_calls": start_live_calls,
+            }
+
+    @staticmethod
+    def _match_history_entry(
+        instance: Any,
+        start_hist_len: int,
+        outputs: Any,
+    ) -> dict[str, Any] | None:
+        history = getattr(instance, "history", None)
+        if not isinstance(history, list) or len(history) <= start_hist_len:
+            return None
+        recent = history[start_hist_len:]
+        if outputs is not None:
+            out_list = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
+            for entry in reversed(recent):
+                if isinstance(entry, dict) and entry.get("outputs") == out_list:
+                    return entry
+        last = recent[-1]
+        return last if isinstance(last, dict) else None
+
+    def on_lm_end(
+        self,
+        call_id: str,
+        outputs: dict[str, Any] | None,
+        exception: BaseException | None = None,
+    ) -> None:
+        with self._lock:
+            pending = self._pending.pop(call_id, None)
+        if pending is None:
+            return
+
+        tracker = self._active_tracker
+        cache_hit = False
+        usage: dict[str, Any] = {}
+        if exception is None and tracker is not None and pending["start_live_calls"] is not None:
+            cache_hit = tracker.live_calls == pending["start_live_calls"]
+            if not cache_hit and tracker.last_usage:
+                usage = dict(tracker.last_usage)
+
+        hist_entry = (
+            self._match_history_entry(
+                pending["instance"],
+                pending["start_hist_len"],
+                outputs,
+            )
+            if exception is None
+            else None
+        )
+        if not usage and hist_entry is not None and isinstance(hist_entry.get("usage"), dict):
+            usage = dict(hist_entry["usage"])
+
+        in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+        out_tok = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+        tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+
+        # I cache hit DSPy non generano spesa API effettiva: azzeriamo il costo fatturato
+        call_cost = 0.0
+        if exception is None and not cache_hit:
+            raw_cost = hist_entry.get("cost") if hist_entry is not None else None
+            if isinstance(raw_cost, (int, float)) and raw_cost >= 0:
+                call_cost = float(raw_cost)
+            elif in_tok > 0 or out_tok > 0:
+                try:
+                    import litellm
+
+                    prompt_cost, completion_cost = litellm.cost_per_token(
+                        model=pending["model"],
+                        prompt_tokens=in_tok,
+                        completion_tokens=out_tok,
+                    )
+                    est = float(prompt_cost or 0.0) + float(completion_cost or 0.0)
+                    if est >= 0:
+                        call_cost = est
+                except Exception:
+                    call_cost = 0.0
+
+        with self._lock:
+            self.lm_calls += 1
+            if cache_hit:
+                self.cache_hits += 1
+            else:
+                self.input_tokens += in_tok
+                self.output_tokens += out_tok
+                self.total_tokens += tot_tok
+                self.cost_usd += call_cost
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+                "total_tokens": self.total_tokens,
+                "cost_usd": round(self.cost_usd, 6),
+                "lm_calls": self.lm_calls,
+                "cache_hits": self.cache_hits,
+            }
+
+
+@contextlib.contextmanager
+def _lm_invocation_context(
+    lm: dspy.BaseLM,
+    usage_collector: _InvocationUsageCollector,
+    trace_recorder: ConversationTraceRecorder | None = None,
+    attempt: str = "primary",
+) -> Iterator[None]:
+    """Attiva `dspy.context` combinando in modo sicuro il tracking token/costi e l'eventuale logger conversazionale."""
+    if trace_recorder is not None:
+        with trace_recorder.make_dspy_context(lm, attempt=attempt):
+            existing_callbacks = list(dspy.settings.get("callbacks", []) or [])
+            parent_tracker = getattr(dspy.settings, "usage_tracker", None)
+            tracker = _CaseUsageTracker(parent_tracker=parent_tracker)
+            usage_collector._active_tracker = tracker
+            with dspy.context(
+                callbacks=[*existing_callbacks, usage_collector],
+                usage_tracker=tracker,
+            ):
+                yield
+    else:
+        existing_callbacks = list(dspy.settings.get("callbacks", []) or [])
+        parent_tracker = getattr(dspy.settings, "usage_tracker", None)
+        tracker = _CaseUsageTracker(parent_tracker=parent_tracker)
+        usage_collector._active_tracker = tracker
+        with dspy.context(
+            lm=lm,
+            callbacks=[*existing_callbacks, usage_collector],
+            usage_tracker=tracker,
+        ):
+            yield
+
+
 def _get_cached_mlm(checkpoint: str) -> tuple[Any, Any]:
     """
     Carica o recupera dalla cache condivisa in-process il modello Masked Language Model greco
     (es. `CNR-ILC/gs-GreBerta`) utilizzato per il motore neuro-lessicale locale.
     """
     return shared_bert_cache.get_or_load_mlm(checkpoint)
+
+
+def _normalize_supplement_key(
+    text: str,
+    case_folding: Literal["upper", "lower", "fold", "none"] = "fold",
+    strip_diacritics_flag: bool = True,
+) -> str:
+    """
+    Normalizza un supplemento greco preservando lo spazio singolo interno
+    per i candidati multi-parola (es. `'ον τε'`) ed eliminando i caratteri zero-width.
+    """
+    norm = normalize_greek(
+        text,
+        case_folding=case_folding,
+        strip_diacritics_flag=strip_diacritics_flag,
+    )
+    norm = re.sub(r"[\u200B-\u200D\uFEFF]+", "", norm)
+    return re.sub(r"\s+", " ", norm).strip()
+
+
+def _compact_supplement_key(text: str) -> str:
+    """Chiave compatta priva di spazi per deduplicazione e filtri HITL."""
+    return re.sub(r"[\s\u200B-\u200D\uFEFF]+", "", text or "").strip()
+
+
+def _score_candidates_with_mlm_pll(
+    context_with_gap: str,
+    candidates: list[str],
+    mlm_model: Any,
+    mlm_tokenizer: Any,
+    word_prefix: str = "",
+    word_suffix: str = "",
+    checkpoint: str = "",
+    max_candidates: int = 16,
+    max_masked_tokens_per_cand: int = 6,
+) -> dict[str, float]:
+    """
+    Valuta in un unico mini-batch l'accordo morfo-sintattico contestuale dei candidati
+    multi-parola tramite Pseudo-Log-Likelihood (PLL) sul modello BERT MLM già caricato in RAM.
+    Restituisce una mappa `{candidato: score_normalizzato_0_1}` (oppure `{}` se non applicabile).
+    """
+    selected = [c for c in candidates if c and isinstance(c, str)][:max_candidates]
+    if not selected or mlm_model is None or mlm_tokenizer is None:
+        return {}
+
+    mask_id = getattr(mlm_tokenizer, "mask_token_id", None)
+    if mask_id is None:
+        return {}
+
+    try:
+        device = next(mlm_model.parameters()).device
+    except Exception:
+        device = torch.device("cpu")
+
+    try:
+        config = get_model_config(checkpoint) if checkpoint else {
+            "remove_punct": True,
+            "strip_diacritics": True,
+            "case_folding": "lower",
+        }
+    except Exception:
+        config = {
+            "remove_punct": True,
+            "strip_diacritics": True,
+            "case_folding": "lower",
+        }
+
+    proc_ctx = context_with_gap or ""
+    unk_tkn = getattr(mlm_tokenizer, "unk_token", None) or UNK_TOKEN
+    if unk_tkn != UNK_TOKEN:
+        proc_ctx = proc_ctx.replace(UNK_TOKEN, unk_tkn)
+    proc_ctx = process_editorial_marks(proc_ctx, preserve_lacunae=True)
+    proc_ctx = normalize_greek(
+        proc_ctx,
+        case_folding=config.get("case_folding", "upper"),
+        strip_diacritics_flag=config.get("strip_diacritics", True),
+    )
+    if config.get("remove_punct"):
+        proc_ctx = remove_punctuation(proc_ctx, preserve_lacunae=True)
+
+    gap_match = re.search(r"\[(\.+|\-+)\]", proc_ctx)
+    if not gap_match:
+        return {}
+
+    prefix_ctx = proc_ctx[: gap_match.start()]
+    suffix_ctx = proc_ctx[gap_match.end() :]
+    prefix_ctx = re.sub(r"\[(\.+|\-+)\]", f" {unk_tkn} ", prefix_ctx)
+    prefix_ctx = re.sub(r"(?<!\.)\.{2,}(?!\.)", f" {unk_tkn} ", prefix_ctx)
+    suffix_ctx = re.sub(r"\[(\.+|\-+)\]", f" {unk_tkn} ", suffix_ctx)
+    suffix_ctx = re.sub(r"(?<!\.)\.{2,}(?!\.)", f" {unk_tkn} ", suffix_ctx)
+
+    norm_cands: list[str] = []
+    for cand in selected:
+        nc = normalize_greek(
+            cand,
+            case_folding=config.get("case_folding", "upper"),
+            strip_diacritics_flag=config.get("strip_diacritics", True),
+        )
+        norm_cands.append(nc)
+
+    raw_max_len = getattr(mlm_tokenizer, "model_max_length", 512)
+    try:
+        max_len = int(raw_max_len)
+    except Exception:
+        max_len = 512
+    if max_len > 10000 or max_len < 16:
+        max_len = 512
+    max_body = max_len - 2
+
+    cls_id = getattr(mlm_tokenizer, "cls_token_id", None)
+    if cls_id is None:
+        cls_id = 101
+    sep_id = getattr(mlm_tokenizer, "sep_token_id", None)
+    if sep_id is None:
+        sep_id = 102
+    pad_id = getattr(mlm_tokenizer, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = 0
+
+    gap_start_char = len(prefix_ctx)
+    is_fast = bool(getattr(mlm_tokenizer, "is_fast", False))
+
+    # Costruisce un unico mini-batch di sequenze mascherate Leave-One-Out per tutti i candidati
+    batch_seqs: list[list[int]] = []
+    batch_meta: list[tuple[str, list[tuple[int, int]]]] = []
+    max_batch_rows = 48
+
+    for raw_cand, norm_cand in zip(selected, norm_cands):
+        completed_text = f"{prefix_ctx}{norm_cand}{suffix_ctx}"
+        try:
+            if is_fast:
+                enc = mlm_tokenizer(
+                    completed_text,
+                    add_special_tokens=False,
+                    truncation=False,
+                    return_offsets_mapping=True,
+                )
+                full_ids = list(enc["input_ids"])
+                offsets = list(enc["offset_mapping"])
+                gap_end_char = gap_start_char + len(norm_cand)
+                cand_token_idxs = [
+                    idx
+                    for idx, (s_off, e_off) in enumerate(offsets)
+                    if not (s_off == 0 and e_off == 0)
+                    and max(int(s_off), gap_start_char) < min(int(e_off), gap_end_char)
+                ]
+            else:
+                full_ids = list(mlm_tokenizer(completed_text, add_special_tokens=False)["input_ids"])
+                pref_only_ctx = prefix_ctx[: len(prefix_ctx) - len(word_prefix)] if word_prefix and prefix_ctx.endswith(normalize_greek(word_prefix, case_folding=config.get("case_folding", "lower"), strip_diacritics_flag=config.get("strip_diacritics", True))) else prefix_ctx
+                suff_only_ctx = suffix_ctx[len(word_suffix) :] if word_suffix and suffix_ctx.startswith(normalize_greek(word_suffix, case_folding=config.get("case_folding", "lower"), strip_diacritics_flag=config.get("strip_diacritics", True))) else suffix_ctx
+                pref_ids = list(mlm_tokenizer(pref_only_ctx, add_special_tokens=False)["input_ids"]) if pref_only_ctx.strip() else []
+                suff_ids = list(mlm_tokenizer(suff_only_ctx, add_special_tokens=False)["input_ids"]) if suff_only_ctx.strip() else []
+                end_cand_idx = max(len(pref_ids) + 1, len(full_ids) - len(suff_ids))
+                cand_token_idxs = list(range(len(pref_ids), min(len(full_ids), end_cand_idx)))
+        except Exception:
+            continue
+
+        if not full_ids or not cand_token_idxs:
+            continue
+
+        # Centra la finestra attorno allo span del candidato se supera il limite del modello
+        if len(full_ids) > max_body:
+            center = (cand_token_idxs[0] + cand_token_idxs[-1]) // 2
+            w_start = max(0, center - max_body // 2)
+            w_end = w_start + max_body
+            if w_end > len(full_ids):
+                w_end = len(full_ids)
+                w_start = max(0, w_end - max_body)
+            full_ids = full_ids[w_start:w_end]
+            cand_token_idxs = [i - w_start for i in cand_token_idxs if w_start <= i < w_end]
+            if not cand_token_idxs:
+                continue
+
+        seq_with_special = [cls_id] + full_ids + [sep_id]
+        shifted_idxs = [i + 1 for i in cand_token_idxs[:max_masked_tokens_per_cand]]
+        if not shifted_idxs:
+            continue
+
+        # Se lo span è lungo (> 4 token) o il budget batch è stretto, maschera l'intero span in 1 riga
+        use_single_joint = len(shifted_idxs) > 4 or (len(batch_seqs) + len(shifted_idxs) > max_batch_rows)
+        if use_single_joint:
+            if len(batch_seqs) >= max_batch_rows:
+                break
+            masked_seq = list(seq_with_special)
+            pairs: list[tuple[int, int]] = []
+            for pos in shifted_idxs:
+                pairs.append((pos, int(masked_seq[pos])))
+                masked_seq[pos] = int(mask_id)
+            batch_seqs.append(masked_seq)
+            batch_meta.append((raw_cand, pairs))
+        else:
+            for pos in shifted_idxs:
+                masked_seq = list(seq_with_special)
+                true_id = int(masked_seq[pos])
+                masked_seq[pos] = int(mask_id)
+                batch_seqs.append(masked_seq)
+                batch_meta.append((raw_cand, [(pos, true_id)]))
+
+    if not batch_seqs:
+        return {}
+
+    max_seq_len = max(len(s) for s in batch_seqs)
+    padded_ids: list[list[int]] = []
+    attn_masks: list[list[int]] = []
+    for seq in batch_seqs:
+        pad_n = max_seq_len - len(seq)
+        padded_ids.append(seq + [int(pad_id)] * pad_n)
+        attn_masks.append([1] * len(seq) + [0] * pad_n)
+
+    try:
+        input_tensor = torch.tensor(padded_ids, dtype=torch.long, device=device)
+        mask_tensor = torch.tensor(attn_masks, dtype=torch.long, device=device)
+        mlm_model.eval()
+        with torch.no_grad():
+            outputs = mlm_model(input_ids=input_tensor, attention_mask=mask_tensor)
+            logits = getattr(outputs, "logits", None)
+            if logits is None:
+                return {}
+            log_probs = torch.log_softmax(logits, dim=-1)
+
+        raw_pll_sums: dict[str, float] = {}
+        raw_pll_counts: dict[str, int] = {}
+        for row_idx, (raw_cand, pairs) in enumerate(batch_meta):
+            for pos, true_id in pairs:
+                lp = float(log_probs[row_idx, pos, true_id].item())
+                raw_pll_sums[raw_cand] = raw_pll_sums.get(raw_cand, 0.0) + lp
+                raw_pll_counts[raw_cand] = raw_pll_counts.get(raw_cand, 0) + 1
+    except Exception:
+        return {}
+
+    mean_pll = {
+        c: raw_pll_sums[c] / max(1, raw_pll_counts[c])
+        for c in raw_pll_sums
+    }
+    if not mean_pll:
+        return {}
+
+    vals = list(mean_pll.values())
+    min_v = min(vals)
+    max_v = max(vals)
+    if max_v - min_v > 1e-6:
+        return {c: float((v - min_v) / (max_v - min_v)) for c, v in mean_pll.items()}
+    # Con un solo candidato o valori identici mappa tramite sigmoide centrata su -4.0
+    return {
+        c: float(1.0 / (1.0 + math.exp(-max(-8.0, min(8.0, (v + 4.0) * 0.5)))))
+        for c, v in mean_pll.items()
+    }
 
 
 def _build_neuro_lexical_rag_prediction(
@@ -221,22 +660,54 @@ def _build_neuro_lexical_rag_prediction(
 
     retrieved_passages: list[str] = []
     all_retrieved_passages: list[str] = []
+    retrieved_multi_spans: list[dict[str, Any]] = []
     if retriever is not None and top_k_passages > 0:
         try:
-            ret_pred = retriever(
-                query=context_with_gap,
-                k=top_k_passages,
-                word_prefix=word_prefix,
-                word_suffix=word_suffix,
-                exclude_query_overlap=exclude_query_overlap,
-            )
+            try:
+                ret_pred = retriever(
+                    query=context_with_gap,
+                    k=top_k_passages,
+                    word_prefix=word_prefix,
+                    word_suffix=word_suffix,
+                    exclude_query_overlap=exclude_query_overlap,
+                    min_chars=min_chars,
+                    max_chars=max_chars,
+                )
+            except TypeError:
+                ret_pred = retriever(
+                    query=context_with_gap,
+                    k=top_k_passages,
+                    word_prefix=word_prefix,
+                    word_suffix=word_suffix,
+                    exclude_query_overlap=exclude_query_overlap,
+                )
             retrieved_passages = list(getattr(ret_pred, "passages", []) or [])
             all_retrieved_passages = list(
                 getattr(ret_pred, "all_passages", None) or retrieved_passages
             )
+            retrieved_multi_spans = list(getattr(ret_pred, "multi_word_spans", []) or [])
         except Exception:
             retrieved_passages = []
             all_retrieved_passages = []
+            retrieved_multi_spans = []
+
+    if (
+        not retrieved_multi_spans
+        and retriever is not None
+        and max_chars >= 2
+        and hasattr(retriever, "find_multi_word_spans")
+    ):
+        try:
+            retrieved_multi_spans = retriever.find_multi_word_spans(
+                query=context_with_gap,
+                word_prefix=word_prefix,
+                word_suffix=word_suffix,
+                min_chars=min_chars,
+                max_chars=max_chars,
+                exclude_query_overlap=exclude_query_overlap,
+            )
+        except Exception:
+            retrieved_multi_spans = []
 
     # 1. Attestazioni dirette nei passi paralleli recuperati
     passage_attestations = extract_parallel_attestations(
@@ -277,9 +748,9 @@ def _build_neuro_lexical_rag_prediction(
             max_chars=max_chars,
         )
         if san:
-            norm_san = normalize_greek(san, case_folding="fold", strip_diacritics_flag=True)
+            norm_san = _normalize_supplement_key(san, case_folding="fold", strip_diacritics_flag=True)
             cand_scores[san] = max(cand_scores.get(san, 0.0), float(att.confidence))
-            passage_att_norms.add(norm_san)
+            passage_att_norms.add(_compact_supplement_key(norm_san))
             if att.rationale:
                 cand_rationales[san] = att.rationale
 
@@ -293,7 +764,8 @@ def _build_neuro_lexical_rag_prediction(
             max_chars=max_chars,
         )
         if san:
-            norm_san = normalize_greek(san, case_folding="fold", strip_diacritics_flag=True)
+            norm_san = _normalize_supplement_key(san, case_folding="fold", strip_diacritics_flag=True)
+            compact_san = _compact_supplement_key(norm_san)
             # Manteniamo un prior lessicale moderato per le forme trovate solo per affisso
             # nell'indice BM25, così che non prevalgano sui candidati confermati dal modello BERT.
             if affix_specificity >= 3:
@@ -301,8 +773,8 @@ def _build_neuro_lexical_rag_prediction(
             else:
                 freq_conf = min(0.62, 0.52 + 0.02 * math.log1p(doc_freq))
             cand_scores[san] = max(cand_scores.get(san, 0.0), freq_conf)
-            if norm_san not in passage_att_norms:
-                index_only_norms.add(norm_san)
+            if compact_san not in passage_att_norms:
+                index_only_norms.add(compact_san)
             cand_rationales.setdefault(
                 san,
                 f"Ricostruisce la forma **{full_word}** attestata in {doc_freq} "
@@ -310,6 +782,38 @@ def _build_neuro_lexical_rag_prediction(
             )
             if len(attested_forms_info) < 3:
                 attested_forms_info.append(f"**{full_word}** (supplemento **{san}**, {doc_freq} occorrenze nel corpus)")
+
+    # 2b. Integra gli span multi-parola individuati dal Dual-Path del retriever
+    for span_info in retrieved_multi_spans:
+        raw_mw = str(span_info.get("supplement") or "").strip()
+        if not raw_mw:
+            continue
+        san = sanitize_greek_supplement(
+            raw_mw,
+            word_prefix=word_prefix,
+            word_suffix=word_suffix,
+            min_chars=min_chars,
+            max_chars=max_chars,
+        )
+        if not san:
+            continue
+        norm_san = _normalize_supplement_key(san, case_folding="fold", strip_diacritics_flag=True)
+        compact_san = _compact_supplement_key(norm_san)
+        doc_freq = int(span_info.get("doc_freq", 1) or 1)
+        n_score = float(span_info.get("neighbor_score", 0.0) or 0.0)
+        ctx_ov = float(span_info.get("max_ctx_overlap", 0.0) or 0.0)
+        span_conf = min(0.70, 0.54 + 0.14 * n_score + 0.12 * ctx_ov + 0.02 * math.log1p(doc_freq))
+        cand_scores[san] = max(cand_scores.get(san, 0.0), span_conf)
+        if compact_san not in passage_att_norms:
+            index_only_norms.add(compact_san)
+        recon_span = str(span_info.get("reconstructed_span") or f"{word_prefix}{san}{word_suffix}").strip()
+        cand_rationales.setdefault(
+            san,
+            f"Ricostruisce la sequenza multi-parola **{recon_span}** attestata in {doc_freq} "
+            f"{'documento' if doc_freq == 1 else 'documenti'} del corpus ({_greek_char_len(san)} lettere).",
+        )
+        if len(attested_forms_info) < 3:
+            attested_forms_info.append(f"**{recon_span}** (supplemento **{san}**, {doc_freq} occorrenze nel corpus)")
 
     # 3. Completamento contestuale tramite HCB Beam Search con il modello MLM greco
     bert_short_name = (
@@ -330,7 +834,7 @@ def _build_neuro_lexical_rag_prediction(
             normalize_probs=False,
         )
         norm_to_cand_key: dict[str, str] = {
-            normalize_greek(k, case_folding="fold", strip_diacritics_flag=True): k
+            _compact_supplement_key(_normalize_supplement_key(k, case_folding="fold", strip_diacritics_flag=True)): k
             for k in cand_scores
         }
         valid_rank = 0
@@ -351,11 +855,12 @@ def _build_neuro_lexical_rag_prediction(
             if min_chars <= cand_len <= max_chars:
                 mlm_conf = max(0.25, 0.84 - 0.05 * valid_rank)
                 valid_rank += 1
-                norm_san = normalize_greek(san, case_folding="fold", strip_diacritics_flag=True)
-                existing_key = san if san in cand_scores else norm_to_cand_key.get(norm_san)
+                norm_san = _normalize_supplement_key(san, case_folding="fold", strip_diacritics_flag=True)
+                compact_san = _compact_supplement_key(norm_san)
+                existing_key = san if san in cand_scores else norm_to_cand_key.get(compact_san)
                 if existing_key is not None:
                     # La conferma contestuale di BERT promuove il candidato fuori dal gruppo index-only
-                    index_only_norms.discard(norm_san)
+                    index_only_norms.discard(compact_san)
                     cand_scores[existing_key] = min(
                         0.96, max(cand_scores[existing_key], mlm_conf) + 0.08
                     )
@@ -365,7 +870,7 @@ def _build_neuro_lexical_rag_prediction(
                         )
                 else:
                     cand_scores[san] = mlm_conf
-                    norm_to_cand_key[norm_san] = san
+                    norm_to_cand_key[compact_san] = san
                     full_rec = f"{word_prefix}{san}{word_suffix}"
                     cand_rationales[san] = (
                         f"Completa la forma **{full_rec}** ({cand_len} lettere) con elevata probabilità "
@@ -375,6 +880,38 @@ def _build_neuro_lexical_rag_prediction(
                 fb_conf = max(0.10, 0.45 - 0.04 * fb_rank)
                 fb_rank += 1
                 fallback_candidates.append(GreekCandidate(supplement=san, confidence=fb_conf))
+
+        # 3b. Rescoring contestuale BERT (Masked PLL) sui candidati multi-parola per valutare
+        # l'accordo morfo-sintattico col contesto senza alterare la decodifica single-word HCB.
+        multi_word_cands = [
+            c for c, _sc in sorted(cand_scores.items(), key=lambda item: item[1], reverse=True)
+            if " " in c
+        ][:16]
+        if multi_word_cands:
+            pll_scores = _score_candidates_with_mlm_pll(
+                context_with_gap=context_with_gap,
+                candidates=multi_word_cands,
+                mlm_model=mlm_model,
+                mlm_tokenizer=mlm_tokenizer,
+                word_prefix=word_prefix,
+                word_suffix=word_suffix,
+                checkpoint=embedder_checkpoint,
+            )
+            for mw_cand, pll_norm in pll_scores.items():
+                if mw_cand not in cand_scores:
+                    continue
+                prior_sc = cand_scores[mw_cand]
+                # Fonde score documentario e coerenza grammaticale PLL
+                blended = min(0.94, 0.65 * prior_sc + 0.35 * (0.35 + 0.60 * pll_norm))
+                cand_scores[mw_cand] = blended
+                if pll_norm >= 0.65:
+                    index_only_norms.discard(_compact_supplement_key(
+                        _normalize_supplement_key(mw_cand, case_folding="fold", strip_diacritics_flag=True)
+                    ))
+                    if mw_cand in cand_rationales and bert_short_name not in cand_rationales[mw_cand]:
+                        cand_rationales[mw_cand] = (
+                            f"{cand_rationales[mw_cand]} Accordo contestuale validato via PLL da {bert_short_name}."
+                        )
     except Exception:
         pass
 
@@ -442,7 +979,7 @@ def fill_mask_rag(
     text: str,
     checkpoint: str = RAG_DEFAULT_LM,
     lm: dspy.BaseLM | None = None,
-    backend: Literal["auto", "hf_api", "local", "openai_compatible", "neuro_lexical"] = RAG_DEFAULT_BACKEND,
+    backend: Literal["auto", "hf_api", "local", "openai_compatible", "cloud_api", "neuro_lexical"] = RAG_DEFAULT_BACKEND,
     retriever: GreekHybridRetriever | None = None,
     use_default_retriever: bool = True,
     index_dir: str | Path = RAG_INDEX_DIR,
@@ -466,6 +1003,8 @@ def fill_mask_rag(
     session_id: str | None = None,
     model_id: str | None = None,
     text_categories: str | Sequence[str] | None = None,
+    reasoning_effort: str | None = None,
+    max_tokens: int | None = None,
 ) -> list[tuple[str, float]] | tuple[list[tuple[str, float]], dict[str, Any]]:
     """
     Esegue il text-infilling su un testo greco contenente una lacuna `[...]` o `[---]`
@@ -473,11 +1012,11 @@ def fill_mask_rag(
 
     Args:
         text: Frammento in greco antico con almeno una lacuna `[...]` o `[---]`.
-        checkpoint: Modello LLM di Hugging Face (es. `'Qwen/Qwen2.5-7B-Instruct'`,
-                    `'meta-llama/Llama-3.1-8B-Instruct'`) oppure modello BERT greco
-                    (es. `'CNR-ILC/gs-GreBerta'`, `'CNR-ILC/gs-aristoBERTo'`, `'CNR-ILC/gs-Logion'`).
+        checkpoint: Modello LLM open o cloud con prefisso provider (es. `'Qwen/Qwen2.5-72B-Instruct'`,
+                    `'anthropic/claude-opus-4-6'`, `'openai/gpt-5.4'`, `'gemini/gemini-2.5-pro'`)
+                    oppure modello BERT greco (`'CNR-ILC/gs-GreBerta'`, `'CNR-ILC/gs-aristoBERTo'`, `'CNR-ILC/gs-Logion'`).
         lm: Istanza opzionale `dspy.BaseLM` già configurata (es. per test con `DummyLM`).
-        backend: Modalità di esecuzione (`'auto'`, `'hf_api'`, `'local'`, `'openai_compatible'`, `'neuro_lexical'`).
+        backend: Modalità di esecuzione (`'auto'`, `'hf_api'`, `'local'`, `'openai_compatible'`, `'cloud_api'`, `'neuro_lexical'`).
         retriever: Istanza opzionale di `GreekHybridRetriever`.
         use_default_retriever: Se True e `retriever` è None, carica l'indice di default da `index_dir` o `data/`.
         index_dir: Percorso all'indice ibrido su disco.
@@ -528,6 +1067,7 @@ def fill_mask_rag(
         backend == "neuro_lexical" or is_bert_checkpoint(checkpoint)
     )
     trace_recorder: ConversationTraceRecorder | None = None
+    usage_collector = _InvocationUsageCollector()
     effective_backend = backend
     effective_model = str(getattr(lm, "model", None) or checkpoint)
     trace_status = "ok"
@@ -560,7 +1100,15 @@ def fill_mask_rag(
 
         active_lm = lm or dspy.settings.lm
         if active_lm is None:
-            active_lm = build_dspy_lm(checkpoint=checkpoint, backend=backend)
+            build_kwargs: dict[str, Any] = {
+                "checkpoint": checkpoint,
+                "backend": backend,
+            }
+            if reasoning_effort is not None:
+                build_kwargs["reasoning_effort"] = reasoning_effort
+            if max_tokens is not None:
+                build_kwargs["max_tokens"] = max_tokens
+            active_lm = build_dspy_lm(**build_kwargs)
 
         effective_model = str(getattr(active_lm, "model", None) or checkpoint)
         if is_conversation_logging_enabled():
@@ -611,8 +1159,8 @@ def fill_mask_rag(
             "text_category": normalized_categories,
         }
 
+        lm_model_name = str(getattr(active_lm, "model", "") or "")
         try:
-            lm_model_name = str(getattr(active_lm, "model", "") or "")
             if (
                 should_fallback
                 and lm_model_name.startswith("huggingface/")
@@ -631,15 +1179,17 @@ def fill_mask_rag(
                         trace_recorder.record_fallback(lm_model_name, "fallback_check", ram_reason, kind="skipped")
                     raise RuntimeError(ram_reason)
 
-            ctx_mgr = (
-                trace_recorder.make_dspy_context(active_lm, attempt="primary")
-                if trace_recorder is not None
-                else dspy.context(lm=active_lm)
-            )
-            with ctx_mgr:
+            with _lm_invocation_context(
+                active_lm,
+                usage_collector=usage_collector,
+                trace_recorder=trace_recorder,
+                attempt="primary",
+            ):
                 pred = infiller(**infill_kwargs)
         except Exception as primary_exc:
-            if is_hf_permission_or_auth_error(primary_exc):
+            # Il circuit-breaker HF riguarda esclusivamente il router Hugging Face e non deve
+            # bloccare chiamate successive verso provider cloud come OpenAI/Anthropic/Gemini.
+            if lm_model_name.startswith("huggingface/") and is_hf_permission_or_auth_error(primary_exc):
                 mark_hf_api_unavailable()
 
             if not should_fallback:
@@ -665,13 +1215,12 @@ def fill_mask_rag(
                             str(primary_exc),
                             kind="fallback_ollama",
                         )
-                        fb_ctx = trace_recorder.make_dspy_context(
-                            fb_lm,
-                            attempt=f"fallback_ollama:{fb_model_name}",
-                        )
-                    else:
-                        fb_ctx = dspy.context(lm=fb_lm)
-                    with fb_ctx:
+                    with _lm_invocation_context(
+                        fb_lm,
+                        usage_collector=usage_collector,
+                        trace_recorder=trace_recorder,
+                        attempt=f"fallback_ollama:{fb_model_name}",
+                    ):
                         pred = infiller(**infill_kwargs)
                     effective_model = fb_model_name
                     effective_backend = "ollama"
@@ -752,59 +1301,72 @@ def fill_mask_rag(
 
     scored_pool.sort(key=lambda x: (x[2], x[1]), reverse=True)
 
-    # Costruisce l'insieme normalizzato dei candidati scartati dal filologo per escluderli
-    # deterministicamente anche nel caso in cui intervenga il fallback neuro-lessicale locale.
-    rejected_norm_set: set[str] = {
-        normalize_greek(
-            r.strip(),
-            case_folding=case_folding,
-            strip_diacritics_flag=strip_diacritics_flag,
+    # Costruisce l'insieme compatto dei candidati scartati dal filologo (matchando sia
+    # forme spaziate 'ον τε' sia forme compatte 'οντε') per escluderli deterministicamente.
+    rejected_compact_set: set[str] = {
+        _compact_supplement_key(
+            _normalize_supplement_key(
+                r.strip(),
+                case_folding=case_folding,
+                strip_diacritics_flag=strip_diacritics_flag,
+            )
         )
         for r in (rejected_candidates or [])
         if r and r.strip()
     }
 
     raw_index_only = getattr(pred, "index_only_supplements", None) or ()
-    index_only_norm_set: set[str] = {
-        re.sub(
-            r"[\s\u200B-\u200D\uFEFF]",
-            "",
-            normalize_greek(
+    index_only_compact_set: set[str] = {
+        _compact_supplement_key(
+            _normalize_supplement_key(
                 str(s),
                 case_folding=case_folding,
                 strip_diacritics_flag=strip_diacritics_flag,
-            ),
-        ).strip()
+            )
+        )
         for s in raw_index_only
         if s
     }
 
-    seen: set[str] = set()
+    seen_compact: dict[str, int] = {}
     dedup_pool: list[tuple[str, float, bool]] = []
     raw_rationales_by_norm: dict[str, str] = {}
 
     for raw_supp, score, is_valid_len, raw_rationale in scored_pool:
-        norm_key = normalize_greek(
+        norm_key = _normalize_supplement_key(
             raw_supp,
             case_folding=case_folding,
             strip_diacritics_flag=strip_diacritics_flag,
         )
-        norm_key = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", norm_key).strip()
-        if not norm_key or norm_key in rejected_norm_set:
+        compact_key = _compact_supplement_key(norm_key)
+        if not norm_key or not compact_key or compact_key in rejected_compact_set:
             continue
 
         if use_vocab_filter and vocab is not None:
             reconstructed = f"{word_prefix}{raw_supp}{word_suffix}"
-            norm_recon = normalize_for_tlg_lookup(reconstructed)
-            if norm_recon not in vocab:
-                continue
+            if " " in reconstructed:
+                tokens_recon = [normalize_for_tlg_lookup(tok) for tok in reconstructed.split() if tok.strip()]
+                if not tokens_recon or not all(tok in vocab for tok in tokens_recon):
+                    continue
+            else:
+                norm_recon = normalize_for_tlg_lookup(reconstructed)
+                if norm_recon not in vocab:
+                    continue
 
         if raw_rationale and norm_key not in raw_rationales_by_norm:
             raw_rationales_by_norm[norm_key] = raw_rationale
 
-        if norm_key not in seen:
-            seen.add(norm_key)
+        if compact_key not in seen_compact:
+            seen_compact[compact_key] = len(dedup_pool)
             dedup_pool.append((norm_key, float(score), bool(is_valid_len)))
+        elif " " in norm_key:
+            # Preferisce la variante leggibile con spazio singolo se in precedenza era entrata la forma compatta
+            prev_idx = seen_compact[compact_key]
+            prev_key, prev_score, prev_valid = dedup_pool[prev_idx]
+            if " " not in prev_key:
+                dedup_pool[prev_idx] = (norm_key, max(prev_score, float(score)), prev_valid)
+                if raw_rationale:
+                    raw_rationales_by_norm.setdefault(norm_key, raw_rationale)
 
     retrieved_passages_list = list(getattr(pred, "retrieved_passages", []) or [])
     all_retrieved_passages_list = list(
@@ -861,7 +1423,7 @@ def fill_mask_rag(
             base_score=base_score,
             is_tlg_attested=is_tlg_attested,
             attestations=atts,
-            is_index_only=(norm_key in index_only_norm_set),
+            is_index_only=(_compact_supplement_key(norm_key) in index_only_compact_set),
             apply_unattested_penalty=bool(tlg_vocab or has_retriever_context),
         )
 
@@ -1018,6 +1580,7 @@ def fill_mask_rag(
             "effective_model": effective_model,
             "fallback_triggered": fallback_triggered,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "usage": usage_collector.summary(),
         }
         return unique_candidates, details
 
@@ -1054,8 +1617,21 @@ def main() -> None:
         "--backend",
         type=str,
         default=RAG_DEFAULT_BACKEND,
-        choices=["auto", "hf_api", "local", "openai_compatible"],
+        choices=["auto", "hf_api", "local", "openai_compatible", "cloud_api"],
         help="Backend di inferenza per l'LLM",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        type=str,
+        default=None,
+        choices=["none", "low", "medium", "high"],
+        help="Livello opzionale di reasoning/thinking per modelli cloud di frontiera",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Numero massimo di token generati dall'LLM",
     )
     parser.add_argument(
         "--top-k-passages",
@@ -1100,6 +1676,8 @@ def main() -> None:
         return_details=True,
         session_id=args.session_id,
         text_categories=args.category,
+        reasoning_effort=args.reasoning_effort,
+        max_tokens=args.max_tokens,
     )
 
     if details.get("text_categories"):
@@ -1131,6 +1709,15 @@ def main() -> None:
         else:
             att_str = ""
         print(f"  {rank:2d}. {supp:<15} (score: {score:.4f}){att_str}")
+
+    usage_info = details.get("usage") or {}
+    if usage_info.get("total_tokens", 0) > 0:
+        print(
+            f"\n[Usage] tokens={usage_info.get('total_tokens', 0)} "
+            f"(in={usage_info.get('input_tokens', 0)}, out={usage_info.get('output_tokens', 0)}) | "
+            f"cost=${usage_info.get('cost_usd', 0.0):.6f} | "
+            f"latency={details.get('latency_ms', 0.0):.1f} ms"
+        )
 
 
 if __name__ == "__main__":

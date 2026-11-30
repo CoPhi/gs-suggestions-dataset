@@ -306,8 +306,18 @@ def _infer_provider(model: str | None) -> str:
 def _endpoint(model: str | None, api_base: str | None) -> str:
     if api_base:
         return api_base
-    if model and model.startswith("huggingface/"):
+    if not model:
+        return "default"
+    if model.startswith("huggingface/"):
         return "https://router.huggingface.co"
+    if model.startswith("openai/"):
+        return "https://api.openai.com"
+    if model.startswith("anthropic/"):
+        return "https://api.anthropic.com"
+    if model.startswith("gemini/"):
+        return "https://generativelanguage.googleapis.com"
+    if model.startswith("openrouter/"):
+        return "https://openrouter.ai"
     return "default"
 
 

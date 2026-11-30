@@ -1,14 +1,18 @@
 """
-Gestione dei Language Models (LLM) di Hugging Face per il framework DSPy 3.4+.
+Gestione dei Language Models (LLM) locali e remoti per il framework DSPy 3.4+.
 
-Supporta tre modalità di esecuzione per modelli come Qwen (es. Qwen/Qwen2.5-7B-Instruct)
-e Llama (es. meta-llama/Llama-3.1-8B-Instruct):
+Supporta cinque modalità di esecuzione per modelli open (Qwen, Llama, Mistral, Gemma)
+e modelli cloud di frontiera (OpenAI, Anthropic, Google Gemini, OpenRouter):
 1. 'local': Esecuzione diretta in-process su GPU/CPU tramite Hugging Face Transformers
    (`AutoModelForCausalLM` + `AutoTokenizer`) con cache LRU e supporto opzionale a 4-bit.
 2. 'hf_api': Interrogazione remota tramite Hugging Face Serverless Inference API / Endpoints
    usando `HF_TOKEN` e `dspy.LM("huggingface/<repo_id>")`.
 3. 'openai_compatible': Interrogazione di un server locale o remoto compatibile OpenAI
    (es. vLLM, Ollama, TGI, SGLang) tramite `dspy.LM("openai/<repo_id>", api_base=...)`.
+4. 'ollama': Esecuzione locale tramite demone Ollama (`ollama_chat/<tag>`).
+5. 'cloud_api': Interrogazione diretta di provider cloud di frontiera tramite LiteLLM/DSPy
+   (`openai/...`, `anthropic/...`, `gemini/...`, `openrouter/...`) con gestione
+   provider-aware di API key, `max_tokens`, `temperature` e `reasoning_effort`.
 """
 
 from __future__ import annotations
@@ -291,9 +295,128 @@ class HuggingFaceLocalLM(dspy.LM):
         self.model_id = model_id
 
 
-_LM_INSTANCES: OrderedDict[tuple[str, str, str | None, float, int, bool], dspy.BaseLM] = OrderedDict()
+_LM_INSTANCES: OrderedDict[tuple[Any, ...], dspy.BaseLM] = OrderedDict()
 # Lock per proteggere lettura/scrittura/eviction su `_LM_INSTANCES` durante l'esecuzione parallela multi-thread
 _LM_INSTANCES_LOCK = threading.Lock()
+
+# Mappa dei provider cloud di frontiera supportati da DSPy/LiteLLM e relative variabili d'ambiente per le API key
+CLOUD_API_PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "openrouter": ("OPENROUTER_API_KEY",),
+}
+
+_OPENAI_REASONING_MODEL_RE = re.compile(
+    r"^(?:o[1345](?:-(?:mini|nano|pro))?(?:-\d{4}-\d{2}-\d{2})?|gpt-5(?:\.\d+)*(?!-chat)(?:-.*)?)$"
+)
+
+
+def parse_cloud_provider(checkpoint: str) -> tuple[str | None, str]:
+    """
+    Estrae `(provider, model_name)` se `checkpoint` inizia con un prefisso cloud supportato
+    (`openai/`, `anthropic/`, `gemini/`, `openrouter/`); altrimenti restituisce `(None, checkpoint)`.
+    """
+    cleaned = (checkpoint or "").strip()
+    if "/" not in cleaned:
+        return None, cleaned
+    prefix, rest = cleaned.split("/", 1)
+    provider = prefix.strip().lower()
+    model_name = rest.strip()
+    if provider in CLOUD_API_PROVIDER_ENV_VARS and model_name:
+        return provider, model_name
+    return None, cleaned
+
+
+def is_cloud_frontier_model(checkpoint: str) -> bool:
+    """Restituisce True se `checkpoint` identifica un modello cloud con prefisso provider."""
+    provider, _ = parse_cloud_provider(checkpoint)
+    return provider is not None
+
+
+def resolve_cloud_api_key(
+    provider: str,
+    explicit_api_key: str | None = None,
+) -> str | None:
+    """
+    Risolve la chiave API per un provider cloud cercando prima `explicit_api_key` e poi
+    le variabili d'ambiente standard configurate in `CLOUD_API_PROVIDER_ENV_VARS`.
+    """
+    if explicit_api_key and str(explicit_api_key).strip():
+        return str(explicit_api_key).strip()
+    for env_var in CLOUD_API_PROVIDER_ENV_VARS.get(provider, ()):
+        val = os.getenv(env_var)
+        if val and val.strip():
+            return val.strip()
+    return None
+
+
+def is_openai_reasoning_model_name(model_id: str) -> bool:
+    """
+    Riconosce i modelli della famiglia reasoning di OpenAI (`o1`, `o3`, `o4`, `o5`, `gpt-5*`
+    escluse le varianti `-chat`) su cui DSPy 3.4 impone `temperature in (None, 1.0)` e `max_tokens >= 16000`.
+    """
+    model_family = model_id.split("/")[-1].lower() if "/" in model_id else model_id.lower()
+    return bool(_OPENAI_REASONING_MODEL_RE.match(model_family))
+
+
+def resolve_cloud_lm_kwargs(
+    provider: str,
+    model_name: str,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
+) -> tuple[float | None, int, dict[str, Any], str | None]:
+    """
+    Normalizza `temperature`, `max_tokens` e `reasoning_effort` per i provider cloud di frontiera,
+    prevenendo troncamenti da thinking tokens ed errori di validazione in DSPy 3.4 / LiteLLM.
+    """
+    raw_effort = (
+        reasoning_effort
+        if reasoning_effort is not None
+        else os.getenv("RAG_REASONING_EFFORT", "")
+    )
+    eff_reasoning = raw_effort.strip().lower() or None
+
+    env_max_raw = (os.getenv("RAG_CLOUD_MAX_TOKENS") or "").strip()
+    env_max_tokens: int | None = None
+    if env_max_raw:
+        try:
+            env_max_tokens = int(env_max_raw)
+        except ValueError:
+            env_max_tokens = None
+
+    extra_kwargs: dict[str, Any] = {}
+    if provider == "openai" and is_openai_reasoning_model_name(model_name):
+        # DSPy 3.4 solleva ValueError se temperature != 1.0/None o max_tokens < 16000 sui modelli reasoning OpenAI
+        eff_temp: float | None = 1.0 if temperature == 1.0 else None
+        base_max = max_tokens if max_tokens is not None else (env_max_tokens or 16000)
+        eff_max_tokens = max(16000, int(base_max))
+        if eff_reasoning in ("minimal", "low", "medium", "high"):
+            extra_kwargs["reasoning_effort"] = eff_reasoning
+        return eff_temp, eff_max_tokens, extra_kwargs, eff_reasoning
+
+    # Per modelli non-reasoning OpenAI e per Anthropic/Gemini/OpenRouter alziamo il budget di output
+    # rispetto a 1536 così da non troncare CoT + lista strutturata di candidati o eventuale thinking nativo
+    default_cloud_max = 8192 if eff_reasoning in ("low", "medium", "high") else 4096
+    if max_tokens is not None:
+        eff_max_tokens = int(max_tokens)
+    elif env_max_tokens is not None:
+        eff_max_tokens = int(env_max_tokens)
+    else:
+        eff_max_tokens = default_cloud_max
+
+    eff_temp = temperature
+    if provider == "anthropic" and eff_reasoning in ("low", "medium", "high"):
+        # Con extended thinking attivo, Anthropic richiede temperature=1.0 oppure omessa
+        eff_temp = 1.0 if temperature == 1.0 else None
+
+    if eff_reasoning in ("minimal", "low", "medium", "high"):
+        extra_kwargs["reasoning_effort"] = eff_reasoning
+    elif eff_reasoning == "none" and provider == "gemini":
+        extra_kwargs["reasoning_effort"] = "disable"
+
+    return eff_temp, eff_max_tokens, extra_kwargs, eff_reasoning
 
 # Circuit-breaker di sessione: se `HF_TOKEN` è presente ma privo dei permessi
 # "Make calls to Inference Providers" (es. token fine-grained solo per repo Hub),
@@ -480,9 +603,9 @@ def get_fallback_dspy_lms(
     """
     Restituisce una coda ordinata di istanze `dspy.BaseLM` di fallback da tentare
     qualora l'LLM primario fallisca a runtime (es. `HF_TOKEN` privo di permessi
-    Inference Providers).
+    Inference Providers). Non viene attivata per modelli cloud di frontiera espliciti.
     """
-    if backend not in ("auto", "hf_api", "openai_compatible"):
+    if backend not in ("auto", "hf_api", "openai_compatible") or is_cloud_frontier_model(checkpoint):
         return []
 
     fallbacks: list[dspy.BaseLM] = []
@@ -511,35 +634,40 @@ def get_fallback_dspy_lms(
 
 def build_dspy_lm(
     checkpoint: str = "Qwen/Qwen2.5-7B-Instruct",
-    backend: Literal["auto", "hf_api", "local", "openai_compatible"] = "auto",
+    backend: Literal["auto", "hf_api", "local", "openai_compatible", "cloud_api"] = "auto",
     api_base: str | None = None,
     api_key: str | None = None,
-    temperature: float = 0.2,
-    max_tokens: int = 1536,
+    temperature: float | None = 0.2,
+    max_tokens: int | None = None,
     load_in_4bit: bool = False,
     device: str | None = None,
     cache: bool = True,
+    reasoning_effort: str | None = None,
 ) -> dspy.BaseLM:
     """
     Costruisce e restituisce un'istanza `dspy.BaseLM` pronta per `dspy.configure(lm=...)`
     o `with dspy.context(lm=...):`.
 
     Args:
-        checkpoint: Nome del repository su Hugging Face (es. 'Qwen/Qwen2.5-7B-Instruct',
-                    'Qwen/Qwen2.5-1.5B-Instruct') oppure tag Ollama (es. 'gemma4:e4b', 'ollama/qwen2.5:7b').
-        backend: Strategia di inferenza ('auto', 'hf_api', 'local', 'openai_compatible').
-        api_base: URL base per server compatibili OpenAI (vLLM, Ollama, TGI).
-        api_key: Chiave API (se omessa, legge `HF_TOKEN` o `RAG_API_KEY` da `.env`).
-        temperature: Temperatura di campionamento.
-        max_tokens: Numero massimo di token generati.
+        checkpoint: Nome del repository su Hugging Face (es. 'Qwen/Qwen2.5-7B-Instruct'),
+                    tag Ollama (es. 'gemma4:e4b', 'ollama/qwen2.5:7b') oppure modello cloud con prefisso
+                    provider ('anthropic/claude-opus-4-6', 'openai/gpt-5.4', 'gemini/gemini-2.5-pro').
+        backend: Strategia di inferenza ('auto', 'hf_api', 'local', 'openai_compatible', 'cloud_api').
+        api_base: URL base per server compatibili OpenAI (vLLM, Ollama, TGI) o proxy cloud custom.
+        api_key: Chiave API (se omessa, legge le chiavi provider da `.env`: `OPENAI_API_KEY`,
+                 `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `HF_TOKEN`, `RAG_API_KEY`).
+        temperature: Temperatura di campionamento (sanitizzata automaticamente su modelli reasoning).
+        max_tokens: Numero massimo di token generati (default 1536 per modelli open/locali, 4096-16000 per cloud/reasoning).
         load_in_4bit: Se True (solo per `backend='local'` su GPU), abilita la quantizzazione 4-bit.
         device: Device esplicito ('cuda', 'cpu') per il caricamento locale.
         cache: Abilita la cache delle risposte di DSPy.
+        reasoning_effort: Livello opzionale di reasoning/thinking ('none', 'low', 'medium', 'high') per modelli cloud.
     """
     # Registra il callback di osservabilità per le chiamate remote (HF Router,
-    # endpoint OpenAI-compatible) prima di creare/riutilizzare l'istanza LM.
+    # endpoint OpenAI-compatible e provider cloud di frontiera) prima di creare/riutilizzare l'istanza LM.
     install_llm_call_logging()
 
+    cloud_provider, cloud_model = parse_cloud_provider(checkpoint)
     is_explicit_ollama = checkpoint.startswith(("ollama/", "ollama_chat/"))
     clean_ckpt = checkpoint
     for prefix in ("huggingface/", "openai/", "ollama_chat/", "ollama/"):
@@ -555,10 +683,21 @@ def build_dspy_lm(
     has_usable_hf_token = bool(api_key or (os.getenv("HF_TOKEN") and not _HF_INFERENCE_API_UNAVAILABLE))
 
     resolved_backend = backend
-    if is_ollama_tag and backend in ("auto", "openai_compatible"):
+    if backend == "cloud_api":
+        if cloud_provider is None:
+            raise ValueError(
+                f"Il backend 'cloud_api' richiede un prefisso provider valido "
+                f"(es. 'openai/...', 'anthropic/...', 'gemini/...', 'openrouter/...'), ricevuto '{checkpoint}'."
+            )
+        resolved_backend = "cloud_api"
+    elif is_ollama_tag and backend in ("auto", "openai_compatible"):
         resolved_backend = "ollama"
     elif resolved_backend == "auto":
-        if resolved_api_base:
+        # Mantiene il routing verso server locali OpenAI-compatible (es. vLLM) quando `openai/...`
+        # è abbinato a un `api_base` esplicito; altrimenti instrada i prefissi cloud su `cloud_api`.
+        if cloud_provider is not None and not (cloud_provider == "openai" and resolved_api_base):
+            resolved_backend = "cloud_api"
+        elif resolved_api_base:
             resolved_backend = "openai_compatible"
         elif torch.cuda.is_available():
             # Evita di caricare modelli >= 7B (~15 GB fp16) su GPU con VRAM < 12 GB se è disponibile HF_TOKEN
@@ -588,26 +727,64 @@ def build_dspy_lm(
             else:
                 resolved_backend = "hf_api" if (os.getenv("HF_TOKEN") or api_key) else "local"
 
+    if resolved_backend == "cloud_api":
+        assert cloud_provider is not None
+        eff_temp, eff_max_tokens, cloud_extra_kwargs, eff_reasoning = resolve_cloud_lm_kwargs(
+            provider=cloud_provider,
+            model_name=cloud_model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+        cache_model_key = f"{cloud_provider}/{cloud_model}"
+    else:
+        eff_temp = 0.2 if temperature is None else float(temperature)
+        eff_max_tokens = 1536 if max_tokens is None else int(max_tokens)
+        cloud_extra_kwargs = {}
+        eff_reasoning = None
+        cache_model_key = clean_ckpt
+
     cache_key = (
-        clean_ckpt,
+        cache_model_key,
         resolved_backend,
         resolved_api_base,
-        float(temperature),
-        int(max_tokens),
+        eff_temp,
+        eff_max_tokens,
         bool(load_in_4bit),
+        eff_reasoning,
     )
     with _LM_INSTANCES_LOCK:
         if cache_key in _LM_INSTANCES:
             _LM_INSTANCES.move_to_end(cache_key)
             return _LM_INSTANCES[cache_key]
 
-        if resolved_backend == "local":
-            lm: dspy.BaseLM = HuggingFaceLocalLM(
+        if resolved_backend == "cloud_api":
+            assert cloud_provider is not None
+            token = resolve_cloud_api_key(cloud_provider, explicit_api_key=api_key)
+            if not token:
+                expected_envs = " / ".join(CLOUD_API_PROVIDER_ENV_VARS.get(cloud_provider, ()))
+                raise ValueError(
+                    f"API key mancante per il provider cloud '{cloud_provider}' "
+                    f"(modello '{cache_model_key}'): configura {expected_envs} nel file .env."
+                )
+            cloud_kwargs: dict[str, Any] = {
+                "model": cache_model_key,
+                "api_key": token,
+                "temperature": eff_temp,
+                "max_tokens": eff_max_tokens,
+                "cache": cache,
+                **cloud_extra_kwargs,
+            }
+            if resolved_api_base:
+                cloud_kwargs["api_base"] = resolved_api_base
+            lm = dspy.LM(**cloud_kwargs)
+        elif resolved_backend == "local":
+            lm = HuggingFaceLocalLM(
                 model_id=clean_ckpt,
                 device=device,
                 load_in_4bit=load_in_4bit,
-                temperature=temperature,
-                max_tokens=max_tokens,
+                temperature=float(eff_temp if eff_temp is not None else 0.2),
+                max_tokens=eff_max_tokens,
                 cache=cache,
             )
         elif resolved_backend == "ollama":
@@ -623,8 +800,8 @@ def build_dspy_lm(
             lm = dspy.LM(
                 model=f"ollama_chat/{clean_ckpt}",
                 api_base=ollama_host,
-                temperature=temperature,
-                max_tokens=max_tokens,
+                temperature=float(eff_temp if eff_temp is not None else 0.2),
+                max_tokens=eff_max_tokens,
                 cache=cache,
                 **ollama_kwargs,
             )
@@ -635,8 +812,8 @@ def build_dspy_lm(
                 model=f"openai/{clean_ckpt}",
                 api_base=base_url,
                 api_key=token,
-                temperature=temperature,
-                max_tokens=max_tokens,
+                temperature=float(eff_temp if eff_temp is not None else 0.2),
+                max_tokens=eff_max_tokens,
                 cache=cache,
             )
         elif resolved_backend == "hf_api":
@@ -644,13 +821,13 @@ def build_dspy_lm(
             lm = dspy.LM(
                 model=f"huggingface/{clean_ckpt}",
                 api_key=token,
-                temperature=temperature,
-                max_tokens=max_tokens,
+                temperature=float(eff_temp if eff_temp is not None else 0.2),
+                max_tokens=eff_max_tokens,
                 cache=cache,
             )
         else:
             raise ValueError(
-                f"Backend '{backend}' non supportato. Valori ammessi: 'auto', 'hf_api', 'local', 'openai_compatible'."
+                f"Backend '{backend}' non supportato. Valori ammessi: 'auto', 'hf_api', 'local', 'openai_compatible', 'cloud_api'."
             )
 
         _LM_INSTANCES[cache_key] = lm

@@ -1891,8 +1891,21 @@ def main() -> None:
         "--backend",
         type=str,
         default=RAG_DEFAULT_BACKEND,
-        choices=["auto", "hf_api", "local", "openai_compatible"],
+        choices=["auto", "hf_api", "local", "openai_compatible", "cloud_api"],
         help="Backend di inferenza per l'LLM",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        type=str,
+        default=None,
+        choices=["none", "low", "medium", "high"],
+        help="Livello opzionale di reasoning/thinking per modelli cloud di frontiera",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Numero massimo di token generati dall'LLM",
     )
     parser.add_argument(
         "--optimizer",
@@ -2033,7 +2046,12 @@ def main() -> None:
         index_dir=RAG_INDEX_DIR,
         embedder_checkpoint=RAG_DEFAULT_EMBEDDER,
     )
-    lm = build_dspy_lm(checkpoint=args.lm, backend=args.backend)
+    lm_kwargs: dict[str, Any] = {"checkpoint": args.lm, "backend": args.backend}
+    if args.reasoning_effort is not None:
+        lm_kwargs["reasoning_effort"] = args.reasoning_effort
+    if args.max_tokens is not None:
+        lm_kwargs["max_tokens"] = args.max_tokens
+    lm = build_dspy_lm(**lm_kwargs)
 
     if args.rag_test_csv:
         boot_demos = 3 if args.max_bootstrapped_demos is None else int(args.max_bootstrapped_demos)

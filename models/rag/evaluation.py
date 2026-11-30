@@ -20,7 +20,7 @@ import re
 import threading
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
@@ -41,6 +41,7 @@ from models.bert.evaluation.metrics import (
     evaluate_topK_text,
 )
 from models.rag.inference import fill_mask_rag, is_bert_checkpoint
+from models.rag.lm import is_cloud_frontier_model
 from models.rag.modules import _greek_char_len, extract_lacuna_metadata
 from models.rag.optimizer import (
     compute_cer,
@@ -163,13 +164,15 @@ def evaluate_rag_on_cases(
     cases: Sequence[DevCase | dict[str, Any]],
     checkpoint: str = RAG_DEFAULT_LM,
     lm: dspy.BaseLM | None = None,
-    backend: Literal["auto", "hf_api", "local", "openai_compatible"] = RAG_DEFAULT_BACKEND,
+    backend: Literal["auto", "hf_api", "local", "openai_compatible", "cloud_api"] = RAG_DEFAULT_BACKEND,
     retriever: GreekHybridRetriever | None = None,
     top_k_passages: int = RAG_TOP_K_PASSAGES,
     compiled_program_path: str | Path | None = None,
     K: int = 20,
     compute_bertscore: bool = False,
     allow_local_fallback: bool | None = None,
+    reasoning_effort: str | None = None,
+    max_tokens: int | None = None,
 ) -> dict[str, dict[str, float]]:
     """
     Valuta il modulo DSPy RAG su una sequenza di casi di test, aggregando le metriche
@@ -229,6 +232,10 @@ def evaluate_rag_on_cases(
             }
             if text_cats:
                 eval_kwargs["text_categories"] = text_cats
+            if reasoning_effort is not None:
+                eval_kwargs["reasoning_effort"] = reasoning_effort
+            if max_tokens is not None:
+                eval_kwargs["max_tokens"] = max_tokens
             preds = fill_mask_rag(**eval_kwargs)
         except Exception:
             preds = []
@@ -336,7 +343,7 @@ def evaluate_rag_impact_on_test_abs(
     csv_path: str | Path = "test_abs.csv",
     checkpoint: str = RAG_DEFAULT_LM,
     lm: dspy.BaseLM | None = None,
-    backend: Literal["auto", "hf_api", "local", "openai_compatible"] = RAG_DEFAULT_BACKEND,
+    backend: Literal["auto", "hf_api", "local", "openai_compatible", "cloud_api"] = RAG_DEFAULT_BACKEND,
     retriever: GreekHybridRetriever | None = None,
     top_k_passages: int = RAG_TOP_K_PASSAGES,
     compiled_program_path: str | Path | None = None,
@@ -344,6 +351,8 @@ def evaluate_rag_impact_on_test_abs(
     max_cases: int | None = None,
     policy: str = "all",
     allow_local_fallback: bool | None = None,
+    reasoning_effort: str | None = None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """
     Valuta su `test_abs.csv` l'impatto dell'estensione delle capacità dell'LLM tramite
@@ -423,6 +432,11 @@ def evaluate_rag_impact_on_test_abs(
             continue
 
         # 1. Valutazione Baseline Zero-Shot (senza RAG / senza documenti del corpus)
+        extra_lm_kwargs: dict[str, Any] = {}
+        if reasoning_effort is not None:
+            extra_lm_kwargs["reasoning_effort"] = reasoning_effort
+        if max_tokens is not None:
+            extra_lm_kwargs["max_tokens"] = max_tokens
         try:
             preds_no_rag = fill_mask_rag(
                 text=x_text,
@@ -438,6 +452,7 @@ def evaluate_rag_impact_on_test_abs(
                 exclude_query_overlap=True,
                 return_details=False,
                 allow_local_fallback=allow_local_fallback,
+                **extra_lm_kwargs,
             )
         except Exception:
             preds_no_rag = []
@@ -458,6 +473,7 @@ def evaluate_rag_impact_on_test_abs(
                 exclude_query_overlap=True,
                 return_details=True,
                 allow_local_fallback=allow_local_fallback,
+                **extra_lm_kwargs,
             )
             if isinstance(rag_out, tuple) and len(rag_out) == 2:
                 preds_with_rag, rag_details = rag_out
@@ -850,7 +866,7 @@ def evaluate_rag_compiled_vs_baseline(
     compiled_program_path: str | Path,
     checkpoint: str = RAG_DEFAULT_LM,
     lm: dspy.BaseLM | None = None,
-    backend: Literal["auto", "hf_api", "local", "openai_compatible"] = RAG_DEFAULT_BACKEND,
+    backend: Literal["auto", "hf_api", "local", "openai_compatible", "cloud_api"] = RAG_DEFAULT_BACKEND,
     retriever: GreekHybridRetriever | None = None,
     top_k_passages: int = RAG_TOP_K_PASSAGES,
     K: int = 20,
@@ -1262,6 +1278,14 @@ def _compute_rag_test_bucket_metrics(
             "mean_reasoning_alignment_score": 0.0,
             "mean_latency_ms": 0.0,
             "fallback_rate": 0.0,
+            "total_input_tokens": 0.0,
+            "total_output_tokens": 0.0,
+            "total_tokens": 0.0,
+            "total_cost_usd": 0.0,
+            "mean_cost_usd_per_case": 0.0,
+            "cost_per_100_cases_usd": 0.0,
+            "total_lm_calls": 0.0,
+            "cache_hit_rate": 0.0,
         }
 
     strict_hits = {1: 0, 5: 0, 10: 0, 20: 0}
@@ -1277,6 +1301,12 @@ def _compute_rag_test_bucket_metrics(
     alignment_scores: list[float] = []
     latencies: list[float] = []
     fallbacks = 0
+    total_input_tokens = 0
+    total_output_tokens = 0
+    total_tokens = 0
+    total_cost_usd = 0.0
+    total_lm_calls = 0
+    total_cache_hits = 0
 
     for rec in completed:
         raw_preds = [str(c) for c in (rec.get("preds") or []) if str(c).strip()]
@@ -1366,9 +1396,19 @@ def _compute_rag_test_bucket_metrics(
         latencies.append(float(rec.get("latency_ms", 0.0) or 0.0))
         if rec.get("fallback_triggered"):
             fallbacks += 1
+        in_tok = int(rec.get("input_tokens", 0) or 0)
+        out_tok = int(rec.get("output_tokens", 0) or 0)
+        tot_tok = int(rec.get("total_tokens", 0) or (in_tok + out_tok))
+        total_input_tokens += in_tok
+        total_output_tokens += out_tok
+        total_tokens += tot_tok
+        total_cost_usd += float(rec.get("cost_usd", 0.0) or 0.0)
+        total_lm_calls += int(rec.get("lm_calls", 0) or 0)
+        total_cache_hits += int(rec.get("cache_hits", 0) or 0)
 
     n_ok = len(completed)
     mean_cer = float(np.mean(cers))
+    mean_cost = total_cost_usd / n_ok
     return {
         "num_cases": float(total_n),
         "num_completed": float(n_ok),
@@ -1393,6 +1433,14 @@ def _compute_rag_test_bucket_metrics(
         "mean_reasoning_alignment_score": round(float(np.mean(alignment_scores)), 2),
         "mean_latency_ms": round(float(np.mean(latencies)), 1),
         "fallback_rate": round((fallbacks / n_ok) * 100.0, 2),
+        "total_input_tokens": float(total_input_tokens),
+        "total_output_tokens": float(total_output_tokens),
+        "total_tokens": float(total_tokens),
+        "total_cost_usd": round(total_cost_usd, 6),
+        "mean_cost_usd_per_case": round(mean_cost, 6),
+        "cost_per_100_cases_usd": round(mean_cost * 100.0, 4),
+        "total_lm_calls": float(total_lm_calls),
+        "cache_hit_rate": round((total_cache_hits / total_lm_calls) * 100.0, 2) if total_lm_calls > 0 else 0.0,
     }
 
 
@@ -1473,12 +1521,85 @@ def _is_transient_llm_error(exc: BaseException) -> bool:
     )
 
 
+class _RunBudgetTracker:
+    """
+    Contatore thread-safe della spesa API cumulata nella run corrente.
+    Permette di interrompere in sicurezza la sottomissione di nuovi casi al raggiungimento
+    di `max_cost_usd`, preservando i record già completati nei checkpoint JSONL.
+    """
+
+    def __init__(self, max_cost_usd: float | None = None) -> None:
+        self.max_cost_usd = float(max_cost_usd) if max_cost_usd is not None else None
+        self.spent_usd: float = 0.0
+        self.budget_stopped: bool = False
+        self._lock = threading.Lock()
+
+    def is_exceeded(self) -> bool:
+        with self._lock:
+            return self.max_cost_usd is not None and self.spent_usd >= self.max_cost_usd
+
+    def add_cost(self, delta_cost: float) -> bool:
+        with self._lock:
+            self.spent_usd += max(0.0, float(delta_cost or 0.0))
+            if self.max_cost_usd is not None and self.spent_usd >= self.max_cost_usd:
+                self.budget_stopped = True
+            return self.budget_stopped
+
+    def snapshot(self) -> tuple[float, bool]:
+        with self._lock:
+            return round(self.spent_usd, 6), self.budget_stopped
+
+
+def _make_skipped_case_record(
+    case: RagTestCase,
+    *,
+    checkpoint: str,
+    mode_name: str,
+    backend: str,
+    run_signature: dict[str, Any],
+    error_message: str,
+) -> dict[str, Any]:
+    return {
+        "case_id": case.case_id,
+        "mode": mode_name,
+        "checkpoint": checkpoint,
+        "difficulty": case.difficulty,
+        "papyrus": case.papyrus,
+        "policy": case.gap_type,
+        "is_multi_word": case.is_multi_word,
+        "gap_length_dots": case.gap_length_dots,
+        "gap_length_gold": case.gap_length_gold,
+        "motivation_tags": list(case.motivation_tags),
+        "gold_targets": list(case.y),
+        "alternatives": list(case.alternatives),
+        "preds": [],
+        "scores": [],
+        "effective_backend": backend,
+        "effective_model": checkpoint,
+        "fallback_triggered": False,
+        "latency_ms": 0.0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "cost_usd": 0.0,
+        "lm_calls": 0,
+        "cache_hits": 0,
+        "gold_attested_in_corpus": False,
+        "gold_attestations": [],
+        "top1_attestations": [],
+        "philological_reasoning": "",
+        "retrieved_passages": [],
+        "error": error_message,
+        "run_signature": run_signature,
+    }
+
+
 def _run_case_for_mode(
     case: RagTestCase,
     checkpoint: str,
     mode_name: str,
     lm: dspy.BaseLM | None,
-    backend: Literal["auto", "hf_api", "local", "openai_compatible"],
+    backend: Literal["auto", "hf_api", "local", "openai_compatible", "cloud_api"],
     retriever: GreekHybridRetriever | None,
     top_k_passages: int,
     compiled_program_path: str | Path | None,
@@ -1489,6 +1610,8 @@ def _run_case_for_mode(
     run_signature: dict[str, Any],
     max_transient_retries: int = 0,
     retry_base_delay: float = 5.0,
+    reasoning_effort: str | None = None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Esegue una singola predizione RAG/No-RAG su un `RagTestCase` restituendo il record serializzabile."""
     n_chars, char_tol = _resolve_case_gap_args(case, gap_len_mode)
@@ -1511,6 +1634,10 @@ def _run_case_for_mode(
     }
     if use_tlg_categories and case.text_categories:
         kwargs["text_categories"] = case.text_categories
+    if reasoning_effort is not None:
+        kwargs["reasoning_effort"] = reasoning_effort
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
 
     t0 = time.perf_counter()
     last_exc: Exception | None = None
@@ -1528,6 +1655,7 @@ def _run_case_for_mode(
             w_pref = str(details.get("word_prefix") or "")
             w_suff = str(details.get("word_suffix") or "")
             retrieved_passages = list(details.get("retrieved_passages") or [])
+            usage = details.get("usage") or {}
 
             # Verifica copertura lessicale del gold nell'indice RAG (solo se retriever disponibile)
             gold_atts: list[dict[str, Any]] = []
@@ -1563,6 +1691,12 @@ def _run_case_for_mode(
                 "effective_model": details.get("effective_model", checkpoint),
                 "fallback_triggered": bool(details.get("fallback_triggered", False)),
                 "latency_ms": float(details.get("latency_ms", round((time.perf_counter() - t0) * 1000.0, 2))),
+                "input_tokens": int(usage.get("input_tokens", 0) or 0),
+                "output_tokens": int(usage.get("output_tokens", 0) or 0),
+                "total_tokens": int(usage.get("total_tokens", 0) or 0),
+                "cost_usd": round(float(usage.get("cost_usd", 0.0) or 0.0), 6),
+                "lm_calls": int(usage.get("lm_calls", 0) or 0),
+                "cache_hits": int(usage.get("cache_hits", 0) or 0),
                 "gold_attested_in_corpus": bool(gold_atts),
                 "gold_attestations": gold_atts,
                 "top1_attestations": top1_atts,
@@ -1602,6 +1736,12 @@ def _run_case_for_mode(
         "effective_model": checkpoint,
         "fallback_triggered": False,
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "cost_usd": 0.0,
+        "lm_calls": 0,
+        "cache_hits": 0,
         "gold_attested_in_corpus": False,
         "gold_attestations": [],
         "top1_attestations": [],
@@ -1684,7 +1824,7 @@ def evaluate_model_on_rag_test_cases(
     cases: Sequence[RagTestCase],
     checkpoint: str = RAG_DEFAULT_LM,
     lm: dspy.BaseLM | None = None,
-    backend: Literal["auto", "hf_api", "local", "openai_compatible"] = RAG_DEFAULT_BACKEND,
+    backend: Literal["auto", "hf_api", "local", "openai_compatible", "cloud_api"] = RAG_DEFAULT_BACKEND,
     retriever: GreekHybridRetriever | None = None,
     top_k_passages: int = RAG_TOP_K_PASSAGES,
     compiled_program_path: str | Path | None = None,
@@ -1699,12 +1839,16 @@ def evaluate_model_on_rag_test_cases(
     retry_base_delay: float = 5.0,
     recompute_only: bool = False,
     include_no_rag: bool = True,
+    reasoning_effort: str | None = None,
+    max_tokens: int | None = None,
+    max_cost_usd: float | None = None,
+    budget_tracker: _RunBudgetTracker | None = None,
 ) -> dict[str, Any]:
     """
     Valuta un singolo modello su `RagTestCase` confrontando `no_rag` vs `with_rag`
     (e opzionalmente `with_rag_compiled`), con checkpointing JSONL incrementale.
-    Supporta esecuzione parallela tramite thread pool per modelli LLM remoti e
-    valutazione mirata Baseline vs Compiled con `include_no_rag=False`.
+    Supporta esecuzione parallela tramite thread pool per modelli LLM remoti,
+    tracciamento token/costi e stop sicuro su `--max-cost-usd`.
     """
     is_local_model = is_bert_checkpoint(checkpoint) or backend == "local"
     requested_workers = max(1, int(workers))
@@ -1718,6 +1862,11 @@ def evaluate_model_on_rag_test_cases(
         if max_transient_retries is None
         else max(0, int(max_transient_retries))
     )
+    eff_budget_tracker = (
+        budget_tracker
+        if budget_tracker is not None
+        else (_RunBudgetTracker(max_cost_usd) if max_cost_usd is not None else None)
+    )
 
     modes: list[tuple[str, str | Path | None]] = []
     if include_no_rag:
@@ -1730,7 +1879,7 @@ def evaluate_model_on_rag_test_cases(
 
     records_by_mode: dict[str, list[dict[str, Any]]] = {}
     for mode_name, comp_path in modes:
-        run_sig = {
+        run_sig: dict[str, Any] = {
             "checkpoint": checkpoint,
             "mode": mode_name,
             "gap_len_mode": gap_len_mode,
@@ -1738,6 +1887,11 @@ def evaluate_model_on_rag_test_cases(
             "top_k_passages": top_k_passages if mode_name != "no_rag" else 0,
             "compiled_path": str(comp_path) if comp_path else None,
         }
+        # Aggiunge i parametri cloud solo se esplicitati per preservare la firma dei checkpoint esistenti
+        if reasoning_effort is not None:
+            run_sig["reasoning_effort"] = reasoning_effort
+        if max_tokens is not None:
+            run_sig["max_tokens"] = int(max_tokens)
         ckpt_path = (
             _checkpoint_file_path(checkpoint_dir, checkpoint, mode_name)
             if checkpoint_dir is not None
@@ -1764,39 +1918,27 @@ def evaluate_model_on_rag_test_cases(
         elif recompute_only:
             # In modalità ricalcolo offline non invochiamo mai il modello sui casi eventualmente mancanti
             for case in pending_cases:
-                results_by_id[case.case_id] = {
-                    "case_id": case.case_id,
-                    "mode": mode_name,
-                    "checkpoint": checkpoint,
-                    "difficulty": case.difficulty,
-                    "papyrus": case.papyrus,
-                    "policy": case.gap_type,
-                    "is_multi_word": case.is_multi_word,
-                    "gap_length_dots": case.gap_length_dots,
-                    "gap_length_gold": case.gap_length_gold,
-                    "motivation_tags": list(case.motivation_tags),
-                    "gold_targets": list(case.y),
-                    "alternatives": list(case.alternatives),
-                    "preds": [],
-                    "scores": [],
-                    "effective_backend": backend,
-                    "effective_model": checkpoint,
-                    "fallback_triggered": False,
-                    "latency_ms": 0.0,
-                    "gold_attested_in_corpus": False,
-                    "gold_attestations": [],
-                    "top1_attestations": [],
-                    "philological_reasoning": "",
-                    "retrieved_passages": [],
-                    "error": "Skipped (recompute_only: assente nel checkpoint)",
-                    "run_signature": run_sig,
-                }
+                results_by_id[case.case_id] = _make_skipped_case_record(
+                    case,
+                    checkpoint=checkpoint,
+                    mode_name=mode_name,
+                    backend=backend,
+                    run_signature=run_sig,
+                    error_message="Skipped (recompute_only: assente nel checkpoint)",
+                )
             print(
                 f"[{checkpoint} | {mode_name}] ricalcolo offline: {len(cached)}/{len(cases)} "
                 f"casi caricati da checkpoint ({len(pending_cases)} assenti)"
             )
         elif effective_workers <= 1 or len(pending_cases) <= 1:
             for case in pending_cases:
+                if eff_budget_tracker is not None and eff_budget_tracker.is_exceeded():
+                    spent, _ = eff_budget_tracker.snapshot()
+                    print(
+                        f"[{checkpoint} | {mode_name}] Cap budget raggiunto "
+                        f"(${spent:.4f} >= ${eff_budget_tracker.max_cost_usd:.4f}): arresto sicuro con resume."
+                    )
+                    break
                 rec = _run_case_for_mode(
                     case=case,
                     checkpoint=checkpoint,
@@ -1813,10 +1955,15 @@ def evaluate_model_on_rag_test_cases(
                     run_signature=run_sig,
                     max_transient_retries=eff_retries,
                     retry_base_delay=retry_base_delay,
+                    reasoning_effort=reasoning_effort,
+                    max_tokens=max_tokens,
                 )
                 results_by_id[case.case_id] = rec
-                if ckpt_path is not None and not rec.get("error"):
-                    _append_checkpoint_record(ckpt_path, rec)
+                if not rec.get("error"):
+                    if ckpt_path is not None:
+                        _append_checkpoint_record(ckpt_path, rec)
+                    if eff_budget_tracker is not None:
+                        eff_budget_tracker.add_cost(rec.get("cost_usd", 0.0))
                 done_total = len(results_by_id)
                 if done_total % 25 == 0 or done_total == len(cases):
                     print(
@@ -1832,11 +1979,20 @@ def evaluate_model_on_rag_test_cases(
                 f"[{checkpoint} | {mode_name}] avvio {len(pending_cases)} casi "
                 f"con workers={effective_workers} (cache hit: {len(cached)})"
             )
+            pending_iter = iter(pending_cases)
             with ThreadPoolExecutor(max_workers=effective_workers) as executor:
-                future_to_case = {
-                    executor.submit(
+                in_flight: dict[Any, RagTestCase] = {}
+
+                def _submit_next() -> bool:
+                    if eff_budget_tracker is not None and eff_budget_tracker.is_exceeded():
+                        return False
+                    try:
+                        nxt = next(pending_iter)
+                    except StopIteration:
+                        return False
+                    fut = executor.submit(
                         _run_case_for_mode,
-                        case=case,
+                        case=nxt,
                         checkpoint=checkpoint,
                         mode_name=mode_name,
                         lm=lm,
@@ -1851,29 +2007,62 @@ def evaluate_model_on_rag_test_cases(
                         run_signature=run_sig,
                         max_transient_retries=eff_retries,
                         retry_base_delay=retry_base_delay,
-                    ): case
-                    for case in pending_cases
-                }
-                for fut in as_completed(future_to_case):
-                    case = future_to_case[fut]
-                    rec = fut.result()
-                    with ckpt_lock:
-                        results_by_id[case.case_id] = rec
-                        new_done += 1
-                        if rec.get("error"):
-                            new_errors += 1
-                        elif ckpt_path is not None:
-                            _append_checkpoint_record(ckpt_path, rec)
-                        done_total = len(results_by_id)
-                        if done_total % 25 == 0 or done_total == len(cases):
-                            elapsed = max(1e-6, time.perf_counter() - t_mode_start)
-                            remaining = max(0, len(pending_cases) - new_done)
-                            eta_s = (elapsed / new_done) * remaining
-                            print(
-                                f"[{checkpoint} | {mode_name}] {done_total}/{len(cases)} casi completati "
-                                f"(workers={effective_workers}, cache hit: {len(cached)}, "
-                                f"errori: {new_errors}, ETA: {eta_s / 60.0:.1f}m)"
-                            )
+                        reasoning_effort=reasoning_effort,
+                        max_tokens=max_tokens,
+                    )
+                    in_flight[fut] = nxt
+                    return True
+
+                # Finestra scorrevole limitata a `effective_workers` per fermare subito il fan-out al cap di spesa
+                for _ in range(effective_workers):
+                    if not _submit_next():
+                        break
+
+                while in_flight:
+                    done_futs, _ = wait(set(in_flight.keys()), return_when=FIRST_COMPLETED)
+                    for fut in done_futs:
+                        case = in_flight.pop(fut)
+                        rec = fut.result()
+                        with ckpt_lock:
+                            results_by_id[case.case_id] = rec
+                            new_done += 1
+                            if rec.get("error"):
+                                new_errors += 1
+                            else:
+                                if ckpt_path is not None:
+                                    _append_checkpoint_record(ckpt_path, rec)
+                                if eff_budget_tracker is not None:
+                                    eff_budget_tracker.add_cost(rec.get("cost_usd", 0.0))
+                            done_total = len(results_by_id)
+                            if done_total % 25 == 0 or done_total == len(cases):
+                                elapsed = max(1e-6, time.perf_counter() - t_mode_start)
+                                remaining = max(0, len(pending_cases) - new_done)
+                                eta_s = (elapsed / new_done) * remaining
+                                print(
+                                    f"[{checkpoint} | {mode_name}] {done_total}/{len(cases)} casi completati "
+                                    f"(workers={effective_workers}, cache hit: {len(cached)}, "
+                                    f"errori: {new_errors}, ETA: {eta_s / 60.0:.1f}m)"
+                                )
+                        _submit_next()
+
+            if eff_budget_tracker is not None and eff_budget_tracker.is_exceeded():
+                spent, _ = eff_budget_tracker.snapshot()
+                print(
+                    f"[{checkpoint} | {mode_name}] Cap budget raggiunto "
+                    f"(${spent:.4f} >= ${eff_budget_tracker.max_cost_usd:.4f}): arresto sicuro con resume."
+                )
+
+        # Marca eventuali casi non eseguiti per superamento budget senza salvarli nel checkpoint JSONL
+        for case in cases:
+            if case.case_id not in results_by_id:
+                results_by_id[case.case_id] = _make_skipped_case_record(
+                    case,
+                    checkpoint=checkpoint,
+                    mode_name=mode_name,
+                    backend=backend,
+                    run_signature=run_sig,
+                    error_message="Skipped (budget cap reached: --max-cost-usd)",
+                )
 
         # Ricostruisce i record nell'ordine deterministico originale di `cases`
         records_by_mode[mode_name] = [results_by_id[case.case_id] for case in cases]
@@ -2065,6 +2254,9 @@ def evaluate_model_on_rag_test_cases(
                 "effective_model": r_with.get("effective_model", checkpoint),
                 "fallback_triggered": bool(r_with.get("fallback_triggered", False)),
                 "latency_ms": r_with.get("latency_ms", 0.0),
+                "input_tokens": int(r_with.get("input_tokens", 0) or 0),
+                "output_tokens": int(r_with.get("output_tokens", 0) or 0),
+                "cost_usd": round(float(r_with.get("cost_usd", 0.0) or 0.0), 6),
                 "error": r_with.get("error") or r_no.get("error") or r_comp.get("error"),
                 "gold_reasoning": case.gold_reasoning,
                 "gold_parallels": case.gold_parallels,
@@ -2091,7 +2283,7 @@ def evaluate_models_on_rag_test_dataset(
     models: Sequence[str] = ("CNR-ILC/gs-GreBerta", "CNR-ILC/gs-aristoBERTo", "CNR-ILC/gs-Logion"),
     lm_overrides: dict[str, dspy.BaseLM] | None = None,
     compiled_map: dict[str, str] | str | None = None,
-    backend: Literal["auto", "hf_api", "local", "openai_compatible"] = RAG_DEFAULT_BACKEND,
+    backend: Literal["auto", "hf_api", "local", "openai_compatible", "cloud_api"] = RAG_DEFAULT_BACKEND,
     retriever: GreekHybridRetriever | None = None,
     top_k_passages: int = RAG_TOP_K_PASSAGES,
     subset_size: int = 250,
@@ -2112,6 +2304,10 @@ def evaluate_models_on_rag_test_dataset(
     workers: int = 1,
     skip_compiled: bool = False,
     recompute_only: bool = False,
+    reasoning_effort: str | None = None,
+    max_tokens: int | None = None,
+    limit: int | None = None,
+    max_cost_usd: float | None = None,
 ) -> dict[str, Any]:
     """
     Orchestra audit, campionamento riproducibile (o caricamento di uno split train/test
@@ -2155,6 +2351,13 @@ def evaluate_models_on_rag_test_dataset(
             if manifest_path is not None:
                 save_subset_manifest(manifest_path, eval_cases, subset_summary, audit_report=audit_report)
 
+    if limit is not None and int(limit) > 0 and len(eval_cases) > int(limit):
+        # Applica lo smoke-test slice solo in memoria senza mai sovrascrivere il manifest fisso
+        eval_cases = eval_cases[: int(limit)]
+        subset_summary = dict(subset_summary)
+        subset_summary["actual_size"] = len(eval_cases)
+        subset_summary["limit"] = int(limit)
+
     audit_md = format_rag_test_audit_markdown(audit_report, subset_summary=subset_summary)
     print("\n" + audit_md + "\n")
     if audit_md_path:
@@ -2181,12 +2384,18 @@ def evaluate_models_on_rag_test_dataset(
         )
 
     parsed_compiled = _parse_compiled_map(compiled_map)
+    budget_tracker = _RunBudgetTracker(max_cost_usd)
     model_results: dict[str, dict[str, Any]] = {}
     for ckpt in models:
         ckpt_clean = ckpt.strip()
         if not ckpt_clean:
             continue
-        eff_fallback = allow_local_fallback
+        # I modelli cloud di frontiera non devono mai degradare silenziosamente a Ollama/BERT locali
+        eff_fallback = (
+            allow_local_fallback
+            if allow_local_fallback is not None
+            else (False if (backend == "cloud_api" or is_cloud_frontier_model(ckpt_clean)) else None)
+        )
         model_res = evaluate_model_on_rag_test_cases(
             cases=eval_cases,
             checkpoint=ckpt_clean,
@@ -2204,9 +2413,13 @@ def evaluate_models_on_rag_test_dataset(
             workers=workers,
             recompute_only=recompute_only,
             include_no_rag=include_no_rag,
+            reasoning_effort=reasoning_effort,
+            max_tokens=max_tokens,
+            budget_tracker=budget_tracker,
         )
         model_results[ckpt_clean] = model_res
 
+    run_spent_usd, budget_stopped = budget_tracker.snapshot()
     return {
         "dataset": str(csv_path),
         "top_k_passages": top_k_passages,
@@ -2218,6 +2431,12 @@ def evaluate_models_on_rag_test_dataset(
         "skip_compiled": bool(skip_compiled),
         "include_no_rag": bool(include_no_rag),
         "recompute_only": bool(recompute_only),
+        "reasoning_effort": reasoning_effort,
+        "max_tokens": max_tokens,
+        "limit": limit,
+        "max_cost_usd": max_cost_usd,
+        "run_spent_usd": run_spent_usd,
+        "budget_stopped": budget_stopped,
         "subset_manifest_path": str(manifest_path) if manifest_path else None,
         "split_manifest_path": str(split_manifest_path) if split_manifest_path else None,
         "eval_split": eval_split if split_manifest_path else None,
@@ -2502,6 +2721,45 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
                 f"| {mw.get('mean_reasoning_alignment_score', 0.0):.1f}% | {c_align} |"
             )
 
+    lines.extend(
+        [
+            "",
+            "## 8. Efficienza, Token e Costi API",
+            "",
+            "| Modello | Configurazione | Completati | Latenza Media (ms) | Input Token | Output Token | Costo Totale (USD) | Costo / 100 Casi (USD) | Cache Hit (%) |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for ckpt, res in models_map.items():
+        modes = res.get("modes", {})
+        for mode_key, label in (
+            ("no_rag", "No-RAG ($k=0$)"),
+            ("with_rag", f"**With-RAG ($k={top_k}$)**"),
+            ("with_rag_compiled", f"**With-RAG Compiled ($k={top_k}$)**"),
+        ):
+            if mode_key not in modes:
+                continue
+            m = modes[mode_key].get("overall", {})
+            lines.append(
+                f"| `{ckpt}` | {label} | {int(m.get('num_completed', 0))} "
+                f"| {m.get('mean_latency_ms', 0.0):.1f} "
+                f"| {int(m.get('total_input_tokens', 0)):,} "
+                f"| {int(m.get('total_output_tokens', 0)):,} "
+                f"| ${m.get('total_cost_usd', 0.0):.4f} "
+                f"| ${m.get('cost_per_100_cases_usd', 0.0):.4f} "
+                f"| {m.get('cache_hit_rate', 0.0):.1f}% |"
+            )
+
+    if report.get("budget_stopped"):
+        lines.extend(
+            [
+                "",
+                f"> **Nota budget**: esecuzione interrotta al raggiungimento di `--max-cost-usd={report.get('max_cost_usd')}` "
+                f"(spesa registrata nella run: `${report.get('run_spent_usd', 0.0):.4f}`). "
+                "I casi già completati sono salvati nei checkpoint JSONL per il resume incrementale.",
+            ]
+        )
+
     return "\n".join(lines)
 
 
@@ -2545,6 +2803,9 @@ def _save_rag_test_predictions_csv(report: dict[str, Any], csv_out_path: Path) -
                     "effective_model": rec.get("effective_model"),
                     "fallback_triggered": rec.get("fallback_triggered"),
                     "latency_ms": rec.get("latency_ms"),
+                    "input_tokens": rec.get("input_tokens", 0),
+                    "output_tokens": rec.get("output_tokens", 0),
+                    "cost_usd": rec.get("cost_usd", 0.0),
                     "error": rec.get("error"),
                     "corpus_attestations": att_str,
                     "gold_reasoning": rec.get("gold_reasoning"),
@@ -2571,7 +2832,7 @@ def main() -> None:
         "--backend",
         type=str,
         default=RAG_DEFAULT_BACKEND,
-        choices=["auto", "hf_api", "local", "openai_compatible"],
+        choices=["auto", "hf_api", "local", "openai_compatible", "cloud_api"],
         help="Backend di esecuzione dell'LLM",
     )
     parser.add_argument(
@@ -2759,6 +3020,31 @@ def main() -> None:
         action="store_true",
         help="Ricalcola tutte le metriche, l'attribuzione e la statistica dai soli checkpoint JSONL esistenti senza inferenze",
     )
+    parser.add_argument(
+        "--reasoning-effort",
+        type=str,
+        default=None,
+        choices=["none", "low", "medium", "high"],
+        help="Livello opzionale di reasoning/thinking per modelli cloud di frontiera",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Numero massimo di token generati dall'LLM (override provider-aware)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Limita in memoria il numero di casi valutati del subset/split (utile per smoke-test rapidi sui modelli a pagamento)",
+    )
+    parser.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=None,
+        help="Soglia massima di spesa USD per la run corrente; al raggiungimento arresta i nuovi casi preservando i checkpoint JSONL",
+    )
     args = parser.parse_args()
 
     if args.rag_test_csv:
@@ -2794,6 +3080,10 @@ def main() -> None:
             workers=max(1, args.workers),
             skip_compiled=args.skip_compiled,
             recompute_only=args.recompute_only,
+            reasoning_effort=args.reasoning_effort,
+            max_tokens=args.max_tokens,
+            limit=args.limit,
+            max_cost_usd=args.max_cost_usd,
         )
         if args.audit_only:
             return
@@ -2852,6 +3142,9 @@ def main() -> None:
             retriever=retriever,
             top_k_passages=max(1, args.top_k_passages),
             compiled_program_path=args.compiled_path,
+            allow_local_fallback=False if args.no_fallback else None,
+            reasoning_effort=args.reasoning_effort,
+            max_tokens=args.max_tokens,
         )
         md_report = format_rag_impact_markdown(report, model_name=args.lm)
         print("\n" + md_report + "\n")
@@ -2954,6 +3247,9 @@ def main() -> None:
         retriever=retriever,
         top_k_passages=args.top_k_passages,
         compiled_program_path=args.compiled_path,
+        allow_local_fallback=False if args.no_fallback else None,
+        reasoning_effort=args.reasoning_effort,
+        max_tokens=args.max_tokens,
     )
 
     md_table = format_rag_evaluation_markdown(results, model_name=args.lm)
