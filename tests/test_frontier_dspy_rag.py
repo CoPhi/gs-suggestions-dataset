@@ -143,6 +143,20 @@ def test_build_dspy_lm_openai_reasoning_guardrail_and_effort(monkeypatch: pytest
     assert lm_gpt5_high is not lm_gpt5
     assert lm_gpt5_high.kwargs.get("reasoning_effort") == "high"
 
+    # Modelli reasoning recenti (inclusa famiglia gpt-6.2-astra)
+    lm_gpt6 = build_dspy_lm(
+        checkpoint="openai/gpt-6.2-astra",
+        backend="cloud_api",
+        temperature=0.2,
+        reasoning_effort="medium",
+    )
+    assert lm_gpt6.model == "openai/gpt-6.2-astra"
+    assert lm_gpt6.kwargs.get("temperature") is None
+    assert (
+        lm_gpt6.kwargs.get("max_completion_tokens") or lm_gpt6.kwargs.get("max_tokens") or 0
+    ) >= 16000
+    assert lm_gpt6.kwargs.get("reasoning_effort") == "medium"
+
     # Modelli cloud non-reasoning usano 4096 (default) o 8192 (con reasoning_effort attivo)
     lm_claude_default = build_dspy_lm(checkpoint="anthropic/claude-opus-4-6", backend="cloud_api")
     lm_claude_think = build_dspy_lm(
@@ -407,9 +421,9 @@ def test_api_supported_rag_lms_opt_in_frontier_and_model_schema(monkeypatch: pyt
         monkeypatch.delenv(env_name, raising=False)
 
     base_ids = {m["id"] for m in get_supported_rag_lms()}
-    assert "anthropic/claude-opus-4-6" not in base_ids
-    assert "openai/gpt-5.4" not in base_ids
-    assert "gemini/gemini-2.5-pro" not in base_ids
+    assert "anthropic/claude-opus-5-5" not in base_ids
+    assert "openai/gpt-6.2-astra" not in base_ids
+    assert "gemini/gemini-4-carbon" not in base_ids
 
     # Con chiavi configurate, compaiono solo i provider attivi senza esporre chiavi o nomi env
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
@@ -420,13 +434,13 @@ def test_api_supported_rag_lms_opt_in_frontier_and_model_schema(monkeypatch: pyt
     assert resp.status_code == 200
     payload = resp.json()["models"]
     ids = {m["id"] for m in payload}
-    assert "anthropic/claude-opus-4-6" in ids
-    assert "gemini/gemini-2.5-pro" in ids
-    assert "openai/gpt-5.4" not in ids
+    assert "anthropic/claude-opus-5-5" in ids
+    assert "gemini/gemini-4-carbon" in ids
+    assert "openai/gpt-6.2-astra" not in ids
     for item in payload:
         assert "required_env_vars" not in item
 
-    rag_model = RAGModel(CHECKPOINT="openai/gpt-5.4", BACKEND="cloud_api", TYPE="RAG")
+    rag_model = RAGModel(CHECKPOINT="openai/gpt-6.2-astra", BACKEND="cloud_api", TYPE="RAG")
     assert rag_model.BACKEND == "cloud_api"
 
 

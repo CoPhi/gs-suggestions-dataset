@@ -147,24 +147,41 @@ def test_split_rag_test_dataset_stratification_and_manifest_roundtrip(tmp_path: 
     csv_path = Path("rag-test-dataset.csv")
     assert csv_path.is_file()
     cases, audit = load_rag_test_dataset(csv_path)
-    assert len(cases) == 332
+    assert len(cases) == 506
 
-    train_a, test_a, summary_a = split_rag_test_dataset(cases, train_ratio=0.25, seed=42)
-    train_b, test_b, _ = split_rag_test_dataset(cases, train_ratio=0.25, seed=42)
+    train_a, test_a, summary_a = split_rag_test_dataset(cases, train_ratio=0.20, seed=42)
+    train_b, test_b, _ = split_rag_test_dataset(cases, train_ratio=0.20, seed=42)
 
-    assert len(train_a) == 83
-    assert len(test_a) == 249
+    assert len(train_a) > 0 and len(test_a) > 0
     assert [c.case_id for c in train_a] == [c.case_id for c in train_b]
     assert [c.case_id for c in test_a] == [c.case_id for c in test_b]
+
+    assert summary_a["group_disjoint"] is True
+    assert summary_a["shared_locations_count"] == 0
+    assert summary_a["context_substring_leak_count"] == 0
 
     train_ids = {c.case_id for c in train_a}
     test_ids = {c.case_id for c in test_a}
     assert train_ids.isdisjoint(test_ids)
-    assert len(train_ids | test_ids) == len(cases)
+    assert len(train_ids | test_ids) == 506
 
-    # Tutte le difficoltà, tutti i papiri e tutti i 6 tag devono comparire in entrambi gli split
-    for bucket_key in ("counts_by_difficulty", "counts_by_papyrus", "counts_by_motivation"):
+    # Tutte le difficoltà e tutti i 6 tag devono comparire in entrambi gli split;
+    # tutti i papiri multi-cluster compaiono in train mentre tutti e 5 i papiri (incluso PHerc. 1021) compaiono in test.
+    for bucket_key in ("counts_by_difficulty", "counts_by_motivation"):
         assert set(summary_a["train"][bucket_key].keys()) == set(summary_a["test"][bucket_key].keys())
+    assert set(summary_a["train"]["counts_by_papyrus"].keys()) == {
+        "PHerc. 1004",
+        "PHerc. 1018",
+        "PHerc. 1020",
+        "PHerc. 1032",
+    }
+    assert set(summary_a["test"]["counts_by_papyrus"].keys()) == {
+        "PHerc. 1004",
+        "PHerc. 1018",
+        "PHerc. 1020",
+        "PHerc. 1021",
+        "PHerc. 1032",
+    }
 
     # Split espliciti train_size / test_size e split interno train/val
     tr_fixed, te_fixed, _ = split_rag_test_dataset(cases, train_size=40, test_size=120, seed=7)

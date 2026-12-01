@@ -1,0 +1,230 @@
+# Scientific Evaluation Protocol: Quantifying the Impact of Retrieval-Augmented Generation for Ancient Greek Papyrological Text Infilling
+
+> **Target Venue Style**: Computational Linguistics / Digital Humanities (ACL, EMNLP, LREC, CHR)  
+> **Primary Research Question (RQ)**: *"What is the empirical impact of Retrieval-Augmented Generation (RAG) on an automated suggestion system for Ancient Greek lacuna infilling, across architectural families and relative to a frontier-model upper bound?"*
+
+---
+
+## 1. Research Question & Falsifiable Hypotheses
+
+Ancient Greek literary papyri—particularly the carbonized Herculaneum rolls (*P.Herc.*) transmitted without continuous word spacing (*scriptio continua*)—present severe textual lacunae. Classical editors restore missing spans by jointly enforcing spatial estimates (number of missing letters), morpho-syntactic constraints, genre conventions, and attested parallel passages (*loci similes*).
+
+To isolate the causal contribution of external retrieval ($\Delta\text{RAG}$) from parametric language knowledge, static lexical filtering, and in-context task alignment ($\Delta\text{ICL}$), we formulate five falsifiable hypotheses:
+
+- **$H_1$ (Overall RAG Efficacy)**: Augmenting infilling models with hybrid multi-corpus passage retrieval ($k=5$ *loci similes*) and attestation-aware calibration yields statistically significant gains in strict **Top-1** and **Top-5 Exact Match** (exact binomial McNemar test, Holm–Bonferroni corrected $p_{\text{Holm}} < 0.05$) across all four architectural families (BERT MLMs, character-level BigBird/Ithaca, Open-Weights 70B LLMs, and Frontier Cloud LLMs).
+- **$H_2$ (Retrieval vs. Static Lexicon Decomposition)**: The gain of the full RAG pipeline exceeds that of a static morphological dictionary alone ($\text{Pure No-RAG} \to +\text{TLG Lexicon} \to +\text{Full RAG}$), demonstrating that contextual *loci similes* provide signal beyond lexical validity checks.
+- **$H_3$ (Corpus-Mediated Causal Mechanism)**: Gains concentrate in the **Gold in Top-$k$ Passages** tier of the 3-tier attribution matrix, whereas the **Unattested in Corpus** tier exhibits near-zero $\Delta\text{RAG}$ (ruling out spurious prompt-length or formatting artifacts).
+- **$H_4$ (Architecture-Dependent Scaling & Frontier Upper Bound)**: Smaller encoder-only models (`gs-GreBerta`, `gs-aristoBERTo`, `gs-Logion`) experience the largest relative $\Delta\text{RAG}$ lift due to limited parametric memory, while Frontier Cloud LLMs (`anthropic/claude-opus-5-5`, `openai/gpt-6.2-astra`, `gemini/gemini-4-carbon`) establish an empirical **Upper Bound** in both `No-RAG` and `With-RAG`, quantifying the remaining headroom between local deployable models and state-of-the-art reasoning models.
+- **$H_5$ (Orthogonality of ICL and RAG)**: On 70B Open-Weights LLMs, a 2×2 factorial ablation ($\{\text{Zero-Shot}, \text{ICL}\} \times \{\text{No-RAG}, \text{With-RAG}\}$) confirms that symmetric $k$-NN In-Context Learning improves task-format adherence and reasoning alignment, while $\Delta\text{RAG}$ remains positive and significant under both prompting regimes.
+
+---
+
+## 2. Dataset Curation, Automated Hygiene & Leakage-Free Partitioning
+
+### 2.1 Source Benchmark (`rag-test-dataset.csv`)
+
+The evaluation dataset comprises expert-annotated philological records from five Herculaneum papyri (`PHerc. 1032`, `PHerc. 1004`, `PHerc. 1020`, `PHerc. 1018`, `PHerc. 1021`), annotated with:
+- Lacuna context (`Frammento Testuale`), expected character length (`*...*` dots and `Spazio in Lacuna`), canonical character supplement (`Supplemento Caretteri`), reconstructed word (`Supplemento Parole`), and plausible editorial alternatives (`Integrazioni plausibili alternative`).
+- Papyrological difficulty tier (`Difficoltà` $\in \{1, 2, 3\}$), primary justification tags (`Motivazione Principale per la scelta`: `spazio`, `grammatica`, `sintassi`, `paleografia`, `attestazioni`, `contesto`), grammatical/syntactic rationale, parallel passages (`Attestazione e Luoghi Paralleli`), and macro-context notes.
+
+### 2.2 Automated Hygiene & Quarantine Funnel
+
+Deterministic ingestion in [`models/rag/rag_test_dataset.py`](../models/rag/rag_test_dataset.py) (`load_rag_test_dataset`) applies a transparent curation funnel without silently altering canonical gold labels:
+
+1. **Empty Row Filtering**: `1,000` raw CSV rows $\rightarrow$ `461` empty rows excluded $\rightarrow$ `539` populated records.
+2. **Mechanical Normalization (`75` records sanitized)**:
+   - Conversion of legacy `*...*` / bare `..` / inline `*<text>*` gap markers to standardized `[...]` Leiden masks, plus secondary-gap `<UNK>` disambiguation for multi-lacuna contexts.
+   - Removal of stray editorial brackets (`[`, `]`) outside the target gap and disambiguation of slash-separated multi-gold annotations (`/`).
+   - **Intra-token Latin Homoglyph Sanitization** (`_fix_latin_homoglyphs_in_greek_text`): repairs keyboard homoglyphs (e.g., ASCII `c, o, M, i` inside Greek tokens such as `Mέντωρ` $\rightarrow$ `Μέντωρ`, `λέγουcιν` $\rightarrow$ `λέγουσιν`, `*.......*oδε` $\rightarrow$ `*.......*οδε`) across `Frammento Testuale`, `Supplemento Caretteri`, and `Supplemento Parole` while strictly preserving control tokens (`<UNK>`, `UNK`). This eliminates tokenization corruption in BERT/Ithaca/BM25 and recovers false-positive quarantines (e.g., `gs-0398`).
+3. **Consistency Quarantine (`33` records excluded)**:
+   - Missing canonical gold / open alternatives only (`5` cases) and genuine editorial inconsistencies between `Supplemento Caretteri`, `Supplemento Parole`, and flanking word affixes (`28` cases, e.g., prefix/suffix boundary duplications or character-count mismatches such as `gs-0391`). Quarantined items are logged in [`eval/results/rag_test_dataset_audit.md`](../eval/results/rag_test_dataset_audit.md) for human philological review rather than patched programmatically.
+4. **Final Valid Pool**: **`506` valid cases** (`Diff. 1: 210`, `Diff. 2: 194`, `Diff. 3: 102`; `99` multi-word lacunae; `82` with annotated plausible alternatives).
+
+### 2.3 Union-Find Group-Disjoint Split (`20%` ICL/Dev vs. `80%` Held-Out Test)
+
+Multiple lacunae frequently originate from the **same papyrus column** (`(papyrus, location)`) or overlapping sliding context windows. Standard row-level random/stratified splitting causes severe **intra-column data leakage** (in our audit, row-level splitting exposed `74.4%` of test items to a shared column and `47.0%` to `>=25`-character contiguous Greek text overlaps with training examples, leaking the exact missing text).
+
+To guarantee zero leakage, `build_case_context_clusters` and `split_rag_test_dataset(..., group_disjoint=True)` in [`models/rag/rag_test_dataset.py`](../models/rag/rag_test_dataset.py) partition cases at the **column/context cluster level**:
+
+1. **Connected-Component Clustering**: A Union-Find graph merges two valid cases if they share a non-empty `(papyrus, location)` OR belong to the same papyrus and share any contiguous normalized Greek substring of $\ge 25$ base characters (`has_greek_substring_overlap`). This yields **`58` disjoint clusters** across the `506` cases.
+2. **Stratified Cluster Allocation** (`seed=42`, target `train_ratio=0.20`): Multi-cluster papyri (`PHerc. 1004`, `1018`, `1020`, `1032`) contribute proportional clusters to the ICL/Dev Bank while preserving $\ge 1$ cluster per papyrus in Test, optimizing difficulty balance and rare `motivation_tags` coverage. Single-cluster papyri (`PHerc. 1021`, `4` cases) are assigned strictly to Test as an **unseen-scroll out-of-distribution (OOD)** probe.
+
+| Split | Clusters | Cases (%) | Diff. 1 | Diff. 2 | Diff. 3 | Multi-Word | Shared Columns | $\ge 25$-char Substring Overlap |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **ICL / Dev Bank (`train`)** | 12 | **105** (20.8%) | 45 | 40 | 20 | 21 | — | — |
+| **Held-Out Test (`test`)** | 46 | **401** (79.2%) | 165 | 154 | 82 | 78 | **0** | **0** |
+| **Total Valid Pool** | **58** | **506** (100.0%) | **210** | **194** | **102** | **99** | **0** | **0** |
+
+*Test distribution by papyrus*: `PHerc. 1032` (`156`), `PHerc. 1004` (`145`), `PHerc. 1020` (`77`), `PHerc. 1018` (`19`), `PHerc. 1021` (`4`, unseen-scroll OOD). The deterministic manifest with source CSV SHA-256 checksum is locked at [`eval/results/rag_test_split_20_80.json`](../eval/results/rag_test_split_20_80.json).
+
+---
+
+## 3. Multi-Corpus Hybrid Retrieval & Isolated IR Benchmark
+
+### 3.1 Corpus Composition & Hybrid Retriever
+
+The retrieval index ([`models/rag/index/hybrid_meta.json`](../models/rag/index/hybrid_meta.json)) stores **`20,000` stratified passages** (`13,000` TLG literary works from `1,374` sources, `4,000` DCLP literary papyri, `3,000` DDbDP documentary papyri) queried with `top_k_passages = 5` and strict anti-leakage query-overlap filtering (`exclude_query_overlap=True` in [`models/rag/retriever.py`](../models/rag/retriever.py)). Retrieval combines:
+- **Lexical BM25** (`w=0.55`): word tokens + character $3$–$5$-grams for partial intra-word affixes.
+- **Dense Semantic Search** (`w=0.45`): `CNR-ILC/gs-GreBerta` mean-pooled embeddings over lacuna-centered multi-view queries (`build_centered_dense_query`).
+- **Dual-Path Multi-Word Span Matcher**: zero-rebuild CSR scan for 2–4 word sequences matching surviving word boundaries.
+
+### 3.2 Isolated IR Ablation Results on the 401-Case Test Split (Zero LLM Calls)
+
+Executed via `make rag-eval-retrieval` ([`eval/results/rag_test_retrieval_evaluation.md`](../eval/results/rag_test_retrieval_evaluation.md)):
+- **Corpus Ceiling** (gold attested anywhere in the `20,000`-passage index): **`298 / 401` (`74.31%`)**.
+- **Cases with evaluable `gold_parallels`**: **`252`**.
+
+| Retriever Configuration | Hit@1 (%) | Hit@3 (%) | Hit@5 (%) | Hit@10 (%) | Hit@20 (%) | MRR@20 (%) | nDCG@5 (%) | Cond. Recall@5 (%) | Author/Parallel Hit@5 (%) | Latency (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BM25-only (1.0 / 0.0)` | 27.68% | 42.39% | **48.63%** | 56.86% | 62.59% | 37.12% | 26.85% | 65.44% | 40.08% | 41.2 |
+| `Dense-only (0.0 / 1.0)` | 12.22% | 17.71% | **21.70%** | 26.93% | 32.42% | 16.76% | 10.48% | 29.19% | 28.17% | 127.3 |
+| **`Hybrid RRF (0.55 / 0.45)`** | 20.45% | 33.42% | **42.64%** | 53.87% | 59.60% | 29.78% | 19.99% | 57.38% | 35.32% | 132.0 |
+
+*McNemar Exact Tests on `Hit@5`*: `Hybrid RRF` strongly outperforms `Dense-only` (`+84` net gain, `97` helped vs. `13` hurt, $p < 10^{-6}$ `***`), while `BM25-only` outperforms `Hybrid RRF` (`-24` net gain, `15` helped vs. `39` hurt, $p = 0.001496$ `**`) because `gs-GreBerta` is an MLM without contrastive bi-encoder fine-tuning. Nevertheless, `Hybrid RRF` contributes `15` unique retrieved hits missed by lexical matching alone, and reaches `52.73%` `Hit@5` on Diff. 1 vs. `21.95%` on Diff. 3 (`48.61%` single-word vs. `17.95%` multi-word).
+
+---
+
+## 4. Model Cohort (9 Models Across 4 Architectural Families)
+
+Every model is evaluated under identical test-set conditions (`N = 401`) on both `No-RAG` ($k=0$) and `With-RAG` ($k=5$):
+
+| Family | Model Identifier | Paradigm & Context Window | Inference Backend | Role in Study |
+| :--- | :--- | :--- | :--- | :--- |
+| **Local BERT MLM** | `CNR-ILC/gs-GreBerta` | Domain-adapted Greek BERT + HCB Beam Search + PLL | `neuro_lexical` (local) | Primary lightweight encoder baseline + RAG |
+| **Local BERT MLM** | `CNR-ILC/gs-aristoBERTo` | Greek BERT MLM + HCB Beam Search + PLL | `neuro_lexical` (local) | Architectural sensitivity across BERT checkpoints |
+| **Local BERT MLM** | `CNR-ILC/gs-Logion` | Greek BERT MLM + HCB Beam Search + PLL | `neuro_lexical` (local) | Architectural sensitivity across BERT checkpoints |
+| **Local Char-Level** | `CNR-ILC/gs-ithaca-tlg` | BigBird character-level Transformer + Ithaca HCB + PLL | `neuro_lexical` (local JAX) | Domain SOTA character-level baseline + RAG |
+| **Open-Weights LLM** | `Qwen/Qwen2.5-72B-Instruct` | 72B generative instruct LLM (DSPy `GreekInfillingSignature`) | `hf_api` (remote) | Open-weights generative baseline + 2×2 ICL ablation |
+| **Open-Weights LLM** | `meta-llama/Llama-3.3-70B-Instruct` | 70B generative instruct LLM (DSPy `GreekInfillingSignature`) | `hf_api` (remote) | Cross-family open-weights LLM + 2×2 ICL ablation |
+| **Frontier Upper Bound** | `anthropic/claude-opus-5-5` | Frontier cloud reasoning model (`reasoning_effort="medium"`) | `cloud_api` (Anthropic) | Empirical upper bound (Anthropic) |
+| **Frontier Upper Bound** | `openai/gpt-6.2-astra` | Frontier cloud reasoning model (`reasoning_effort="medium"`) | `cloud_api` (OpenAI) | Empirical upper bound (OpenAI) |
+| **Frontier Upper Bound** | `gemini/gemini-4-carbon` | Frontier cloud reasoning model (`reasoning_effort="medium"`) | `cloud_api` (Google) | Empirical upper bound (Google) |
+
+*Cross-Provider Parity Guardrail*: Setting `reasoning_effort="medium"` explicitly across all three Frontier models harmonizes reasoning-token allocation and invokes provider-aware constraints in [`models/rag/lm.py`](../models/rag/lm.py) (`temperature=None`, `max_tokens >= 16000` for OpenAI reasoning models, `max_tokens=8192` for Anthropic/Gemini), preventing truncation of structured CoT outputs. Local fallback is disabled (`--no-fallback`) for all remote/cloud LLMs to forbid silent degradation.
+
+---
+
+## 5. Experimental Design & Confound Isolation
+
+```mermaid
+flowchart LR
+    CSV["rag-test-dataset.csv (1,000 rows)"] --> HYG["Audit & Homoglyph Hygiene (506 valid / 33 quarantined)"]
+    HYG --> CLUS["Union-Find Clusters (58 column/context groups)"]
+    CLUS -->|"20% (12 clusters)"| ICL["ICL / Dev Bank (105 cases)"]
+    CLUS -->|"80% (46 clusters)"| TEST["Held-Out Test Set (401 cases)"]
+    ICL --> KNN["GreekIclExampleBank (m=4 label-free k-NN)"]
+    TEST --> NORAG["Pure Parametric No-RAG (k=0, no TLG lexicon)"]
+    TEST --> WITHRAG["With-RAG (k=5 hybrid RRF + TLG calibration)"]
+    KNN -->|"retrieved_passages=[]"| NORAG
+    KNN -->|"retrieved_passages=k5"| WITHRAG
+    NORAG -->|"Offline 0-call rescore"| LEX["+TLG Lexicon (no_rag_lexicon)"]
+    NORAG --> STAT["Paired McNemar + Holm-Bonferroni + Bootstrap 95% CI + 3-Tier Attribution"]
+    LEX --> STAT
+    WITHRAG --> STAT
+```
+
+### 5.1 Pure Parametric `No-RAG` vs. Offline `+TLG Lexicon` Decomposition
+
+In `fill_mask_rag` ([`models/rag/inference.py`](../models/rag/inference.py)), `enable_lexicon_calibration` defaults to `bool(has_retriever_context)`. Consequently:
+- **`No-RAG` (`no_rag`)** is **strictly parametric**: neither the retrieval index nor the external TLG lexicon (`tlg.wl.gz`) is used to re-rank candidates. Uncalibrated candidate scores are persisted in JSONL checkpoints (`uncalibrated_candidates`).
+- **`No-RAG + TLG Lexicon` (`no_rag_lexicon`)** is computed **deterministically offline at zero model calls** via `recompute_lexicon_ablation_records` ([`models/rag/evaluation.py`](../models/rag/evaluation.py)), applying `check_tlg_attestation` + `calibrate_candidate_attestation_score(..., attestations=[])` + softmax ($\tau = 0.28$). This cleanly decomposes total lift into $\Delta_{\text{Lexicon}}$ (`no_rag` $\rightarrow$ `no_rag_lexicon`) and $\Delta_{\text{Context RAG}}$ (`no_rag_lexicon` $\rightarrow$ `with_rag`).
+
+### 5.2 Symmetric Dynamic $k$-NN In-Context Learning (`GreekIclExampleBank`)
+
+For generative LLMs, comparing `No-RAG (0-shot)` against `With-RAG (ICL)` confounds $\Delta\text{RAG}$ with $\Delta\text{ICL}$. [`models/rag/icl.py`](../models/rag/icl.py) resolves this via `GreekIclExampleBank` ($m=4$ demos per query, injected thread-safely per call without mutating shared predictor state):
+
+1. **Label-Free Exemplar Scoring** (uses **only** runtime-observable query features; never accesses gold `difficulty` or `is_multi_word`):
+   $$S(q, e) = 0.30\,\mathbb{I}[g(q)=g(e)] + 0.25\,\max\!\left(0, 1 - \frac{|\ell_q - \ell_e|}{8}\right) + 0.15\,\text{Jaccard}(C_q, C_e) + 0.30\,\frac{1 + \cos(\mathbf{v}_q, \mathbf{v}_e)}{2}$$
+   where $g(\cdot) \in \{\text{word}, \text{suffix}, \text{default}\}$ is the morphological gap policy, $\ell$ is the centered character length, $C$ is the `<cla>` category set, and $\mathbf{v}$ is the L2-normalized embedding of the lacuna-centered context window.
+2. **Diversity Guardrail**: When `max_chars >= 4` and $m \ge 2$, if none of the top-$m$ exemplars is multi-word, slot $m$ is replaced by the highest-scoring multi-word exemplar from the ICL bank.
+3. **Hard Anti-Leakage Filter**: Excludes any exemplar matching `case_id`, sharing `(papyrus, location)`, or sharing $\ge 25$ Greek characters with $q$.
+4. **Strict Pairing Between Conditions**: `No-RAG + ICL` and `With-RAG + ICL` receive the **exact same $m=4$ exemplar IDs** (`icl_demo_ids`), restricted strictly to `GreekInfillingSignature` fields (zero diplomatic ink-trace notes or training-only tags). In `No-RAG + ICL`, demos have `retrieved_passages = []` and CoT restricted to internal axes (`include_attestations=False`), whereas in `With-RAG + ICL` they include retrieved passages and parallel citations.
+5. **2×2 Factorial Ablation on Open LLMs** (`--ablate-zero-shot`): Evaluates `no_rag_zeroshot` and `with_rag_zeroshot` alongside `no_rag` (+ICL) and `with_rag` (+ICL) on `Qwen2.5-72B` and `Llama-3.3-70B`, quantifying $\Delta\text{ICL}$ and interaction $\Delta\Delta = \Delta\text{RAG}_{\text{ICL}} - \Delta\text{RAG}_{\text{0-shot}}$ without doubling Frontier API costs.
+
+### 5.3 Input Constraint Regimes
+
+- **Primary Realistic Regime (`dots_adaptive` + `<cla>`)**: Uses the papyrologist's dot-count estimate, adding $\pm 1$ character tolerance only when `Spazio in Lacuna` explicitly notes uncertainty (`98.6%` gold length coverage on the dataset), and passes roll-level TLG genre categories (`<cla>`: `phil.`, `rhet.`, `biogr.`) symmetrically to both `No-RAG` and `With-RAG`.
+- **Sensitivity Regime (`gold_oracle`)**: Runs via `make rag-eval-dataset-oracle` on the 4 local models (`BERT` + `Ithaca`) using exact gold character length, enabling direct methodological comparison with *Ithaca* (Assael et al., 2022).
+
+---
+
+## 6. Metrics, Attribution, Statistical Testing & Reproducible Runbook
+
+### 6.1 Evaluation Metrics
+
+All string comparisons fold case and strip diacritics and zero-width characters (`_strict_norm`).
+- **Strict Exact Match (`Top-K`, $K \in \{1, 5, 10, 20\}$)**: Fraction of test cases where any canonical gold target appears in the top-$K$ predictions.
+- **Plausible-Aware Accuracy (`Plausible Top-K`)**: Match against $\text{Gold} \cup \text{Alternatives}$, capturing editorial plurality in damaged papyri.
+- **Mean Reciprocal Rank (`MRR`, %)** and **Character Accuracy (`1 - CER`, %)** at Top-1.
+- **Spatial Constraint Compliance (`Len@1`, `Len@5`)**: Share of predictions satisfying $[\text{min\_chars}, \text{max\_chars}]$ in *scriptio continua*.
+- **Passage & Corpus Grounding (`Ground@1`)** and **CoT Reasoning Alignment (`Reason. Align`, %)** via `score_dataset_reasoning_alignment`.
+- **Efficiency & Cost**: Mean per-case latency (ms), input/output tokens, DSPy cache-hit rate, and estimated USD cost per 100 cases (`litellm.cost_per_token`).
+
+### 6.2 Three-Tier Causal Attribution Matrix
+
+Every test case is partitioned into three mutually exclusive retrieval tiers based on the `with_rag` run:
+1. **`Gold in Top-5 Passages`**: The target form is explicitly attested within the top-5 retrieved passages presented to the model.
+2. **`In Corpus Index Only`**: The target form exists in the `20,000`-passage global index, but the retriever failed to rank it within the top-5 passages.
+3. **`Unattested in Corpus`**: The target form is absent from the `20,000`-passage RAG index (`25.69%` of test cases).
+
+### 6.3 Paired Statistical Inference & Multiple-Testing Control
+
+For every paired comparison (`No-RAG vs. With-RAG`, `No-RAG vs. +TLG Lexicon`, `+TLG Lexicon vs. With-RAG`, `0-shot vs. ICL`) on $N$ completed pairs:
+- **Exact Two-Sided Binomial McNemar Test** (`compute_mcnemar_exact`): Computes exact binomial $p$-value in log-space over discordant pairs ($b = \text{Helped}$, $c = \text{Hurt}$).
+- **Holm–Bonferroni Step-Down Correction** (`compute_holm_bonferroni`): Controls the Family-Wise Error Rate ($\alpha = 0.05$) across the $M=9$ evaluated models per metric (`Top-1`, `Top-5`, `Plausible Top-1`, `Plausible Top-5`), reporting adjusted $p_{\text{Holm}}$ and significance markers (`***` $<0.001$, `**` $<0.01$, `*` $<0.05$, `ns`).
+- **Paired Bootstrap 95% Confidence Intervals** (`compute_paired_bootstrap_ci`, $B = 2{,}000$, `seed = 42`): Non-parametric 2.5th–97.5th percentile CIs for paired $\Delta$ on accuracy, MRR, and character accuracy.
+
+### 6.4 Paper-Ready LaTeX Table Schemas
+
+**Table 1: Main Cross-Family Benchmark (`No-RAG` vs. `With-RAG`, $N=401$, `dots_adaptive`)**
+
+```latex
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{llrrrrrr}
+\toprule
+\textbf{Family} & \textbf{Model} & \textbf{No-RAG Top-1} & \textbf{With-RAG Top-1} & $\Delta$ \textbf{Top-1 [95\% CI]} & \textbf{With-RAG Top-5} & \textbf{MRR} & $p_{\text{Holm}}$ \\
+\midrule
+Local BERT & gs-GreBerta & -- & -- & -- & -- & -- & -- \\
+Local BERT & gs-aristoBERTo & -- & -- & -- & -- & -- & -- \\
+Local BERT & gs-Logion & -- & -- & -- & -- & -- & -- \\
+Local Char & gs-ithaca-tlg & -- & -- & -- & -- & -- & -- \\
+\midrule
+Open LLM & Qwen2.5-72B (ICL) & -- & -- & -- & -- & -- & -- \\
+Open LLM & Llama-3.3-70B (ICL) & -- & -- & -- & -- & -- & -- \\
+\midrule
+Frontier UB & Claude Opus 5.5 (ICL) & -- & -- & -- & -- & -- & -- \\
+Frontier UB & GPT Astra 6.2 (ICL) & -- & -- & -- & -- & -- & -- \\
+Frontier UB & Gemini 4 Carbon (ICL) & -- & -- & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\caption{Impact of Hybrid RAG ($k=5$) on the 401-case group-disjoint Herculaneum papyri test set.}
+\end{table*}
+```
+
+### 6.5 Reproducible Execution Runbook (`Makefile`)
+
+1. **Zero-Cost Preparation & Retrieval Ablation** *(already executed and verified)*:
+   ```bash
+   make rag-split-dataset      # Generates eval/results/rag_test_split_20_80.json + audit report
+   make rag-eval-retrieval     # Evaluates BM25 vs Dense vs Hybrid RRF on N=401 test split
+   ```
+2. **Local Models Evaluation (Zero API Cost, Local GPU)**:
+   ```bash
+   make rag-eval-dataset           # BERT (x3) + Ithaca on N=401 test split (dots_adaptive)
+   make rag-eval-dataset-oracle    # Sensitivity analysis under gold_oracle on local models
+   ```
+3. **Open-Weights 70B LLMs + 2×2 ICL Ablation** *(requires `HF_TOKEN` Inference Providers quota)*:
+   ```bash
+   make rag-eval-dataset-llm       # Qwen2.5-72B & Llama-3.3-70B (ICL k=4 + 0-shot 2x2 ablation)
+   ```
+4. **Frontier Upper Bound Smoke-Test & Full Evaluation** *(paid cloud APIs; start with `--limit` & `--max-cost-usd`)*:
+   ```bash
+   make rag-eval-dataset-frontier RAG_TEST_FRONTIER_LIMIT=10 RAG_TEST_FRONTIER_MAX_COST_USD=5.0
+   make rag-eval-dataset-frontier RAG_TEST_FRONTIER_MAX_COST_USD=120.0
+   ```
+5. **Publication Figures Generation (`fig1`–`fig8` PNG 300 DPI + SVG)**:
+   ```bash
+   make rag-plot-dataset
+   ```

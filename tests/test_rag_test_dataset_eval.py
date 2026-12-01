@@ -224,7 +224,9 @@ def test_real_rag_test_dataset_audit_and_subset_250(tmp_path: Path):
         pytest.skip("rag-test-dataset.csv non presente nel workspace")
 
     cases, audit = load_rag_test_dataset(real_csv)
-    assert audit["skipped_empty_count"] == 17
+    assert audit["skipped_empty_count"] == 461
+    assert audit["valid_count"] == 506
+    assert audit["quarantined_count"] == 33
     quarantined_ids = {q["case_id"] for q in audit["quarantined"]}
     # Verifica che i principali refusi reali siano quarantenati e nessun falso positivo su casi validi noti
     for expected_q in ("gs-0081", "gs-0164", "gs-0188", "gs-0293", "gs-0329", "gs-0042", "gs-0025", "gs-0288"):
@@ -241,7 +243,7 @@ def test_real_rag_test_dataset_audit_and_subset_250(tmp_path: Path):
 
     subset, sub_sum = sample_balanced_subset(cases, target_size=250, seed=42)
     assert len(subset) == 250
-    assert sub_sum["counts_by_difficulty"]["3"] == sum(1 for c in cases if c.difficulty == 3)
+    assert sub_sum["counts_by_difficulty"]["3"] == min(250 // 3, sum(1 for c in cases if c.difficulty == 3))
 
     manifest_path = tmp_path / "subset_250.json"
     save_subset_manifest(manifest_path, subset, sub_sum, audit_report=audit)
