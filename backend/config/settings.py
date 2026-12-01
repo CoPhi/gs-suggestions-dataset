@@ -202,19 +202,19 @@ RAG_SUPPORTED_LMS: list[dict[str, Any]] = [
 # Preset opt-in per modelli cloud di frontiera (Anthropic, OpenAI, Google Gemini):
 # restano nascosti all'utente finale (Thin-Client) finché la relativa API key non è configurata nel .env server-side.
 RAG_FRONTIER_ANTHROPIC_MODEL = os.getenv(
-    "RAG_FRONTIER_ANTHROPIC_MODEL", "anthropic/claude-opus-4-6"
+    "RAG_FRONTIER_ANTHROPIC_MODEL", "anthropic/claude-opus-5-5"
 )
 RAG_FRONTIER_OPENAI_MODEL = os.getenv(
-    "RAG_FRONTIER_OPENAI_MODEL", "openai/gpt-5.4"
+    "RAG_FRONTIER_OPENAI_MODEL", "openai/gpt-6.2-astra"
 )
 RAG_FRONTIER_GEMINI_MODEL = os.getenv(
-    "RAG_FRONTIER_GEMINI_MODEL", "gemini/gemini-2.5-pro"
+    "RAG_FRONTIER_GEMINI_MODEL", "gemini/gemini-4-carbon"
 )
 
 RAG_FRONTIER_LMS: list[dict[str, Any]] = [
     {
         "id": RAG_FRONTIER_ANTHROPIC_MODEL,
-        "name": "Claude Opus 4.6 (Anthropic Frontier)",
+        "name": "Claude Opus 5.5 (Anthropic Frontier)",
         "category": "Frontier (Anthropic)",
         "recommended": False,
         "tier": "frontier",
@@ -224,7 +224,7 @@ RAG_FRONTIER_LMS: list[dict[str, Any]] = [
     },
     {
         "id": RAG_FRONTIER_OPENAI_MODEL,
-        "name": "GPT-5.4 (OpenAI Frontier)",
+        "name": "GPT Astra 6.2 (OpenAI Frontier)",
         "category": "Frontier (OpenAI)",
         "recommended": False,
         "tier": "frontier",
@@ -234,7 +234,7 @@ RAG_FRONTIER_LMS: list[dict[str, Any]] = [
     },
     {
         "id": RAG_FRONTIER_GEMINI_MODEL,
-        "name": "Gemini 2.5 Pro (Google Frontier)",
+        "name": "Gemini 4 Carbon (Google Frontier)",
         "category": "Frontier (Google)",
         "recommended": False,
         "tier": "frontier",

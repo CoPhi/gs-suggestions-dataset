@@ -768,9 +768,11 @@ RAG_TEST_CSV ?= rag-test-dataset.csv
 RAG_TEST_SUBSET_SIZE ?= 250
 RAG_TEST_SEED ?= 42
 RAG_TEST_SUBSET_MANIFEST ?= eval/results/rag_test_subset_250.json
-RAG_SPLIT_MANIFEST ?= eval/results/rag_test_split_25_75.json
-RAG_TRAIN_RATIO ?= 0.25
+RAG_SPLIT_MANIFEST ?= eval/results/rag_test_split_20_80.json
+RAG_TRAIN_RATIO ?= 0.20
 RAG_VAL_RATIO ?= 0.25
+RAG_ICL_DEMOS ?= 4
+RAG_LLM_ABLATE_ZEROSHOT ?= true
 RAG_MIPRO_AUTO ?= light
 RAG_ICL_BOOTSTRAPPED_DEMOS ?= 3
 RAG_ICL_LABELED_DEMOS ?= 2
@@ -790,12 +792,15 @@ RAG_TEST_SKIP_COMPILED ?= true
 RAG_TEST_OUTPUT_MD ?= eval/results/rag_test_evaluation.md
 RAG_TEST_OUTPUT_JSON ?= eval/results/rag_test_evaluation.json
 RAG_TEST_OUTPUT_CSV ?= eval/results/rag_test_predictions.csv
+RAG_TEST_ORACLE_OUTPUT_MD ?= eval/results/rag_test_oracle_evaluation.md
+RAG_TEST_ORACLE_OUTPUT_JSON ?= eval/results/rag_test_oracle_evaluation.json
+RAG_TEST_ORACLE_OUTPUT_CSV ?= eval/results/rag_test_oracle_predictions.csv
 RAG_TEST_LLM_OUTPUT_MD ?= eval/results/rag_test_llm_evaluation.md
 RAG_TEST_LLM_OUTPUT_JSON ?= eval/results/rag_test_llm_evaluation.json
 RAG_TEST_LLM_OUTPUT_CSV ?= eval/results/rag_test_llm_predictions.csv
-RAG_TEST_FRONTIER_MODELS ?= anthropic/claude-opus-4-6,openai/gpt-5.4,gemini/gemini-2.5-pro
+RAG_TEST_FRONTIER_MODELS ?= anthropic/claude-opus-5-5,openai/gpt-6.2-astra,gemini/gemini-4-carbon
 RAG_TEST_FRONTIER_WORKERS ?= 3
-RAG_TEST_FRONTIER_REASONING_EFFORT ?=
+RAG_TEST_FRONTIER_REASONING_EFFORT ?= medium
 RAG_TEST_FRONTIER_MAX_COST_USD ?=
 RAG_TEST_FRONTIER_LIMIT ?=
 RAG_TEST_FRONTIER_OUTPUT_MD ?= eval/results/rag_test_frontier_evaluation.md
@@ -832,11 +837,13 @@ rag:
 	@echo "   make rag-eval [RAG_LM=$(RAG_LM) EVAL_DATASET=$(EVAL_DATASET) POLICY=$(POLICY) RAG_COMPILED_PATH=... RAG_COMPARE_COMPILED=true]"
 	@echo "   make rag-eval-abs [RAG_LM=$(RAG_LM) RAG_CSV_PATH=$(RAG_CSV_PATH) RAG_TOP_K_PASSAGES=$(RAG_TOP_K_PASSAGES)]"
 	@echo "   make rag-audit-dataset [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_TEST_SUBSET_SIZE=$(RAG_TEST_SUBSET_SIZE)]"
-	@echo "   make rag-eval-retrieval [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_TEST_SUBSET_SIZE=$(RAG_TEST_SUBSET_SIZE)]"
-	@echo "   make rag-eval-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_TEST_GAP_LEN_MODE=$(RAG_TEST_GAP_LEN_MODE)]"
-	@echo "   make rag-recompute-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS)]"
-	@echo "   make rag-eval-dataset-llm [RAG_TEST_LLM_MODELS=$(RAG_TEST_LLM_MODELS) RAG_TEST_LLM_WORKERS=$(RAG_TEST_LLM_WORKERS) RAG_TEST_SKIP_COMPILED=$(RAG_TEST_SKIP_COMPILED)]"
-	@echo "   make rag-eval-dataset-frontier [RAG_TEST_FRONTIER_MODELS=... RAG_TEST_FRONTIER_REASONING_EFFORT=... RAG_TEST_FRONTIER_MAX_COST_USD=... RAG_TEST_FRONTIER_LIMIT=...]"
+	@echo "   make rag-split-dataset [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST) RAG_TRAIN_RATIO=$(RAG_TRAIN_RATIO)]"
+	@echo "   make rag-eval-retrieval [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST)]"
+	@echo "   make rag-eval-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST) RAG_TEST_GAP_LEN_MODE=$(RAG_TEST_GAP_LEN_MODE)]"
+	@echo "   make rag-eval-dataset-oracle [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST)]"
+	@echo "   make rag-recompute-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST)]"
+	@echo "   make rag-eval-dataset-llm [RAG_TEST_LLM_MODELS=$(RAG_TEST_LLM_MODELS) RAG_ICL_DEMOS=$(RAG_ICL_DEMOS) RAG_LLM_ABLATE_ZEROSHOT=$(RAG_LLM_ABLATE_ZEROSHOT)]"
+	@echo "   make rag-eval-dataset-frontier [RAG_TEST_FRONTIER_MODELS=... RAG_TEST_FRONTIER_REASONING_EFFORT=$(RAG_TEST_FRONTIER_REASONING_EFFORT) RAG_ICL_DEMOS=$(RAG_ICL_DEMOS)]"
 	@echo "   make rag-recompute-dataset-frontier [RAG_TEST_FRONTIER_MODELS=...]"
 	@echo "   make rag-eval-split [RAG_LM=$(RAG_LM) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST) RAG_COMPILED_ICL_PATH=$(RAG_COMPILED_ICL_PATH)]"
 	@echo "   make rag-plot-dataset [RAG_PLOT_DIR=$(RAG_PLOT_DIR)]"
@@ -932,13 +939,24 @@ rag-audit-dataset:
 		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
 		--audit-md "$(RAG_TEST_AUDIT_MD)"
 
+rag-split-dataset:
+	@echo "=== Generazione Split Group-Disjoint ($(RAG_TRAIN_RATIO)) su [$(RAG_TEST_CSV)] -> [$(RAG_SPLIT_MANIFEST)] ==="
+	uv run --no-sync python -c "\
+from pathlib import Path; \
+from models.rag.rag_test_dataset import (load_rag_test_dataset, split_rag_test_dataset, save_split_manifest, format_rag_test_audit_markdown); \
+valid, audit = load_rag_test_dataset('$(RAG_TEST_CSV)'); \
+tr, te, s = split_rag_test_dataset(valid, train_ratio=$(RAG_TRAIN_RATIO), seed=$(RAG_TEST_SEED), group_disjoint=True); \
+save_split_manifest('$(RAG_SPLIT_MANIFEST)', tr, te, s, audit_report=audit, csv_path='$(RAG_TEST_CSV)'); \
+md = format_rag_test_audit_markdown(audit, split_summary=s); \
+p = Path('$(RAG_TEST_AUDIT_MD)'); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(md, encoding='utf-8'); \
+print(f'Split salvato: valid={len(valid)}, train={len(tr)}, test={len(te)}, shared_locs={s[\"shared_locations_count\"]}, substr_leak={s[\"context_substring_leak_count\"]}')"
+
 rag-eval-retrieval:
 	@echo "=== Valutazione IR e Ablation Retriever (BM25 vs Dense vs Hybrid RRF) su [$(RAG_TEST_CSV)] ==="
 	uv run --no-sync python -m models.rag.retrieval_evaluation \
 		--rag-test-csv "$(RAG_TEST_CSV)" \
-		--subset-size $(RAG_TEST_SUBSET_SIZE) \
-		--subset-seed $(RAG_TEST_SEED) \
-		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--eval-split "$(RAG_EVAL_SPLIT)" \
 		--output-md "$(RAG_TEST_RETRIEVAL_OUTPUT_MD)" \
 		--output-json "$(RAG_TEST_RETRIEVAL_OUTPUT_JSON)"
 
@@ -948,9 +966,8 @@ rag-eval-dataset:
 		--rag-test-csv "$(RAG_TEST_CSV)" \
 		--models "$(RAG_TEST_MODELS)" \
 		--top-k-passages $(RAG_TOP_K_PASSAGES) \
-		--subset-size $(RAG_TEST_SUBSET_SIZE) \
-		--subset-seed $(RAG_TEST_SEED) \
-		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--eval-split "$(RAG_EVAL_SPLIT)" \
 		--audit-md "$(RAG_TEST_AUDIT_MD)" \
 		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
 		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
@@ -958,15 +975,29 @@ rag-eval-dataset:
 		--output-csv "$(RAG_TEST_OUTPUT_CSV)" \
 		--output-json "$(RAG_TEST_OUTPUT_JSON)"
 
+rag-eval-dataset-oracle:
+	@echo "=== Sensitivity Analysis gold_oracle sui Modelli Locali BERT/Ithaca ==="
+	XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.40 GS_MAX_BERT_MODELS=$(RAG_EVAL_MAX_BERT_MODELS) uv run --no-sync python -m models.rag.evaluation \
+		--rag-test-csv "$(RAG_TEST_CSV)" \
+		--models "$(RAG_TEST_MODELS)" \
+		--top-k-passages $(RAG_TOP_K_PASSAGES) \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--eval-split "$(RAG_EVAL_SPLIT)" \
+		--audit-md "$(RAG_TEST_AUDIT_MD)" \
+		--gap-len-mode gold_oracle \
+		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
+		--output-md "$(RAG_TEST_ORACLE_OUTPUT_MD)" \
+		--output-csv "$(RAG_TEST_ORACLE_OUTPUT_CSV)" \
+		--output-json "$(RAG_TEST_ORACLE_OUTPUT_JSON)"
+
 rag-recompute-dataset:
 	@echo "=== Ricalcolo Offline Metriche, Attribuzione 3 Fasce e Statistica da Checkpoint BERT ==="
 	uv run --no-sync python -m models.rag.evaluation \
 		--rag-test-csv "$(RAG_TEST_CSV)" \
 		--models "$(RAG_TEST_MODELS)" \
 		--top-k-passages $(RAG_TOP_K_PASSAGES) \
-		--subset-size $(RAG_TEST_SUBSET_SIZE) \
-		--subset-seed $(RAG_TEST_SEED) \
-		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--eval-split "$(RAG_EVAL_SPLIT)" \
 		--audit-md "$(RAG_TEST_AUDIT_MD)" \
 		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
 		--recompute-only \
@@ -976,16 +1007,17 @@ rag-recompute-dataset:
 		--output-json "$(RAG_TEST_OUTPUT_JSON)"
 
 rag-eval-dataset-llm:
-	@echo "=== Valutazione Multi-Modello LLM+DSPy RAG (No-RAG vs With-RAG / Compiled) su [$(RAG_TEST_CSV)] ==="
+	@echo "=== Valutazione Multi-Modello LLM+DSPy RAG (No-RAG vs With-RAG / 2x2 ICL) su [$(RAG_TEST_CSV)] ==="
 	uv run --no-sync python -m models.rag.evaluation \
 		--rag-test-csv "$(RAG_TEST_CSV)" \
 		--models "$(RAG_TEST_LLM_MODELS)" \
 		--compiled-map "$(RAG_TEST_COMPILED_MAP)" \
 		--backend "$(RAG_BACKEND)" \
 		--top-k-passages $(RAG_TOP_K_PASSAGES) \
-		--subset-size $(RAG_TEST_SUBSET_SIZE) \
-		--subset-seed $(RAG_TEST_SEED) \
-		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--eval-split "$(RAG_EVAL_SPLIT)" \
+		--icl-demos $(RAG_ICL_DEMOS) \
+		$(if $(filter true,$(RAG_LLM_ABLATE_ZEROSHOT)),--ablate-zero-shot,) \
 		--audit-md "$(RAG_TEST_AUDIT_MD)" \
 		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
 		--no-fallback \
@@ -997,15 +1029,15 @@ rag-eval-dataset-llm:
 		--output-json "$(RAG_TEST_LLM_OUTPUT_JSON)"
 
 rag-eval-dataset-frontier:
-	@echo "=== Valutazione Upper Bound Modelli di Frontiera (No-RAG vs With-RAG) su [$(RAG_TEST_CSV)] ==="
+	@echo "=== Valutazione Upper Bound Modelli di Frontiera (No-RAG+ICL vs With-RAG+ICL) su [$(RAG_TEST_CSV)] ==="
 	uv run --no-sync python -m models.rag.evaluation \
 		--rag-test-csv "$(RAG_TEST_CSV)" \
 		--models "$(RAG_TEST_FRONTIER_MODELS)" \
 		--backend cloud_api \
 		--top-k-passages $(RAG_TOP_K_PASSAGES) \
-		--subset-size $(RAG_TEST_SUBSET_SIZE) \
-		--subset-seed $(RAG_TEST_SEED) \
-		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--eval-split "$(RAG_EVAL_SPLIT)" \
+		--icl-demos $(RAG_ICL_DEMOS) \
 		--audit-md "$(RAG_TEST_AUDIT_MD)" \
 		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
 		--no-fallback \
@@ -1026,9 +1058,9 @@ rag-recompute-dataset-frontier:
 		--models "$(RAG_TEST_FRONTIER_MODELS)" \
 		--backend cloud_api \
 		--top-k-passages $(RAG_TOP_K_PASSAGES) \
-		--subset-size $(RAG_TEST_SUBSET_SIZE) \
-		--subset-seed $(RAG_TEST_SEED) \
-		--subset-manifest "$(RAG_TEST_SUBSET_MANIFEST)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--eval-split "$(RAG_EVAL_SPLIT)" \
+		--icl-demos $(RAG_ICL_DEMOS) \
 		--audit-md "$(RAG_TEST_AUDIT_MD)" \
 		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
 		--skip-compiled \
