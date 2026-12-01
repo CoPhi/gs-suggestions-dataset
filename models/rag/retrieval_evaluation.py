@@ -32,6 +32,7 @@ from models.rag.modules import extract_lacuna_metadata
 from models.rag.rag_test_dataset import (
     RagTestCase,
     load_rag_test_dataset,
+    load_split_manifest,
     load_subset_manifest,
     sample_balanced_subset,
     save_subset_manifest,
@@ -785,6 +786,19 @@ def main() -> None:
         help="Percorso al manifest JSON fisso del subset",
     )
     parser.add_argument(
+        "--split-manifest",
+        type=str,
+        default=None,
+        help="Percorso opzionale al manifest JSON di split train/test disgiunto",
+    )
+    parser.add_argument(
+        "--eval-split",
+        type=str,
+        default="test",
+        choices=["test", "train"],
+        help="Quale porzione dello --split-manifest valutare (default: test)",
+    )
+    parser.add_argument(
         "--output-md",
         type=str,
         default="eval/results/rag_test_retrieval_evaluation.md",
@@ -799,17 +813,30 @@ def main() -> None:
     args = parser.parse_args()
 
     all_valid, audit_report = load_rag_test_dataset(csv_path=args.rag_test_csv)
-    manifest_path = Path(args.subset_manifest) if args.subset_manifest else None
-    if manifest_path is not None and manifest_path.is_file():
-        eval_cases, subset_summary = load_subset_manifest(manifest_path)
+    if args.split_manifest:
+        manifest_path = Path(args.split_manifest)
+        train_cases, test_cases, split_meta = load_split_manifest(manifest_path)
+        eval_cases = test_cases if args.eval_split == "test" else train_cases
+        split_sum = (split_meta.get("split_summary") or {}).get(args.eval_split, {})
+        subset_summary = {
+            "target_size": split_sum.get("size", len(eval_cases)),
+            "actual_size": len(eval_cases),
+            "eval_split": args.eval_split,
+            "counts_by_difficulty": split_sum.get("counts_by_difficulty", {}),
+            "counts_by_papyrus": split_sum.get("counts_by_papyrus", {}),
+        }
     else:
-        eval_cases, subset_summary = sample_balanced_subset(
-            all_valid,
-            target_size=args.subset_size,
-            seed=args.subset_seed,
-        )
-        if manifest_path is not None:
-            save_subset_manifest(manifest_path, eval_cases, subset_summary, audit_report=audit_report)
+        manifest_path = Path(args.subset_manifest) if args.subset_manifest else None
+        if manifest_path is not None and manifest_path.is_file():
+            eval_cases, subset_summary = load_subset_manifest(manifest_path)
+        else:
+            eval_cases, subset_summary = sample_balanced_subset(
+                all_valid,
+                target_size=args.subset_size,
+                seed=args.subset_seed,
+            )
+            if manifest_path is not None:
+                save_subset_manifest(manifest_path, eval_cases, subset_summary, audit_report=audit_report)
 
     retriever = get_or_build_default_retriever(
         index_dir=RAG_INDEX_DIR,
@@ -818,6 +845,8 @@ def main() -> None:
     report = evaluate_retriever_ablation(cases=eval_cases, retriever=retriever)
     report["dataset"] = str(args.rag_test_csv)
     report["subset_manifest_path"] = str(manifest_path) if manifest_path else None
+    report["split_manifest_path"] = str(args.split_manifest) if args.split_manifest else None
+    report["eval_split"] = args.eval_split if args.split_manifest else None
     report["subset_summary"] = subset_summary
 
     md = format_retrieval_evaluation_markdown(report)

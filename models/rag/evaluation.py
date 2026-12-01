@@ -22,7 +22,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import dspy
 import numpy as np
@@ -40,7 +40,11 @@ from models.bert.evaluation.metrics import (
     evaluate_bertscore_topk_text,
     evaluate_topK_text,
 )
+from models.bert.inference.vocab import check_tlg_attestation, get_normalized_vocab
+from models.rag.icl import GreekIclExampleBank
 from models.rag.inference import (
+    RAG_SOFTMAX_TEMPERATURE,
+    calibrate_candidate_attestation_score,
     fill_mask_rag,
     is_bert_checkpoint,
     is_local_neuro_lexical_checkpoint,
@@ -1078,6 +1082,135 @@ def compute_mcnemar_exact(
     }
 
 
+def compute_holm_bonferroni(
+    p_values: Mapping[str, float],
+    alpha: float = 0.05,
+) -> dict[str, dict[str, Any]]:
+    """
+    Applica la correzione step-down di Holm-Bonferroni a un dizionario `{etichetta: p_value}`
+    per controllare il Family-Wise Error Rate (FWER) nei confronti multipli tra modelli.
+    """
+    if not p_values:
+        return {}
+    items = sorted(((str(k), max(0.0, min(1.0, float(v)))) for k, v in p_values.items()), key=lambda x: (x[1], x[0]))
+    m = len(items)
+    adjusted_by_key: dict[str, dict[str, Any]] = {}
+    running_max = 0.0
+    for rank_idx, (key, raw_p) in enumerate(items):
+        adj = min(1.0, (m - rank_idx) * raw_p)
+        running_max = max(running_max, adj)
+        adj_p = round(running_max, 6)
+        if adj_p < 0.001:
+            sig = "***"
+        elif adj_p < 0.01:
+            sig = "**"
+        elif adj_p < 0.05:
+            sig = "*"
+        else:
+            sig = "ns"
+        adjusted_by_key[key] = {
+            "raw_p": round(raw_p, 6),
+            "adjusted_p": adj_p,
+            "significance_holm": sig,
+            "reject_null": bool(adj_p < alpha),
+        }
+    return adjusted_by_key
+
+
+def recompute_lexicon_ablation_records(
+    no_rag_records: Sequence[dict[str, Any]],
+    case_map: Mapping[str, RagTestCase],
+    K: int = 20,
+    vocab_path: str | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Ricalcola offline a 0 chiamate modello l'ablation `+TLG Lexicon` (`no_rag_lexicon`)
+    a partire dai record `no_rag`, applicando `check_tlg_attestation` e
+    `calibrate_candidate_attestation_score(attestations=[])` + softmax sui punteggi pre-calibrazione.
+    """
+    tlg_vocab = get_normalized_vocab(vocab_path)
+    out_records: list[dict[str, Any]] = []
+    temp = RAG_SOFTMAX_TEMPERATURE if RAG_SOFTMAX_TEMPERATURE > 0 else 1.0
+
+    for rec in no_rag_records:
+        cloned = dict(rec)
+        cloned["mode"] = "no_rag_lexicon"
+        if rec.get("error"):
+            out_records.append(cloned)
+            continue
+
+        cid = str(rec.get("case_id") or "")
+        case_obj = case_map.get(cid)
+        w_pref = ""
+        w_suff = ""
+        if case_obj is not None:
+            try:
+                meta = extract_lacuna_metadata(case_obj.x)
+                w_pref = str(meta.get("word_prefix") or "")
+                w_suff = str(meta.get("word_suffix") or "")
+            except Exception:
+                w_pref, w_suff = "", ""
+
+        raw_uncal = rec.get("uncalibrated_candidates")
+        pool: list[tuple[str, float, bool]] = []
+        if isinstance(raw_uncal, list) and raw_uncal:
+            for item in raw_uncal:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    supp = str(item[0])
+                    base_sc = float(item[1])
+                    is_val = bool(item[2]) if len(item) >= 3 else True
+                    pool.append((supp, base_sc, is_val))
+        else:
+            # Fallback compatibile con checkpoint legacy privi di `uncalibrated_candidates`:
+            # ricostruisce pseudo-score logaritmici dai punteggi softmax/rank esistenti.
+            preds = list(rec.get("preds") or [])
+            scores = list(rec.get("scores") or [])
+            for idx, supp in enumerate(preds):
+                raw_sc = float(scores[idx]) if idx < len(scores) else max(0.05, 0.9 - 0.04 * idx)
+                pseudo_base = math.log(max(raw_sc, 1e-6)) * temp if raw_sc > 0 else (-5.0 - 0.1 * idx)
+                pool.append((str(supp), pseudo_base, True))
+
+        calibrated_pool: list[tuple[str, float, bool]] = []
+        for supp, base_sc, is_val in pool:
+            lex_att, _ = check_tlg_attestation(
+                supplement=supp,
+                word_prefix=w_pref,
+                word_suffix=w_suff,
+                vocab=tlg_vocab,
+            )
+            cal_sc, _tier = calibrate_candidate_attestation_score(
+                base_score=base_sc,
+                is_tlg_attested=bool(lex_att),
+                attestations=[],
+                is_index_only=False,
+                apply_unattested_penalty=bool(tlg_vocab),
+            )
+            calibrated_pool.append((supp, cal_sc, is_val))
+
+        calibrated_pool.sort(key=lambda item: (item[2], item[1]), reverse=True)
+        top_cands = [(supp, float(sc)) for supp, sc, _ in calibrated_pool[:K]]
+        if top_cands:
+            max_s = max(s for _, s in top_cands)
+            unnorm = [math.exp((s - max_s) / temp) for _, s in top_cands]
+            tot = sum(unnorm) or 1.0
+            final_preds = [c for c, _ in top_cands]
+            final_scores = [round(float(p / tot), 6) for p in unnorm]
+        else:
+            final_preds, final_scores = [], []
+
+        cloned["preds"] = final_preds
+        cloned["scores"] = final_scores
+        cloned["input_tokens"] = 0
+        cloned["output_tokens"] = 0
+        cloned["total_tokens"] = 0
+        cloned["cost_usd"] = 0.0
+        cloned["lm_calls"] = 0
+        cloned["cache_hits"] = 0
+        out_records.append(cloned)
+
+    return out_records
+
+
 def compute_paired_bootstrap_ci(
     base_vals: Sequence[float],
     target_vals: Sequence[float],
@@ -1616,10 +1749,40 @@ def _run_case_for_mode(
     retry_base_delay: float = 5.0,
     reasoning_effort: str | None = None,
     max_tokens: int | None = None,
+    icl_bank: GreekIclExampleBank | None = None,
+    icl_demos: int = 0,
 ) -> dict[str, Any]:
     """Esegue una singola predizione RAG/No-RAG su un `RagTestCase` restituendo il record serializzabile."""
     n_chars, char_tol = _resolve_case_gap_args(case, gap_len_mode)
-    is_rag = mode_name != "no_rag"
+    is_rag = not mode_name.startswith("no_rag")
+
+    selected_demos: list[dict[str, Any]] | None = None
+    selected_demo_ids: list[str] = []
+    if icl_bank is not None and icl_demos > 0:
+        try:
+            meta = extract_lacuna_metadata(case.x, n_chars=n_chars, char_tolerance=char_tol)
+            w_pref_q = str(meta.get("word_prefix") or "")
+            w_suff_q = str(meta.get("word_suffix") or "")
+            min_c_q = int(meta["min_chars"])
+            max_c_q = int(meta["max_chars"])
+        except Exception:
+            w_pref_q, w_suff_q = "", ""
+            min_c_q = max(1, n_chars - char_tol)
+            max_c_q = max(min_c_q, n_chars + char_tol)
+
+        selected_demos, selected_demo_ids = icl_bank.select_demos(
+            query_text=case.x,
+            min_chars=min_c_q,
+            max_chars=max_c_q,
+            word_prefix=w_pref_q,
+            word_suffix=w_suff_q,
+            text_categories=case.text_categories if use_tlg_categories else None,
+            k_demos=icl_demos,
+            with_rag=is_rag,
+            exclude_case_ids={case.case_id},
+            exclude_papyrus_location=(case.papyrus, case.location),
+        )
+
     kwargs: dict[str, Any] = {
         "text": case.x,
         "checkpoint": checkpoint,
@@ -1635,6 +1798,7 @@ def _run_case_for_mode(
         "exclude_query_overlap": True,
         "return_details": True,
         "allow_local_fallback": allow_local_fallback,
+        "enable_lexicon_calibration": True if is_rag else False,
     }
     if use_tlg_categories and case.text_categories:
         kwargs["text_categories"] = case.text_categories
@@ -1642,6 +1806,8 @@ def _run_case_for_mode(
         kwargs["reasoning_effort"] = reasoning_effort
     if max_tokens is not None:
         kwargs["max_tokens"] = max_tokens
+    if selected_demos is not None:
+        kwargs["demos"] = selected_demos
 
     t0 = time.perf_counter()
     last_exc: Exception | None = None
@@ -1691,6 +1857,8 @@ def _run_case_for_mode(
                 "alternatives": list(case.alternatives),
                 "preds": preds_list,
                 "scores": scores_list,
+                "uncalibrated_candidates": list(details.get("uncalibrated_candidates") or []),
+                "icl_demo_ids": selected_demo_ids,
                 "effective_backend": details.get("effective_backend", backend),
                 "effective_model": details.get("effective_model", checkpoint),
                 "fallback_triggered": bool(details.get("fallback_triggered", False)),
@@ -1847,10 +2015,15 @@ def evaluate_model_on_rag_test_cases(
     max_tokens: int | None = None,
     max_cost_usd: float | None = None,
     budget_tracker: _RunBudgetTracker | None = None,
+    icl_bank: GreekIclExampleBank | None = None,
+    icl_demos: int = 0,
+    ablate_zero_shot: bool = False,
+    include_lexicon_ablation: bool = False,
 ) -> dict[str, Any]:
     """
     Valuta un singolo modello su `RagTestCase` confrontando `no_rag` vs `with_rag`
-    (e opzionalmente `with_rag_compiled`), con checkpointing JSONL incrementale.
+    (e opzionalmente `with_rag_compiled` o l'ablation 2x2 `{0-shot, ICL}`), con checkpointing
+    JSONL incrementale e scomposizione offline `+TLG Lexicon` (`no_rag_lexicon`).
     Supporta esecuzione parallela tramite thread pool per modelli LLM remoti,
     tracciamento token/costi e stop sicuro su `--max-cost-usd`.
     """
@@ -1860,6 +2033,8 @@ def evaluate_model_on_rag_test_cases(
     effective_workers = 1 if is_local_model else requested_workers
     if requested_workers > 1 and effective_workers == 1:
         print(f"[{checkpoint}] workers forzato a 1 per modello locale/BERT")
+
+    eff_icl_demos = 0 if is_local_model else max(0, int(icl_demos))
 
     eff_retries = (
         (0 if is_local_model else 2)
@@ -1872,25 +2047,32 @@ def evaluate_model_on_rag_test_cases(
         else (_RunBudgetTracker(max_cost_usd) if max_cost_usd is not None else None)
     )
 
-    modes: list[tuple[str, str | Path | None]] = []
+    modes: list[tuple[str, str | Path | None, int]] = []
     if include_no_rag:
-        modes.append(("no_rag", None))
-    modes.append(("with_rag", None))
+        modes.append(("no_rag", None, eff_icl_demos))
+    modes.append(("with_rag", None, eff_icl_demos))
+    if ablate_zero_shot and not is_local_model and eff_icl_demos > 0:
+        if include_no_rag:
+            modes.append(("no_rag_zeroshot", None, 0))
+        modes.append(("with_rag_zeroshot", None, 0))
     if compiled_program_path and not is_local_neuro_lexical_checkpoint(checkpoint):
         c_path = Path(compiled_program_path)
         if c_path.is_file():
-            modes.append(("with_rag_compiled", c_path))
+            modes.append(("with_rag_compiled", c_path, 0))
 
     records_by_mode: dict[str, list[dict[str, Any]]] = {}
-    for mode_name, comp_path in modes:
+    for mode_name, comp_path, mode_icl_demos in modes:
+        is_rag_mode = not mode_name.startswith("no_rag")
         run_sig: dict[str, Any] = {
             "checkpoint": checkpoint,
             "mode": mode_name,
             "gap_len_mode": gap_len_mode,
             "use_tlg_categories": bool(use_tlg_categories),
-            "top_k_passages": top_k_passages if mode_name != "no_rag" else 0,
+            "top_k_passages": top_k_passages if is_rag_mode else 0,
             "compiled_path": str(comp_path) if comp_path else None,
         }
+        if mode_icl_demos > 0:
+            run_sig["icl_demos"] = mode_icl_demos
         # Aggiunge i parametri cloud solo se esplicitati per preservare la firma dei checkpoint esistenti
         if reasoning_effort is not None:
             run_sig["reasoning_effort"] = reasoning_effort
@@ -1961,6 +2143,8 @@ def evaluate_model_on_rag_test_cases(
                     retry_base_delay=retry_base_delay,
                     reasoning_effort=reasoning_effort,
                     max_tokens=max_tokens,
+                    icl_bank=icl_bank,
+                    icl_demos=mode_icl_demos,
                 )
                 results_by_id[case.case_id] = rec
                 if not rec.get("error"):
@@ -2013,6 +2197,8 @@ def evaluate_model_on_rag_test_cases(
                         retry_base_delay=retry_base_delay,
                         reasoning_effort=reasoning_effort,
                         max_tokens=max_tokens,
+                        icl_bank=icl_bank,
+                        icl_demos=mode_icl_demos,
                     )
                     in_flight[fut] = nxt
                     return True
@@ -2073,6 +2259,14 @@ def evaluate_model_on_rag_test_cases(
 
     case_map = {case.case_id: case for case in cases}
     all_case_ids = {case.case_id for case in cases}
+
+    # Ablation offline a costo zero: scompone No-RAG parametrico -> +TLG Lexicon -> +Full RAG
+    if include_lexicon_ablation and "no_rag" in records_by_mode:
+        records_by_mode["no_rag_lexicon"] = recompute_lexicon_ablation_records(
+            records_by_mode["no_rag"],
+            case_map=case_map,
+            K=K,
+        )
 
     # Determina i casi attestati nel corpus e quelli effettivamente portati in Top-K dal retriever
     attested_ids = {
@@ -2154,11 +2348,73 @@ def evaluate_model_on_rag_test_cases(
             records_by_mode["no_rag"],
             records_by_mode["with_rag"],
         )
+    if "no_rag_lexicon" in records_by_mode and has_no_rag:
+        statistical_analysis["no_rag_vs_lexicon"] = compute_paired_statistical_analysis(
+            records_by_mode["no_rag"],
+            records_by_mode["no_rag_lexicon"],
+        )
+        statistical_analysis["lexicon_vs_with_rag"] = compute_paired_statistical_analysis(
+            records_by_mode["no_rag_lexicon"],
+            records_by_mode["with_rag"],
+        )
+    if "no_rag_zeroshot" in records_by_mode and "with_rag_zeroshot" in records_by_mode:
+        statistical_analysis["zeroshot_no_rag_vs_with_rag"] = compute_paired_statistical_analysis(
+            records_by_mode["no_rag_zeroshot"],
+            records_by_mode["with_rag_zeroshot"],
+        )
+    if "no_rag_zeroshot" in records_by_mode and has_no_rag:
+        statistical_analysis["icl_gain_no_rag"] = compute_paired_statistical_analysis(
+            records_by_mode["no_rag_zeroshot"],
+            records_by_mode["no_rag"],
+        )
+    if "with_rag_zeroshot" in records_by_mode:
+        statistical_analysis["icl_gain_with_rag"] = compute_paired_statistical_analysis(
+            records_by_mode["with_rag_zeroshot"],
+            records_by_mode["with_rag"],
+        )
     if "with_rag_compiled" in records_by_mode:
         statistical_analysis["with_rag_vs_compiled"] = compute_paired_statistical_analysis(
             records_by_mode["with_rag"],
             records_by_mode["with_rag_compiled"],
         )
+
+    delta_lexicon: dict[str, Any] | None = None
+    if "no_rag_lexicon" in mode_summaries and has_no_rag:
+        delta_lexicon = {
+            "no_rag_to_lexicon": _compute_extended_delta(
+                mode_summaries["no_rag"]["overall"],
+                mode_summaries["no_rag_lexicon"]["overall"],
+            ),
+            "lexicon_to_with_rag": _compute_extended_delta(
+                mode_summaries["no_rag_lexicon"]["overall"],
+                mode_summaries["with_rag"]["overall"],
+            ),
+        }
+
+    delta_2x2: dict[str, Any] | None = None
+    if "no_rag_zeroshot" in mode_summaries and "with_rag_zeroshot" in mode_summaries and has_no_rag:
+        d_zs = _compute_extended_delta(
+            mode_summaries["no_rag_zeroshot"]["overall"],
+            mode_summaries["with_rag_zeroshot"]["overall"],
+        )
+        d_icl = _compute_extended_delta(
+            mode_summaries["no_rag"]["overall"],
+            mode_summaries["with_rag"]["overall"],
+        )
+        delta_2x2 = {
+            "zeroshot_rag_delta": d_zs,
+            "icl_rag_delta": d_icl,
+            "icl_gain_no_rag": _compute_extended_delta(
+                mode_summaries["no_rag_zeroshot"]["overall"],
+                mode_summaries["no_rag"]["overall"],
+            ),
+            "icl_gain_with_rag": _compute_extended_delta(
+                mode_summaries["with_rag_zeroshot"]["overall"],
+                mode_summaries["with_rag"]["overall"],
+            ),
+            "interaction_top1": round(d_icl.get("top1", 0.0) - d_zs.get("top1", 0.0), 4),
+            "interaction_top5": round(d_icl.get("top5", 0.0) - d_zs.get("top5", 0.0), 4),
+        }
 
     # Delta complessivi e per ciascuna stratificazione principale
     delta_by_strat: dict[str, Any] = {}
@@ -2272,9 +2528,12 @@ def evaluate_model_on_rag_test_cases(
 
     return {
         "model": checkpoint,
+        "icl_demos": eff_icl_demos,
         "modes": mode_summaries,
         "delta": delta_by_strat,
         "delta_compiled": delta_compiled,
+        "delta_lexicon": delta_lexicon,
+        "delta_2x2": delta_2x2,
         "corpus_attestation_analysis": att_analysis,
         "retrieval_attribution_analysis": retrieval_attribution,
         "statistical_analysis": statistical_analysis,
@@ -2317,11 +2576,15 @@ def evaluate_models_on_rag_test_dataset(
     max_tokens: int | None = None,
     limit: int | None = None,
     max_cost_usd: float | None = None,
+    icl_demos: int | None = None,
+    ablate_zero_shot: bool = False,
+    include_lexicon_ablation: bool | None = None,
 ) -> dict[str, Any]:
     """
     Orchestra audit, campionamento riproducibile (o caricamento di uno split train/test
     disgiunto tramite `split_manifest_path`) e valutazione multi-modello No-RAG vs
-    With-RAG vs With-RAG Compilato su `rag-test-dataset.csv`.
+    With-RAG vs With-RAG Compilato (con supporto Example Bank k-NN, ablation 2x2 e Holm-Bonferroni)
+    su `rag-test-dataset.csv`.
     """
     all_valid, audit_report = load_rag_test_dataset(
         csv_path=csv_path,
@@ -2329,6 +2592,7 @@ def evaluate_models_on_rag_test_dataset(
     )
 
     split_meta: dict[str, Any] = {}
+    train_cases: list[RagTestCase] = []
     if split_manifest_path:
         s_path = Path(split_manifest_path)
         train_cases, test_cases, split_meta = load_split_manifest(s_path)
@@ -2367,7 +2631,11 @@ def evaluate_models_on_rag_test_dataset(
         subset_summary["actual_size"] = len(eval_cases)
         subset_summary["limit"] = int(limit)
 
-    audit_md = format_rag_test_audit_markdown(audit_report, subset_summary=subset_summary)
+    audit_md = format_rag_test_audit_markdown(
+        audit_report,
+        subset_summary=subset_summary,
+        split_summary=split_meta.get("split_summary") if split_manifest_path else None,
+    )
     print("\n" + audit_md + "\n")
     if audit_md_path:
         a_path = Path(audit_md_path)
@@ -2385,11 +2653,46 @@ def evaluate_models_on_rag_test_dataset(
             "models": {},
         }
 
+    eff_icl_demos = (
+        max(0, int(icl_demos))
+        if icl_demos is not None
+        else (4 if (split_manifest_path and eval_split == "test") else 0)
+    )
+    eff_lexicon_ablation = (
+        bool(split_manifest_path)
+        if include_lexicon_ablation is None
+        else bool(include_lexicon_ablation)
+    )
+
     active_retriever = retriever
     if active_retriever is None and top_k_passages > 0 and not recompute_only:
         active_retriever = get_or_build_default_retriever(
             index_dir=RAG_INDEX_DIR,
             embedder_checkpoint=RAG_DEFAULT_EMBEDDER,
+        )
+
+    has_remote_llm = any(
+        not (is_local_neuro_lexical_checkpoint(m.strip()) or backend == "local")
+        for m in models
+        if m.strip()
+    )
+    icl_bank: GreekIclExampleBank | None = None
+    if (
+        eff_icl_demos > 0
+        and train_cases
+        and has_remote_llm
+        and not recompute_only
+    ):
+        icl_bank = GreekIclExampleBank(
+            cases=train_cases,
+            retriever=active_retriever,
+            top_k_passages=top_k_passages,
+            gap_len_mode=gap_len_mode,
+            use_tlg_categories=use_tlg_categories,
+        )
+        print(
+            f"[ICL Bank] Inizializzato Example Bank k-NN deterministico "
+            f"con {len(icl_bank)} esempi dallo split disgiunto (k_demos={eff_icl_demos})."
         )
 
     parsed_compiled = _parse_compiled_map(compiled_map)
@@ -2425,8 +2728,28 @@ def evaluate_models_on_rag_test_dataset(
             reasoning_effort=reasoning_effort,
             max_tokens=max_tokens,
             budget_tracker=budget_tracker,
+            icl_bank=icl_bank,
+            icl_demos=eff_icl_demos,
+            ablate_zero_shot=ablate_zero_shot,
+            include_lexicon_ablation=eff_lexicon_ablation,
         )
         model_results[ckpt_clean] = model_res
+
+    # Applica la correzione multipla di Holm-Bonferroni sui p-value esatti di McNemar fra i modelli valutati
+    holm_bonferroni: dict[str, dict[str, dict[str, Any]]] = {}
+    for metric_key in ("top1", "top5", "plausible_top1", "plausible_top5"):
+        raw_p_map: dict[str, float] = {}
+        for ckpt_k, res in model_results.items():
+            mc = ((res.get("statistical_analysis") or {}).get("no_rag_vs_with_rag") or {}).get("mcnemar") or {}
+            if metric_key in mc and "mcnemar_p" in mc[metric_key]:
+                raw_p_map[ckpt_k] = float(mc[metric_key]["mcnemar_p"])
+        if raw_p_map:
+            adj_map = compute_holm_bonferroni(raw_p_map)
+            holm_bonferroni[metric_key] = adj_map
+            for ckpt_k, adj_info in adj_map.items():
+                mc_entry = model_results[ckpt_k]["statistical_analysis"]["no_rag_vs_with_rag"]["mcnemar"][metric_key]
+                mc_entry["mcnemar_p_holm"] = adj_info["adjusted_p"]
+                mc_entry["significance_holm"] = adj_info["significance_holm"]
 
     run_spent_usd, budget_stopped = budget_tracker.snapshot()
     return {
@@ -2435,6 +2758,9 @@ def evaluate_models_on_rag_test_dataset(
         "corpus_size": len(active_retriever.corpus) if active_retriever is not None else 0,
         "gap_len_mode": gap_len_mode,
         "use_tlg_categories": use_tlg_categories,
+        "icl_demos": eff_icl_demos,
+        "ablate_zero_shot": bool(ablate_zero_shot),
+        "include_lexicon_ablation": eff_lexicon_ablation,
         "allow_local_fallback": allow_local_fallback,
         "workers": max(1, int(workers)),
         "skip_compiled": bool(skip_compiled),
@@ -2451,6 +2777,7 @@ def evaluate_models_on_rag_test_dataset(
         "eval_split": eval_split if split_manifest_path else None,
         "subset_summary": subset_summary,
         "audit": audit_report,
+        "holm_bonferroni": holm_bonferroni,
         "models": model_results,
     }
 
@@ -2486,7 +2813,10 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
         stat_rag = (res.get("statistical_analysis") or {}).get("no_rag_vs_with_rag", {})
         stat_comp = (res.get("statistical_analysis") or {}).get("with_rag_vs_compiled", {})
         for mode_key, label in (
+            ("no_rag_zeroshot", "No-RAG 0-shot ($k=0$)"),
             ("no_rag", "No-RAG ($k=0$)"),
+            ("no_rag_lexicon", "No-RAG + TLG Lexicon [offline]"),
+            ("with_rag_zeroshot", f"With-RAG 0-shot ($k={top_k}$)"),
             ("with_rag", f"**With-RAG ($k={top_k}$)**"),
             ("with_rag_compiled", f"**With-RAG Compiled ($k={top_k}$)**"),
         ):
@@ -2672,16 +3002,19 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## 6. Analisi Statistica Accoppiata (Helped/Hurt, McNemar Esatto & Bootstrap CI 95%)",
+            "## 6. Analisi Statistica Accoppiata (Helped/Hurt, McNemar Esatto + Holm-Bonferroni & Bootstrap CI 95%)",
             "",
-            "| Modello | Confronto | Metrica | Casi | Both Right | Helped ($b$) | Hurt ($c$) | Both Wrong | $\\Delta$ [CI 95%] | McNemar $p$ | Sig. |",
-            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | :---: |",
+            "| Modello | Confronto | Metrica | Casi | Both Right | Helped ($b$) | Hurt ($c$) | Both Wrong | $\\Delta$ [CI 95%] | McNemar $p$ | $p_{\\text{Holm}}$ | Sig. |",
+            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | :---: |",
         ]
     )
     for ckpt, res in models_map.items():
         stat_root = res.get("statistical_analysis") or {}
         for stat_key, comp_lbl in (
             ("no_rag_vs_with_rag", "No-RAG vs With-RAG"),
+            ("no_rag_vs_lexicon", "No-RAG vs +TLG Lexicon"),
+            ("lexicon_vs_with_rag", "+TLG Lexicon vs With-RAG"),
+            ("zeroshot_no_rag_vs_with_rag", "0-shot: No-RAG vs With-RAG"),
             ("with_rag_vs_compiled", "With-RAG vs Compiled"),
         ):
             stat = stat_root.get(stat_key) or {}
@@ -2692,12 +3025,15 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
                 ci = ci_map.get(m_key)
                 if not mc or not ci:
                     continue
+                p_holm = mc.get("mcnemar_p_holm")
+                p_holm_str = f"{p_holm:.6f}" if p_holm is not None else "—"
+                eff_sig = mc.get("significance_holm", mc.get("significance", "ns"))
                 lines.append(
                     f"| `{ckpt}` | {comp_lbl} | {m_lbl} | {int(mc.get('n_paired', 0))} "
                     f"| {int(mc.get('both_correct', 0))} | {int(mc.get('rag_helped', 0))} "
                     f"| {int(mc.get('rag_hurt', 0))} | {int(mc.get('both_wrong', 0))} "
                     f"| {ci.get('delta', 0.0):+.2f}% [{ci.get('ci_low', 0.0):+.2f}, {ci.get('ci_high', 0.0):+.2f}] "
-                    f"| {mc.get('mcnemar_p', 1.0):.6f} | `{mc.get('significance', 'ns')}` |"
+                    f"| {mc.get('mcnemar_p', 1.0):.6f} | {p_holm_str} | `{eff_sig}` |"
                 )
 
     lines.extend(
@@ -2742,7 +3078,9 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
     for ckpt, res in models_map.items():
         modes = res.get("modes", {})
         for mode_key, label in (
+            ("no_rag_zeroshot", "No-RAG 0-shot ($k=0$)"),
             ("no_rag", "No-RAG ($k=0$)"),
+            ("with_rag_zeroshot", f"With-RAG 0-shot ($k={top_k}$)"),
             ("with_rag", f"**With-RAG ($k={top_k}$)**"),
             ("with_rag_compiled", f"**With-RAG Compiled ($k={top_k}$)**"),
         ):
@@ -2757,6 +3095,59 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
                 f"| ${m.get('total_cost_usd', 0.0):.4f} "
                 f"| ${m.get('cost_per_100_cases_usd', 0.0):.4f} "
                 f"| {m.get('cache_hit_rate', 0.0):.1f}% |"
+            )
+
+    has_lex = any(res.get("delta_lexicon") for res in models_map.values())
+    if has_lex:
+        lines.extend(
+            [
+                "",
+                "## 9. Scomposizione Lessico Statico vs Retrieval Contestuale (`No-RAG → +TLG Lexicon → +Full RAG`)",
+                "",
+                "| Modello | Pure No-RAG Top-1 | +TLG Lexicon Top-1 | Full RAG Top-1 | $\\Delta$ Lexicon (Top-1) | $\\Delta$ Context RAG (Top-1) | Pure No-RAG Top-5 | +TLG Lexicon Top-5 | Full RAG Top-5 |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for ckpt, res in models_map.items():
+            dl = res.get("delta_lexicon")
+            if not dl:
+                continue
+            modes = res.get("modes", {})
+            m_no = (modes.get("no_rag") or {}).get("overall", {})
+            m_lx = (modes.get("no_rag_lexicon") or {}).get("overall", {})
+            m_wr = (modes.get("with_rag") or {}).get("overall", {})
+            d_lx = dl.get("no_rag_to_lexicon", {})
+            d_ctx = dl.get("lexicon_to_with_rag", {})
+            lines.append(
+                f"| `{ckpt}` | {m_no.get('top1', 0.0):.2f}% | {m_lx.get('top1', 0.0):.2f}% | **{m_wr.get('top1', 0.0):.2f}%** "
+                f"| {d_lx.get('top1', 0.0):+.2f}% | {d_ctx.get('top1', 0.0):+.2f}% "
+                f"| {m_no.get('top5', 0.0):.2f}% | {m_lx.get('top5', 0.0):.2f}% | **{m_wr.get('top5', 0.0):.2f}%** |"
+            )
+
+    has_2x2 = any(res.get("delta_2x2") for res in models_map.values())
+    if has_2x2:
+        lines.extend(
+            [
+                "",
+                "## 10. Ablation Fattoriale 2×2 (`{Zero-Shot, ICL} × {No-RAG, With-RAG}`)",
+                "",
+                "| Modello | 0-shot No-RAG Top-1 | 0-shot With-RAG Top-1 | $\\Delta\\text{RAG}_{0\\text{-shot}}$ | ICL No-RAG Top-1 | ICL With-RAG Top-1 | $\\Delta\\text{RAG}_{\\text{ICL}}$ | $\\Delta\\text{ICL}_{\\text{No-RAG}}$ | $\\Delta\\text{ICL}_{\\text{With-RAG}}$ |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for ckpt, res in models_map.items():
+            d2 = res.get("delta_2x2")
+            if not d2:
+                continue
+            modes = res.get("modes", {})
+            zs_no = (modes.get("no_rag_zeroshot") or {}).get("overall", {})
+            zs_wr = (modes.get("with_rag_zeroshot") or {}).get("overall", {})
+            ic_no = (modes.get("no_rag") or {}).get("overall", {})
+            ic_wr = (modes.get("with_rag") or {}).get("overall", {})
+            lines.append(
+                f"| `{ckpt}` | {zs_no.get('top1', 0.0):.2f}% | {zs_wr.get('top1', 0.0):.2f}% | {d2['zeroshot_rag_delta'].get('top1', 0.0):+.2f}% "
+                f"| {ic_no.get('top1', 0.0):.2f}% | **{ic_wr.get('top1', 0.0):.2f}%** | {d2['icl_rag_delta'].get('top1', 0.0):+.2f}% "
+                f"| {d2['icl_gain_no_rag'].get('top1', 0.0):+.2f}% | {d2['icl_gain_with_rag'].get('top1', 0.0):+.2f}% |"
             )
 
     if report.get("budget_stopped"):
@@ -3054,6 +3445,22 @@ def main() -> None:
         default=None,
         help="Soglia massima di spesa USD per la run corrente; al raggiungimento arresta i nuovi casi preservando i checkpoint JSONL",
     )
+    parser.add_argument(
+        "--icl-demos",
+        type=int,
+        default=None,
+        help="Numero di esempi k-NN da iniettare simmetricamente in No-RAG/With-RAG per gli LLM (default: 4 con --split-manifest test, 0 altrimenti)",
+    )
+    parser.add_argument(
+        "--ablate-zero-shot",
+        action="store_true",
+        help="Esegue anche le modalità Zero-Shot (no_rag_zeroshot, with_rag_zeroshot) sugli LLM per la matrice 2x2 {0-shot, ICL} x {No-RAG, With-RAG}",
+    )
+    parser.add_argument(
+        "--no-lexicon-ablation",
+        action="store_true",
+        help="Disattiva il calcolo offline della modalità intermedia no_rag_lexicon (+TLG Lexicon)",
+    )
     args = parser.parse_args()
 
     if args.rag_test_csv:
@@ -3093,6 +3500,9 @@ def main() -> None:
             max_tokens=args.max_tokens,
             limit=args.limit,
             max_cost_usd=args.max_cost_usd,
+            icl_demos=args.icl_demos,
+            ablate_zero_shot=args.ablate_zero_shot,
+            include_lexicon_ablation=False if args.no_lexicon_ablation else None,
         )
         if args.audit_only:
             return

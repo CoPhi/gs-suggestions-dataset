@@ -724,10 +724,14 @@ def _build_observable_paleography_note(case: RagTestCase) -> str:
     return "; ".join(parts)
 
 
-def synthesize_clean_gold_reasoning(case: RagTestCase) -> str:
+def synthesize_clean_gold_reasoning(
+    case: RagTestCase,
+    include_attestations: bool = True,
+) -> str:
     """
     Sintetizza una Chain-of-Thought filologica pulita e strutturata sugli assi osservabili
     a partire dalle annotazioni del dataset (escludendo codici di tracce diplomatiche).
+    Con `include_attestations=False` omette i luoghi paralleli per l'allineamento simmetrico No-RAG + ICL.
     """
     clauses: list[str] = []
     if case.space_note:
@@ -742,15 +746,20 @@ def synthesize_clean_gold_reasoning(case: RagTestCase) -> str:
 
     if case.gold_reasoning:
         clauses.append(f"Grammatica e sintassi: {case.gold_reasoning.strip().rstrip('.')}.")
-    if case.gold_parallels:
+    if include_attestations and case.gold_parallels:
         clauses.append(f"Attestazioni e luoghi paralleli: {case.gold_parallels.strip().rstrip('.')}.")
     if case.macro_context_note:
         clauses.append(f"Contesto: {case.macro_context_note.strip().rstrip('.')}.")
 
     if not clauses:
-        clauses.append(
-            "Analisi filologica guidata da spazio in lacuna, morfologia, sintassi e riscontro nei passi paralleli."
-        )
+        if include_attestations:
+            clauses.append(
+                "Analisi filologica guidata da spazio in lacuna, morfologia, sintassi e riscontro nei passi paralleli."
+            )
+        else:
+            clauses.append(
+                "Analisi filologica guidata esclusivamente da spazio in lacuna, morfologia, sintassi e contesto."
+            )
     return " ".join(clauses)
 
 

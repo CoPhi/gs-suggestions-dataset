@@ -615,6 +615,7 @@ class GreekRAGInfiller(dspy.Module):
         human_feedback: str = "",
         rejected_candidates: list[str] | None = None,
         text_category: str | typing.Sequence[str] | None = None,
+        demos: list[dict[str, typing.Any]] | None = None,
     ) -> dspy.Prediction:
         # 1. Estrazione automatica dei vincoli se non specificati esplicitamente
         meta = extract_lacuna_metadata(context_with_gap)
@@ -688,13 +689,18 @@ class GreekRAGInfiller(dspy.Module):
             retrieved_multi_spans = list(getattr(ret_pred, "multi_word_spans", []) or [])
 
         # 3. Generazione Chain-of-Thought tramite GreekInfillingSignature
-        gen_pred = self.generate_infill(
-            context_with_gap=clean_context,
-            text_category=text_category_prompt,
-            gap_constraints=gap_constraints_str,
-            retrieved_passages=retrieved_passages,
-            num_candidates=num_candidates,
-        )
+        # Passa `demos` per singola chiamata (quando forniti dall'Example Bank k-NN)
+        # senza mutare lo stato condiviso del predittore durante l'esecuzione parallela.
+        predict_kwargs: dict[str, typing.Any] = {
+            "context_with_gap": clean_context,
+            "text_category": text_category_prompt,
+            "gap_constraints": gap_constraints_str,
+            "retrieved_passages": retrieved_passages,
+            "num_candidates": num_candidates,
+        }
+        if demos is not None:
+            predict_kwargs["demos"] = demos
+        gen_pred = self.generate_infill(**predict_kwargs)
 
         raw_candidates = coerce_dspy_candidates(getattr(gen_pred, "candidates", []))
         reasoning = getattr(gen_pred, "philological_reasoning", "") or ""

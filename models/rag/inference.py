@@ -1060,6 +1060,8 @@ def fill_mask_rag(
     text_categories: str | Sequence[str] | None = None,
     reasoning_effort: str | None = None,
     max_tokens: int | None = None,
+    demos: list[dict[str, Any]] | None = None,
+    enable_lexicon_calibration: bool | None = None,
 ) -> list[tuple[str, float]] | tuple[list[tuple[str, float]], dict[str, Any]]:
     """
     Esegue il text-infilling su un testo greco contenente una lacuna `[...]` o `[---]`
@@ -1213,6 +1215,8 @@ def fill_mask_rag(
             "rejected_candidates": rejected_candidates,
             "text_category": normalized_categories,
         }
+        if demos is not None:
+            infill_kwargs["demos"] = demos
 
         lm_model_name = str(getattr(active_lm, "model", "") or "")
         try:
@@ -1429,10 +1433,15 @@ def fill_mask_rag(
     )
     raw_reasoning = str(getattr(pred, "philological_reasoning", "") or "").strip()
 
-    # Calibriamo gli score in base alle attestazioni (TLG + Retriever) prima del taglio `[:K]`
-    # e della softmax, così da promuovere i candidati doppiamente attestati nel ranking.
+    # Calibriamo gli score in base alle attestazioni (TLG + Retriever) solo quando la modalità RAG
+    # (o `enable_lexicon_calibration=True`) è attiva, mantenendo il ranking puramente parametrico in No-RAG.
     passages_for_attestation = all_retrieved_passages_list or retrieved_passages_list
     has_retriever_context = active_retriever is not None or bool(passages_for_attestation)
+    should_calibrate_lexicon = (
+        has_retriever_context
+        if enable_lexicon_calibration is None
+        else bool(enable_lexicon_calibration)
+    )
     tlg_vocab = vocab if vocab is not None else get_normalized_vocab(vocab_path)
 
     precomputed_atts: dict[str, list[dict[str, Any]]] = {}
@@ -1481,6 +1490,7 @@ def fill_mask_rag(
             is_index_only=(_compact_supplement_key(norm_key) in index_only_compact_set),
             apply_unattested_penalty=bool(tlg_vocab or has_retriever_context),
         )
+        effective_score = calibrated_score if should_calibrate_lexicon else float(base_score)
 
         precomputed_atts[norm_key] = atts
         precomputed_tlg[norm_key] = {
@@ -1488,7 +1498,7 @@ def fill_mask_rag(
             "reconstructed_word": recon_word,
             "attestation_tier": att_tier,
         }
-        calibrated_pool.append((norm_key, calibrated_score, is_valid_len))
+        calibrated_pool.append((norm_key, effective_score, is_valid_len))
 
     calibrated_pool.sort(key=lambda item: (item[2], item[1]), reverse=True)
     unique_candidates: list[tuple[str, float]] = [
@@ -1636,6 +1646,11 @@ def fill_mask_rag(
             "fallback_triggered": fallback_triggered,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "usage": usage_collector.summary(),
+            "lexicon_calibrated": should_calibrate_lexicon,
+            "uncalibrated_candidates": [
+                [norm_key, round(float(base_score), 6), bool(is_valid_len)]
+                for norm_key, base_score, is_valid_len in dedup_pool[: max(K * 2, 40)]
+            ],
         }
         return unique_candidates, details
 

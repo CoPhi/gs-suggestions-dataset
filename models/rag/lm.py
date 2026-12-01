@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import dspy
+import litellm  # noqa: F401 - importa prima di load_dotenv() così litellm non ricarica .env a runtime nei test
 import torch
 from dotenv import load_dotenv
 from dspy.clients.engines.base import validate_request
@@ -308,7 +309,7 @@ CLOUD_API_PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
 }
 
 _OPENAI_REASONING_MODEL_RE = re.compile(
-    r"^(?:o[1345](?:-(?:mini|nano|pro))?(?:-\d{4}-\d{2}-\d{2})?|gpt-5(?:\.\d+)*(?!-chat)(?:-.*)?)$"
+    r"^(?:o[1345](?:-(?:mini|nano|pro))?(?:-\d{4}-\d{2}-\d{2})?|gpt-(?:[5-9](?:\.\d+)*|astra)(?!-chat)(?:-.*)?)$"
 )
 
 
