@@ -1,4 +1,5 @@
-import { Component, computed, DestroyRef, effect, inject, input, output, signal, ChangeDetectionStrategy } from '@angular/core';
+import { Component, computed, DestroyRef, effect, inject, input, output, signal, ChangeDetectionStrategy, TemplateRef } from '@angular/core';
+import { NgTemplateOutlet } from '@angular/common';
 import { Clipboard } from '@angular/cdk/clipboard';
 import { NotificationService } from '../../services/notification.service';
 import {
@@ -42,9 +43,17 @@ export interface SuggestionFeedbackEvent {
   alternative_candidates?: AlternativeCandidateInterface[] | null;
 }
 
+export interface SuggestionActionContext {
+  $implicit: SuggestionInterface;
+  suggestion: SuggestionInterface;
+  index: number | null;
+  reconstructedWord: string;
+  feedbackStatus: 'accepted' | 'rejected' | null;
+}
+
 @Component({
   selector: 'gs-suggest, app-suggest',
-  imports: [],
+  imports: [NgTemplateOutlet],
   templateUrl: './suggest.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
   styleUrl: './suggest.component.css',
@@ -57,6 +66,10 @@ export class SuggestComponent {
   philologicalReasoning = input<string | null>(null);
   // Stato feedback persistito dal contenitore padre per evitare ri-invii al cambio filtro/render
   initialFeedbackStatus = input<'accepted' | 'rejected' | null>(null);
+  // Indice 0-based nella lista padre, esposto al template custom delle azioni
+  index = input<number | null>(null);
+  // Punto di estensione opzionale per iniettare azioni custom per ogni singolo suggerimento
+  suggestionActionTemplate = input<TemplateRef<SuggestionActionContext> | null>(null);
   // Emette al contenitore padre la scelta del filologo (validazione o scarto del supplemento)
   onFeedback = output<SuggestionFeedbackEvent>();
   // Notifica al contenitore padre il testo copiato anche in assenza di NotificationService
@@ -133,6 +146,15 @@ export class SuggestComponent {
   feedbackStatus = signal<'accepted' | 'rejected' | null>(null);
   showThankYou = signal<boolean>(false);
   showCotDetails = signal<boolean>(false);
+
+  // Contesto memoizzato per NgTemplateOutlet: evita ricostruzioni dell'oggetto ad ogni ciclo di change detection
+  actionTemplateContext = computed<SuggestionActionContext>(() => ({
+    $implicit: this.suggest(),
+    suggestion: this.suggest(),
+    index: this.index(),
+    reconstructedWord: this.reconstructedWord(),
+    feedbackStatus: this.feedbackStatus(),
+  }));
 
   private readonly destroyRef = inject(DestroyRef);
   private readonly notifications = inject(NotificationService, { optional: true });

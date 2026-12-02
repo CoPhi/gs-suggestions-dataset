@@ -1,6 +1,8 @@
+import { Component } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 
 import { SuggestsBoxComponent } from './suggests-box.component';
+import { SuggestionInterface } from '../../models/suggestion.models';
 
 describe('SuggestsBoxComponent', () => {
   let component: SuggestsBoxComponent;
@@ -498,5 +500,51 @@ describe('SuggestsBoxComponent', () => {
 
     (compiled.querySelector('.show-unattested-footer-btn') as HTMLButtonElement).click();
     expect(filterChangeSpy).toHaveBeenCalledWith(false);
+  });
+
+  it('should propagate suggestionActionTemplate via input and via #suggestionAction content projection', () => {
+    @Component({
+      imports: [SuggestsBoxComponent],
+      template: `
+        <ng-template #inputTpl let-s let-idx="index">
+          <button type="button" class="input-action-btn" (click)="clicked.push(idx + ':' + s.token_str)">
+            Input
+          </button>
+        </ng-template>
+        <gs-suggests-box class="via-input"
+                         [suggestions]="suggestions"
+                         [suggestionActionTemplate]="inputTpl" />
+
+        <gs-suggests-box class="via-projection"
+                         [suggestions]="suggestions">
+          <ng-template #suggestionAction let-s let-idx="index">
+            <button type="button" class="projected-action-btn" (click)="clicked.push('proj:' + idx + ':' + s.token_str)">
+              Projected
+            </button>
+          </ng-template>
+        </gs-suggests-box>
+      `,
+    })
+    class HostComponent {
+      suggestions: SuggestionInterface[] = [
+        { token_str: 'ααα', sentence: 'ααα', score: 0.9, tlg_attested: true },
+        { token_str: 'βββ', sentence: 'βββ', score: 0.8, tlg_attested: true },
+      ];
+      clicked: string[] = [];
+    }
+
+    const hostFixture = TestBed.createComponent(HostComponent);
+    hostFixture.detectChanges();
+    const hostEl = hostFixture.nativeElement as HTMLElement;
+
+    const inputBtns = hostEl.querySelectorAll('.via-input .input-action-btn');
+    expect(inputBtns.length).toBe(2);
+    (inputBtns[1] as HTMLButtonElement).click();
+
+    const projBtns = hostEl.querySelectorAll('.via-projection .projected-action-btn');
+    expect(projBtns.length).toBe(2);
+    (projBtns[0] as HTMLButtonElement).click();
+
+    expect(hostFixture.componentInstance.clicked).toEqual(['1:βββ', 'proj:0:ααα']);
   });
 });

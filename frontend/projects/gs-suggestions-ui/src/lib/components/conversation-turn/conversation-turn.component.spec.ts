@@ -1,3 +1,4 @@
+import { Component } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { ConversationTurn } from '../../models/chat-history.models';
 import { ConversationTurnComponent } from './conversation-turn.component';
@@ -185,5 +186,33 @@ describe('ConversationTurnComponent', () => {
     );
     fixture.detectChanges();
     expect(compiled.querySelector('.turn-empty-state')?.textContent).toContain('Timeout del server');
+  });
+
+  it('should propagate suggestionActionTemplate to gs-suggests-box inside the turn', () => {
+    @Component({
+      imports: [ConversationTurnComponent],
+      template: `
+        <ng-template #turnAction let-s>
+          <button type="button" class="turn-custom-action" (click)="selected = s.token_str">
+            Usa {{ s.token_str }}
+          </button>
+        </ng-template>
+        <gs-conversation-turn [turn]="turn"
+                              [turnNumber]="1"
+                              [suggestionActionTemplate]="turnAction" />
+      `,
+    })
+    class HostComponent {
+      turn = makeTurn();
+      selected: string | null = null;
+    }
+
+    const hostFixture = TestBed.createComponent(HostComponent);
+    hostFixture.detectChanges();
+    const hostEl = hostFixture.nativeElement as HTMLElement;
+    const btn = hostEl.querySelector('.turn-custom-action') as HTMLButtonElement;
+    expect(btn).toBeTruthy();
+    btn.click();
+    expect(hostFixture.componentInstance.selected).toBe('λῆτα');
   });
 });

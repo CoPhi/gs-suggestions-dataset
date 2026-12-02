@@ -99,6 +99,11 @@
                     title="Copia token">
                 <i class="bi bi-clipboard"></i> Copia
             </button>
+            @if (suggestionActionTemplate(); as actionTpl) {
+                <ng-container
+                    [ngTemplateOutlet]="actionTpl"
+                    [ngTemplateOutletContext]="actionTemplateContext()" />
+            }
         </div>
     </div>
 

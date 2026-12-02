@@ -1,8 +1,8 @@
-import { Component, computed, effect, input, output, signal, ChangeDetectionStrategy } from '@angular/core';
+import { Component, computed, contentChild, effect, input, output, signal, ChangeDetectionStrategy, TemplateRef } from '@angular/core';
 import { ReactiveFormsModule, FormsModule } from '@angular/forms';
 import { HitlRefinementOptions, SuggestionInterface } from '../../models/suggestion.models';
 import { HighlightSegment, isSuggestionAttested, parseHighlightedSegments } from '../../utils/greek';
-import { SuggestComponent, SuggestionFeedbackEvent } from '../suggest/suggest.component';
+import { SuggestComponent, SuggestionActionContext, SuggestionFeedbackEvent } from '../suggest/suggest.component';
 
 @Component({
   selector: 'gs-suggests-box, app-suggests-box',
@@ -37,6 +37,12 @@ export class SuggestsBoxComponent {
   externalOnlyAttested = input<boolean | null>(null);
   externalShowRagContext = input<boolean | null>(null);
   initialSubmittedFeedback = input<Partial<Record<string, 'accepted' | 'rejected'>>>({});
+  // Template opzionale (via input o content projection #suggestionAction) propagato a ogni gs-suggest
+  suggestionActionTemplate = input<TemplateRef<SuggestionActionContext> | null>(null);
+  projectedActionTemplate = contentChild<TemplateRef<SuggestionActionContext>>('suggestionAction');
+  effectiveActionTemplate = computed<TemplateRef<SuggestionActionContext> | null>(
+    () => this.suggestionActionTemplate() ?? this.projectedActionTemplate() ?? null
+  );
 
   onClose = output<void>();
   onFeedback = output<SuggestionFeedbackEvent>();

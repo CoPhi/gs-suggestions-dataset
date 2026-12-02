@@ -1,7 +1,9 @@
+import { Component } from '@angular/core';
 import { ComponentFixture, fakeAsync, TestBed, tick } from '@angular/core/testing';
 
-import { SuggestComponent } from './suggest.component';
+import { SuggestComponent, SuggestionActionContext } from './suggest.component';
 import { NotificationService } from '../../services/notification.service';
+import { SuggestionInterface } from '../../models/suggestion.models';
 
 describe('SuggestComponent', () => {
   let component: SuggestComponent;
@@ -300,5 +302,59 @@ describe('SuggestComponent', () => {
       { text: 'ἀνήρ', bold: true },
       { text: ' καὶ ὁ ἀγαθὸς ἀνήρ', bold: false },
     ]);
+  });
+
+  it('should render optional suggestionActionTemplate with typed context and invoke host callback', () => {
+    @Component({
+      imports: [SuggestComponent],
+      template: `
+        <ng-template #customAction
+                     let-suggestion
+                     let-idx="index"
+                     let-word="reconstructedWord"
+                     let-status="feedbackStatus">
+          <button type="button"
+                  class="custom-apply-btn"
+                  [attr.data-index]="idx"
+                  [attr.data-word]="word"
+                  [attr.data-status]="status ?? 'none'"
+                  (click)="applied.push(suggestion.token_str)">
+            Applica {{ suggestion.token_str }}
+          </button>
+        </ng-template>
+        <gs-suggest [suggest]="suggest"
+                    [index]="2"
+                    [suggestionActionTemplate]="customAction" />
+      `,
+    })
+    class HostComponent {
+      suggest: SuggestionInterface = {
+        sentence: 'τειχεσιβλῆτα',
+        token_str: 'λῆτα',
+        score: 0.94,
+        reconstructed_word: 'τειχεσιβλῆτα',
+      };
+      applied: string[] = [];
+    }
+
+    const hostFixture = TestBed.createComponent(HostComponent);
+    hostFixture.detectChanges();
+
+    const hostEl = hostFixture.nativeElement as HTMLElement;
+    const customBtn = hostEl.querySelector('.suggestion-actions .custom-apply-btn') as HTMLButtonElement;
+    expect(customBtn).toBeTruthy();
+    expect(customBtn.getAttribute('data-index')).toBe('2');
+    expect(customBtn.getAttribute('data-word')).toBe('τειχεσιβλῆτα');
+    expect(customBtn.getAttribute('data-status')).toBe('none');
+
+    customBtn.click();
+    hostFixture.detectChanges();
+    expect(hostFixture.componentInstance.applied).toEqual(['λῆτα']);
+
+    // Verifica che il contesto si aggiorni quando cambia feedbackStatus
+    const acceptBtn = hostEl.querySelector('.feedback-accept-btn') as HTMLButtonElement;
+    acceptBtn.click();
+    hostFixture.detectChanges();
+    expect(customBtn.getAttribute('data-status')).toBe('accepted');
   });
 });

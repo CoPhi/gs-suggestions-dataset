@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, computed, input, model, output } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, contentChild, input, model, output, TemplateRef } from '@angular/core';
 import {
   ConversationTurn,
   formatLatencyMs,
@@ -11,7 +11,7 @@ import {
   LacunaContextExcerpt,
   splitLacunaHighlightSegments,
 } from '../../utils/lacuna';
-import { SuggestionFeedbackEvent } from '../suggest/suggest.component';
+import { SuggestionActionContext, SuggestionFeedbackEvent } from '../suggest/suggest.component';
 import { SuggestsBoxComponent } from '../suggests-box/suggests-box.component';
 
 export interface TurnFeedbackEvent {
@@ -35,6 +35,12 @@ export class ConversationTurnComponent {
   isTextExpanded = model<boolean>(false);
   showDivider = input<boolean>(true);
   locale = input<string>('it-IT');
+  // Punto di estensione opzionale propagato ai gs-suggests-box del turno
+  suggestionActionTemplate = input<TemplateRef<SuggestionActionContext> | null>(null);
+  projectedActionTemplate = contentChild<TemplateRef<SuggestionActionContext>>('suggestionAction');
+  effectiveActionTemplate = computed<TemplateRef<SuggestionActionContext> | null>(
+    () => this.suggestionActionTemplate() ?? this.projectedActionTemplate() ?? null
+  );
 
   onToggleCollapse = output<void>();
   onReuseText = output<void>();
