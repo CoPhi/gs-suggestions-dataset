@@ -213,6 +213,6 @@ describe('ConversationTurnComponent', () => {
     const btn = hostEl.querySelector('.turn-custom-action') as HTMLButtonElement;
     expect(btn).toBeTruthy();
     btn.click();
-    expect(hostFixture.componentInstance.selected).toBe('λῆτα');
+    expect(hostFixture.componentInstance.selected).toBe('βλῆτα');
   });
 });

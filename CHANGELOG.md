@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Esposti l'interfaccia tipizzata `SuggestionActionContext` (`$implicit`, `suggestion`, `index`, `reconstructedWord`, `feedbackStatus`) e gli input opzionali `suggestionActionTemplate` e `index` su `SuggestComponent` con rendering tramite `NgTemplateOutlet` nella barra azioni della card.
   - Propagato il `TemplateRef` attraverso `SuggestsBoxComponent` e `ConversationTurnComponent` supportando sia il binding `[suggestionActionTemplate]` sia la content projection `#suggestionAction` (`contentChild`), con test unitari dedicati.
 
+### Fixed
+- **Asserzione Test `ConversationTurnComponent` ([`conversation-turn.component.spec.ts`](./frontend/projects/gs-suggestions-ui/src/lib/components/conversation-turn/conversation-turn.component.spec.ts))**: corretto il valore atteso nel test `should propagate suggestionActionTemplate to gs-suggests-box inside the turn` da `'λῆτα'` a `'βλῆτα'`, allineandolo al fixture `makeTurn()`.
+
 ## [0.12.0] - 2026-12-03
 
 ### Added
