@@ -423,7 +423,7 @@ def test_api_supported_rag_lms_opt_in_frontier_and_model_schema(monkeypatch: pyt
     base_ids = {m["id"] for m in get_supported_rag_lms()}
     assert "anthropic/claude-opus-5-5" not in base_ids
     assert "openai/gpt-6.2-astra" not in base_ids
-    assert "gemini/gemini-4-carbon" not in base_ids
+    assert "gemini/gemini-4-neon" not in base_ids
 
     # Con chiavi configurate, compaiono solo i provider attivi senza esporre chiavi o nomi env
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
@@ -435,7 +435,7 @@ def test_api_supported_rag_lms_opt_in_frontier_and_model_schema(monkeypatch: pyt
     payload = resp.json()["models"]
     ids = {m["id"] for m in payload}
     assert "anthropic/claude-opus-5-5" in ids
-    assert "gemini/gemini-4-carbon" in ids
+    assert "gemini/gemini-4-neon" in ids
     assert "openai/gpt-6.2-astra" not in ids
     for item in payload:
         assert "required_env_vars" not in item

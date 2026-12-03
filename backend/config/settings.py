@@ -208,7 +208,7 @@ RAG_FRONTIER_OPENAI_MODEL = os.getenv(
     "RAG_FRONTIER_OPENAI_MODEL", "openai/gpt-6.2-astra"
 )
 RAG_FRONTIER_GEMINI_MODEL = os.getenv(
-    "RAG_FRONTIER_GEMINI_MODEL", "gemini/gemini-4-carbon"
+    "RAG_FRONTIER_GEMINI_MODEL", "gemini/gemini-4-neon"
 )
 
 RAG_FRONTIER_LMS: list[dict[str, Any]] = [
@@ -234,7 +234,7 @@ RAG_FRONTIER_LMS: list[dict[str, Any]] = [
     },
     {
         "id": RAG_FRONTIER_GEMINI_MODEL,
-        "name": "Gemini 4 Carbon (Google Frontier)",
+        "name": "Gemini 4 Neon (Google Frontier)",
         "category": "Frontier (Google)",
         "recommended": False,
         "tier": "frontier",

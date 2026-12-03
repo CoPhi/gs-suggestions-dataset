@@ -14,7 +14,7 @@ To isolate the causal contribution of external retrieval ($\Delta\text{RAG}$) fr
 - **$H_1$ (Overall RAG Efficacy)**: Augmenting infilling models with hybrid multi-corpus passage retrieval ($k=5$ *loci similes*) and attestation-aware calibration yields statistically significant gains in strict **Top-1** and **Top-5 Exact Match** (exact binomial McNemar test, Holm–Bonferroni corrected $p_{\text{Holm}} < 0.05$) across all four architectural families (BERT MLMs, character-level BigBird/Ithaca, Open-Weights 70B LLMs, and Frontier Cloud LLMs).
 - **$H_2$ (Retrieval vs. Static Lexicon Decomposition)**: The gain of the full RAG pipeline exceeds that of a static morphological dictionary alone ($\text{Pure No-RAG} \to +\text{TLG Lexicon} \to +\text{Full RAG}$), demonstrating that contextual *loci similes* provide signal beyond lexical validity checks.
 - **$H_3$ (Corpus-Mediated Causal Mechanism)**: Gains concentrate in the **Gold in Top-$k$ Passages** tier of the 3-tier attribution matrix, whereas the **Unattested in Corpus** tier exhibits near-zero $\Delta\text{RAG}$ (ruling out spurious prompt-length or formatting artifacts).
-- **$H_4$ (Architecture-Dependent Scaling & Frontier Upper Bound)**: Smaller encoder-only models (`gs-GreBerta`, `gs-aristoBERTo`, `gs-Logion`) experience the largest relative $\Delta\text{RAG}$ lift due to limited parametric memory, while Frontier Cloud LLMs (`anthropic/claude-opus-5-5`, `openai/gpt-6.2-astra`, `gemini/gemini-4-carbon`) establish an empirical **Upper Bound** in both `No-RAG` and `With-RAG`, quantifying the remaining headroom between local deployable models and state-of-the-art reasoning models.
+- **$H_4$ (Architecture-Dependent Scaling & Frontier Upper Bound)**: Smaller encoder-only models (`gs-GreBerta`, `gs-aristoBERTo`, `gs-Logion`) experience the largest relative $\Delta\text{RAG}$ lift due to limited parametric memory, while Frontier Cloud LLMs (`anthropic/claude-opus-5-5`, `openai/gpt-6.2-astra`, `gemini/gemini-4-neon`) establish an empirical **Upper Bound** in both `No-RAG` and `With-RAG`, quantifying the remaining headroom between local deployable models and state-of-the-art reasoning models.
 - **$H_5$ (Orthogonality of ICL and RAG)**: On 70B Open-Weights LLMs, a 2×2 factorial ablation ($\{\text{Zero-Shot}, \text{ICL}\} \times \{\text{No-RAG}, \text{With-RAG}\}$) confirms that symmetric $k$-NN In-Context Learning improves task-format adherence and reasoning alignment, while $\Delta\text{RAG}$ remains positive and significant under both prompting regimes.
 
 ---
@@ -98,7 +98,7 @@ Every model is evaluated under identical test-set conditions (`N = 401`) on both
 | **Open-Weights LLM** | `meta-llama/Llama-3.3-70B-Instruct` | 70B generative instruct LLM (DSPy `GreekInfillingSignature`) | `hf_api` (remote) | Cross-family open-weights LLM + 2×2 ICL ablation |
 | **Frontier Upper Bound** | `anthropic/claude-opus-5-5` | Frontier cloud reasoning model (`reasoning_effort="medium"`) | `cloud_api` (Anthropic) | Empirical upper bound (Anthropic) |
 | **Frontier Upper Bound** | `openai/gpt-6.2-astra` | Frontier cloud reasoning model (`reasoning_effort="medium"`) | `cloud_api` (OpenAI) | Empirical upper bound (OpenAI) |
-| **Frontier Upper Bound** | `gemini/gemini-4-carbon` | Frontier cloud reasoning model (`reasoning_effort="medium"`) | `cloud_api` (Google) | Empirical upper bound (Google) |
+| **Frontier Upper Bound** | `gemini/gemini-4-neon` | Frontier cloud reasoning model (`reasoning_effort="medium"`) | `cloud_api` (Google) | Empirical upper bound (Google) |
 
 *Cross-Provider Parity Guardrail*: Setting `reasoning_effort="medium"` explicitly across all three Frontier models harmonizes reasoning-token allocation and invokes provider-aware constraints in [`models/rag/lm.py`](../models/rag/lm.py) (`temperature=None`, `max_tokens >= 16000` for OpenAI reasoning models, `max_tokens=8192` for Anthropic/Gemini), preventing truncation of structured CoT outputs. Local fallback is disabled (`--no-fallback`) for all remote/cloud LLMs to forbid silent degradation.
 
@@ -196,7 +196,7 @@ Open LLM & Llama-3.3-70B (ICL) & -- & -- & -- & -- & -- & -- \\
 \midrule
 Frontier UB & Claude Opus 5.5 (ICL) & -- & -- & -- & -- & -- & -- \\
 Frontier UB & GPT Astra 6.2 (ICL) & -- & -- & -- & -- & -- & -- \\
-Frontier UB & Gemini 4 Carbon (ICL) & -- & -- & -- & -- & -- & -- \\
+Frontier UB & Gemini 4 Neon (ICL) & -- & -- & -- & -- & -- & -- \\
 \bottomrule
 \end{tabular}
 \caption{Impact of Hybrid RAG ($k=5$) on the 401-case group-disjoint Herculaneum papyri test set.}
