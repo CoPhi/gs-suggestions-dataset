@@ -915,10 +915,15 @@ def _build_neuro_lexical_rag_prediction(
                 score_candidates_ithaca_pll,
             )
 
+            # A differenza di BERT MLM (1-3 subword), Ithaca decodifica carattere-per-carattere:
+            # evitare K=40 / beam=44 che raddoppia linearmente i forward pass BigBird senza benefici sul Top-K.
+            ithaca_k = min(max(num_candidates, 12), 20)
+            ithaca_beam = min(max(12, num_candidates), 20)
             mlm_raw = fill_mask_ithaca(
                 text=context_with_gap,
                 checkpoint=embedder_checkpoint,
-                K=max(num_candidates * 2, 15),
+                K=ithaca_k,
+                beam_size=ithaca_beam,
             )
             mlm_model, mlm_tokenizer = None, None
         else:

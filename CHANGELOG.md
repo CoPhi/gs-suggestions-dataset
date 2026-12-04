@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Corretto il bug in [`optimizer.py`](./models/rag/optimizer.py) che rimuoveva gli spazi dai supplementi multi-parola negli esempi DSPy / valutazione e ometteva `min_chars`/`max_chars` nella chiamata al retriever.
 - **Asserzione Test `ConversationTurnComponent` ([`conversation-turn.component.spec.ts`](./frontend/projects/gs-suggestions-ui/src/lib/components/conversation-turn/conversation-turn.component.spec.ts))**: corretto il valore atteso nel test `should propagate suggestionActionTemplate to gs-suggests-box inside the turn` da `'λῆτα'` a `'βλῆτα'`, allineandolo al fixture `makeTurn()`.
 
+### Optimized
+- **Risoluzione Regressione Latenza `Ithaca + RAG` e Ottimizzazione BigBird/JAX ([`predict.py`](./models/ithaca/inference/predict.py), [`inference.py`](./models/rag/inference.py), [`retriever.py`](./models/rag/retriever.py), [`test_ithaca_rag.py`](./tests/test_ithaca_rag.py))**:
+  - Limitati `K` (`12..20`) e `beam_size` (`12..20`) per Ithaca in `_build_neuro_lexical_rag_prediction` evitando il sovraccarico `K=40` / `beam=44` rispetto a BERT MLM.
+  - Introdotti `_get_cached_passage_index` (`lru_cache`) e `_find_surface_from_cached` in `resolve_candidate_attestations`, eliminando la ri-normalizzazione ripetuta su tutti i candidati e limitando la scansione multi-parola su indice (`1.67s → 0.038s` su 53 chiamate).
+  - Aggiunti in `models/ithaca/inference/predict.py` il bucketing dinamico a `512` token per testi `<= 512` caratteri (`_select_ithaca_seq_len`, condiviso anche da `score_candidates_ithaca_pll`), il micro-batch GPU predefinito `8` (`_resolve_ithaca_micro_batch`, rispettando `GS_ITHACA_MICRO_BATCH` se impostato), lo skip delle 3 teste ausiliarie (`NSP`, `data`, `regione`) tramite `_IthacaMaskOnlyModel` e la cache persistente XLA su disco (`GS_JAX_CACHE_DIR`), riducendo la latenza `Ithaca + RAG` da `6.05s → 2.14s` (`4` caratteri) e `11.58s → 4.42s` (`8` caratteri) su GTX 1650.
+
 ## [0.12.0] - 2026-12-03
 
 ### Added

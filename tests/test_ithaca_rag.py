@@ -302,3 +302,33 @@ def test_evaluation_skips_compiled_and_forces_single_worker_for_ithaca(tmp_path)
     assert "with_rag_compiled" not in modes
     assert seen_calls == [(False, "CNR-ILC/gs-ithaca-tlg"), (True, "CNR-ILC/gs-ithaca-tlg")]
     assert _model_family("CNR-ILC/gs-ithaca-tlg") == "Local Ithaca + RAG"
+
+
+def test_ithaca_rag_bounds_beam_width_and_buckets_sequence_length():
+    from models.ithaca.inference.predict import _select_ithaca_seq_len
+
+    # Verifica bucketing dinamico a 512 per testi brevi su BigBird-768 e preservazione di max_len ridotti
+    assert _select_ithaca_seq_len(120, 768) == 512
+    assert _select_ithaca_seq_len(512, 768) == 512
+    assert _select_ithaca_seq_len(600, 768) == 768
+    assert _select_ithaca_seq_len(40, 64) == 64
+
+    corpus = ["[Corpus: tlg | Epicurus] ὅταν τὸ φυσικὸν τέλος τηρῆται"]
+    retriever = GreekHybridRetriever(corpus=corpus, embedder=_dummy_greek_embedder, k=2)
+    with (
+        patch("models.ithaca.inference.predict.fill_mask_ithaca", return_value=[("οντε", -2.5)]) as mock_ithaca,
+        patch("models.ithaca.inference.predict.score_candidates_ithaca_pll", return_value={"ον τε": 0.9}),
+        patch("models.rag.inference.get_normalized_vocab", return_value={"φυσικον", "τελοσ"}),
+    ):
+        fill_mask_rag(
+            text="ὅταν τὸ φυϲικ[....]λοϲ τηρῆται",
+            checkpoint="CNR-ILC/gs-ithaca-tlg",
+            retriever=retriever,
+            top_k_passages=2,
+            K=20,
+            return_details=True,
+        )
+        mock_ithaca.assert_called_once()
+        kw = mock_ithaca.call_args.kwargs
+        assert kw["K"] <= 20
+        assert kw["beam_size"] is not None and kw["beam_size"] <= 20

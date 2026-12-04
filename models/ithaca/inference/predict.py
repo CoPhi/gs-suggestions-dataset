@@ -43,6 +43,36 @@ _LOADED_MODELS: dict[str, Any] = {}
 _RESOLVED_CHECKPOINT_PATHS: dict[str, str] = {}
 _ITHACA_LAST_USED: dict[str, float] = {}
 _ITHACA_LOCK = threading.Lock()
+_DEFAULT_GPU_ITHACA_MICRO_BATCH = 8
+_ITHACA_BUCKET_SEQ_LEN = 512
+
+
+def _select_ithaca_seq_len(content_len: int, max_len: int) -> int:
+    """
+    Seleziona il bucket di lunghezza per BigBird evitando il padding fisso a 768 (->832) su testi brevi.
+    BigBird richiede almeno 512 token (8 blocchi da 64 con `num_rand_blocks=3`).
+    """
+    if max_len > _ITHACA_BUCKET_SEQ_LEN and content_len <= _ITHACA_BUCKET_SEQ_LEN:
+        return _ITHACA_BUCKET_SEQ_LEN
+    return max_len
+
+
+def _resolve_ithaca_micro_batch() -> int:
+    """
+    Restituisce il micro-batch ottimale per Ithaca:
+    rispetta `GS_ITHACA_MICRO_BATCH` se configurato esplicitamente nell'ambiente,
+    altrimenti usa `8` su backend GPU CUDA (dimezzando i launch XLA senza OOM su 4 GB VRAM).
+    """
+    if "GS_ITHACA_MICRO_BATCH" in os.environ:
+        return GS_ITHACA_MICRO_BATCH
+    try:
+        import jax
+
+        if jax.default_backend() == "gpu":
+            return _DEFAULT_GPU_ITHACA_MICRO_BATCH
+    except Exception:
+        pass
+    return GS_ITHACA_MICRO_BATCH
 
 # 24 lettere greche standard minuscole (+ sigma finale 'ς'): esclude cifre ('0'),
 # punteggiatura ('.'), token di controllo e caratteri epigrafici arcaici ('ϙ', 'ϛ').
@@ -117,6 +147,16 @@ def get_or_load_ithaca(checkpoint: str) -> tuple:
         import jax.numpy as jnp
         from models.ithaca.finetuning.checkpoint import load_ithaca_checkpoint
 
+        # Abilita cache XLA persistente su disco per evitare i ~5.5s di compilazione ad ogni avvio
+        try:
+            cache_dir = Path(
+                os.getenv("GS_JAX_CACHE_DIR") or (Path.home() / ".cache" / "gs_jax_xla_cache")
+            )
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            jax.config.update("jax_compilation_cache_dir", str(cache_dir))
+        except Exception:
+            pass
+
         ckpt_data = load_ithaca_checkpoint(resolved)
         params = ckpt_data["params"]
         alphabet = ckpt_data["alphabet"]
@@ -129,27 +169,112 @@ def get_or_load_ithaca(checkpoint: str) -> tuple:
             from ithaca.models.model import Model
 
         model = Model(**config)
+        inner_params = params.get("params", params) if isinstance(params, dict) else {}
+        can_use_mask_only = (
+            config.get("model_type", "bigbird") == "bigbird"
+            and bool(config.get("use_output_mlp", True))
+            and isinstance(inner_params, dict)
+            and "MlpBlock_0" in inner_params
+        )
 
-        @jax.jit
-        def forward_fn(p, text_char, text_word):
-            variables = p if (isinstance(p, dict) and "params" in p) else {"params": p}
-            outputs = model.apply(
-                variables,
-                text_char=text_char,
-                text_word=text_word,
-                is_training=False,
-            )
-            if isinstance(outputs, (tuple, list)):
-                if len(outputs) > 0 and isinstance(outputs[0], (tuple, list)):
-                    logits_char = outputs[0][2]
+        if can_use_mask_only:
+            import flax.linen as nn
+            from ithaca.models import bigbird, common_layers
+
+            class _IthacaMaskOnlyModel(Model):
+                """Variante sola-ricostruzione che salta le 3 teste ausiliarie (NSP/data/regione)."""
+
+                @nn.compact
+                def __call__(self, text_char=None, text_word=None, is_training=False):
+                    padding = jnp.where(text_char > 0, 1, 0)
+                    padding_mask = padding[..., jnp.newaxis]
+                    posemb_dim = (
+                        None if self.posemb_combine_type == "add" else self.word_char_emb_dim
+                    )
+                    x = self.text_char_emb(text_char)
+                    text_word_emb_x = self.text_word_emb(text_word)
+                    if self.feature_combine_type == "add":
+                        x = x + text_word_emb_x
+                    else:
+                        x = jax.lax.concatenate([x, text_word_emb_x], 2)
+                    pe_init = (
+                        common_layers.sinusoidal_init(max_len=self.max_len)
+                        if self.learn_pos_emb
+                        else None
+                    )
+                    x = common_layers.AddPositionEmbs(
+                        posemb_dim=posemb_dim,
+                        posemb_init=pe_init,
+                        max_len=self.max_len,
+                        combine_type=self.posemb_combine_type,
+                        name="posembed_input",
+                    )(x)
+                    dtype = jnp.bfloat16 if self.use_bfloat16 else jnp.float32
+                    if self.use_bfloat16:
+                        x = x.astype(dtype)
+                    for lyr in range(self.num_layers):
+                        x = bigbird.BigBirdBlock(
+                            qkv_dim=self.qkv_dim,
+                            mlp_dim=self.mlp_dim,
+                            num_heads=self.num_heads,
+                            dtype=dtype,
+                            causal_mask=self.causal_mask,
+                            dropout_rate=self.dropout_rate,
+                            attention_dropout_rate=self.attention_dropout_rate,
+                            deterministic=True,
+                            activation_fn=self.activation_fn,
+                            connectivity_seed=lyr,
+                            name=f"encoderblock_{lyr}",
+                        )(x, padding_mask=padding_mask)
+                    x = common_layers.LayerNorm(dtype=dtype, name="encoder_norm")(x)
+                    x_mask = common_layers.MlpBlock(
+                        out_dim=self.word_char_emb_dim,
+                        mlp_dim=self.emb_dim,
+                        dtype=dtype,
+                        out_dropout=False,
+                        dropout_rate=self.dropout_rate,
+                        deterministic=True,
+                        activation_fn=self.activation_fn,
+                        name="MlpBlock_0",
+                    )(x)
+                    logits_char = jnp.matmul(x_mask, jnp.transpose(self.text_char_emb.embedding))
+                    return jax.nn.log_softmax(logits_char.astype(jnp.float32), axis=-1)
+
+            mask_only_model = _IthacaMaskOnlyModel(**config)
+
+            @jax.jit
+            def forward_fn(p, text_char, text_word):
+                variables = p if (isinstance(p, dict) and "params" in p) else {"params": p}
+                return mask_only_model.apply(
+                    variables,
+                    text_char=text_char,
+                    text_word=text_word,
+                    is_training=False,
+                )
+        else:
+
+            @jax.jit
+            def forward_fn(p, text_char, text_word):
+                variables = p if (isinstance(p, dict) and "params" in p) else {"params": p}
+                outputs = model.apply(
+                    variables,
+                    text_char=text_char,
+                    text_word=text_word,
+                    is_training=False,
+                )
+                if isinstance(outputs, (tuple, list)):
+                    if len(outputs) > 0 and isinstance(outputs[0], (tuple, list)):
+                        logits_char = outputs[0][2]
+                    else:
+                        logits_char = outputs[2]
+                elif isinstance(outputs, dict):
+                    logits_char = (
+                        outputs.get("char") or outputs.get("logits_mask") or outputs.get("mask")
+                    )
                 else:
-                    logits_char = outputs[2]
-            elif isinstance(outputs, dict):
-                logits_char = outputs.get("char") or outputs.get("logits_mask") or outputs.get("mask")
-            else:
-                logits_char = outputs
+                    logits_char = outputs
 
-            return jax.nn.log_softmax(logits_char, axis=-1)
+                return jax.nn.log_softmax(logits_char, axis=-1)
 
         loaded = (model, params, alphabet, config, forward_fn)
         _LOADED_MODELS[resolved] = loaded
@@ -629,11 +754,12 @@ def fill_mask_ithaca(
 
     # 4. Prefisso SOS ('<') fondamentale per la coerenza dei positional embeddings
     text_with_sos = str(alphabet.sos) + clean_text
-    text_padded = text_with_sos + str(alphabet.pad) * max(0, max_len - len(text_with_sos))
-    text_padded = text_padded[:max_len]
+    seq_len = _select_ithaca_seq_len(len(text_with_sos), max_len)
+    text_padded = text_with_sos + str(alphabet.pad) * max(0, seq_len - len(text_with_sos))
+    text_padded = text_padded[:seq_len]
 
-    char_ids = np.full((1, max_len), pad_char_id, dtype=np.int32)
-    word_ids = np.full((1, max_len), unk_word_id, dtype=np.int32)
+    char_ids = np.full((1, seq_len), pad_char_id, dtype=np.int32)
+    word_ids = np.full((1, seq_len), unk_word_id, dtype=np.int32)
     mask_indices: list[int] = []
 
     for i, c in enumerate(text_padded):
@@ -662,7 +788,7 @@ def fill_mask_ithaca(
         beam_width=effective_beam_size,
         strategy=strategy,
         temperature=temperature,
-        forward_batch_size=GS_ITHACA_MICRO_BATCH if forward_fn_override is None else None,
+        forward_batch_size=_resolve_ithaca_micro_batch() if forward_fn_override is None else None,
     )
     with _ITHACA_LOCK:
         resolved_key = _RESOLVED_CHECKPOINT_PATHS.get(checkpoint)
@@ -916,6 +1042,9 @@ def score_candidates_ithaca_pll(
     if not norm_cands:
         return {}
 
+    max_full_len = max(1 + len(prefix_norm) + len(cn) + len(suffix_norm) for _, cn in norm_cands)
+    seq_len = _select_ithaca_seq_len(max_full_len, max_len)
+
     # Individua fino a `max_masked_chars_per_cand` posizioni informative (privilegiando i caratteri
     # in cui i candidati differiscono tra loro e le lettere di bordo parola).
     min_cand_len = min(len(cn) for _, cn in norm_cands)
@@ -935,8 +1064,8 @@ def score_candidates_ithaca_pll(
         span_start_raw = len(prefix_norm)
         span_end_raw = span_start_raw + len(cand_norm)
 
-        # Centra la finestra se il frammento eccede `max_len - 1` (riserva 1 slot per SOS)
-        max_body = max(16, max_len - 1)
+        # Centra la finestra se il frammento eccede `seq_len - 1` (riserva 1 slot per SOS)
+        max_body = max(16, seq_len - 1)
         if len(full_clean) > max_body:
             center = (span_start_raw + span_end_raw) // 2
             w_start = max(0, center - (max_body // 2))
@@ -953,13 +1082,13 @@ def score_candidates_ithaca_pll(
             s_end = 1 + span_end_raw
 
         text_with_sos = sos_char + body_slice
-        text_padded = (text_with_sos + pad_char * max(0, max_len - len(text_with_sos)))[:max_len]
+        text_padded = (text_with_sos + pad_char * max(0, seq_len - len(text_with_sos)))[:seq_len]
 
-        base_char_row = np.full(max_len, pad_char_id, dtype=np.int32)
+        base_char_row = np.full(seq_len, pad_char_id, dtype=np.int32)
         for i, ch in enumerate(text_padded):
             base_char_row[i] = char2idx.get(ch, unk_char_id)
 
-        cand_positions = [p for p in range(s_start, min(s_end, max_len))]
+        cand_positions = [p for p in range(s_start, min(s_end, seq_len))]
         if not cand_positions:
             continue
 
@@ -980,7 +1109,7 @@ def score_candidates_ithaca_pll(
             chosen_positions = cand_positions[:max_masked_chars_per_cand]
 
         def _build_word_row(masked_text_str: str) -> np.ndarray:
-            w_row = np.full(max_len, unk_word_id, dtype=np.int32)
+            w_row = np.full(seq_len, unk_word_id, dtype=np.int32)
             for m in re.finditer(r"\w+", masked_text_str):
                 w_str = m.group()
                 if w_str in word2idx:
@@ -1020,7 +1149,8 @@ def score_candidates_ithaca_pll(
         char_mat = np.stack(batch_char_rows, axis=0)
         word_mat = np.stack(batch_word_rows, axis=0)
         total_rows = char_mat.shape[0]
-        mb = int(GS_ITHACA_MICRO_BATCH) if (forward_fn_override is None and GS_ITHACA_MICRO_BATCH > 0) else total_rows
+        resolved_mb = _resolve_ithaca_micro_batch() if forward_fn_override is None else total_rows
+        mb = resolved_mb if (forward_fn_override is None and resolved_mb > 0) else total_rows
 
         if forward_fn_override is None:
             import jax.numpy as jnp

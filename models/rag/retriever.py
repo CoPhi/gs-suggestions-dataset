@@ -25,6 +25,7 @@ import threading
 import zlib
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -1116,6 +1117,68 @@ def _find_contiguous_span_surface(
     return None
 
 
+@lru_cache(maxsize=1024)
+def _get_cached_passage_index(
+    raw_p: str,
+) -> tuple[
+    dict[str, str],
+    str,
+    str,
+    tuple[tuple[int, int, str], ...],
+    tuple[str, ...],
+    frozenset[str],
+]:
+    """
+    Normalizza e indicizza una sola volta un passaggio recuperato (`raw_p`), evitando
+    ripetute scansioni regex e chiamate a `normalize_greek` per ciascun candidato.
+    """
+    meta = parse_passage_metadata(raw_p)
+    clean_p = meta["passage"]
+    if not clean_p:
+        return meta, "", "", (), (), frozenset()
+    p_norm = normalize_for_retrieval(clean_p)
+    spans = tuple((m.start(), m.end(), m.group(0)) for m in re.finditer(r"[^\W\d_]+", clean_p))
+    norm_words = tuple(
+        normalize_greek(surf, case_folding="fold", strip_diacritics_flag=True)
+        for _, _, surf in spans
+    )
+    token_set = frozenset(w for w in norm_words if w)
+    return meta, clean_p, p_norm, spans, norm_words, token_set
+
+
+def _find_surface_from_cached(
+    clean_p: str,
+    spans: tuple[tuple[int, int, str], ...],
+    norm_words: tuple[str, ...],
+    token_set: frozenset[str],
+    target_norm: str,
+    target_tokens: list[str],
+    is_multi_word: bool,
+) -> str:
+    """Individua rapidamente la forma superficiale nel passaggio sfruttando il rifiuto O(1) via token set."""
+    if not clean_p or not token_set:
+        return ""
+    if not is_multi_word:
+        if target_norm not in token_set:
+            return ""
+        for (_s, _e, surf), nw in zip(spans, norm_words):
+            if nw == target_norm:
+                return surf
+        return ""
+    if not all(tok in token_set for tok in target_tokens):
+        return ""
+    n_tok = len(target_tokens)
+    if len(norm_words) < n_tok:
+        return ""
+    target_tuple = tuple(target_tokens)
+    for idx in range(len(norm_words) - n_tok + 1):
+        if norm_words[idx : idx + n_tok] == target_tuple:
+            start_c = spans[idx][0]
+            end_c = spans[idx + n_tok - 1][1]
+            return clean_p[start_c:end_c]
+    return ""
+
+
 def highlight_attestation_in_passage(
     passage: str,
     attested_form: str = "",
@@ -1253,63 +1316,59 @@ def resolve_candidate_attestations(
     attestations: list[dict[str, Any]] = []
     seen_passages: set[str] = set()
 
-    def _find_surface_word(clean_passage: str) -> str:
-        if not is_multi_word:
-            for w in re.findall(r"[^\W\d_]+", clean_passage):
-                w_norm = normalize_greek(w, case_folding="fold", strip_diacritics_flag=True)
-                if w_norm == target_norm:
-                    return w
-            return ""
-        span_hit = _find_contiguous_span_surface(clean_passage, target_tokens)
-        return span_hit[2] if span_hit is not None else ""
-
-    # Per il caso multi-parola verifica la reale frequenza di adiacenza sui documenti candidati (tetto 500)
+    # Per il caso multi-parola verifica la reale frequenza di adiacenza su una finestra limitata
+    # dei documenti candidati per evitare scansioni O(candidati * 500) sull'intero corpus.
     verified_corpus_hits: list[tuple[int, str, dict[str, str], str, str]] = []
     if is_multi_word and retriever is not None and candidate_doc_ids:
-        for doc_idx in candidate_doc_ids[:500]:
+        max_mw_scan = max(48, max_attestations * 16)
+        max_mw_hits = max(max_attestations * 4, 12)
+        for doc_idx in candidate_doc_ids[:max_mw_scan]:
             if doc_idx < 0 or doc_idx >= len(retriever.corpus):
                 continue
             raw_p = retriever.corpus[doc_idx]
-            meta = parse_passage_metadata(raw_p)
-            clean_p = meta["passage"]
+            meta, clean_p, p_norm, spans, norm_words, token_set = _get_cached_passage_index(raw_p)
             if not clean_p:
                 continue
-            surface_w = _find_surface_word(clean_p)
+            surface_w = _find_surface_from_cached(
+                clean_p, spans, norm_words, token_set, target_norm, target_tokens, True
+            )
             if not surface_w:
                 continue
-            p_norm = normalize_for_retrieval(clean_p)
             if query_norm and _is_overlapping_leakage(query_norm, p_norm):
                 continue
             verified_corpus_hits.append((doc_idx, surface_w, meta, clean_p, p_norm))
+            if len(verified_corpus_hits) >= max_mw_hits:
+                break
         global_doc_freq = len(verified_corpus_hits)
 
     # 1. Attestazioni dirette nei passi paralleli recuperati per il contesto corrente
     for raw_p in retrieved_passages or ():
-        meta = parse_passage_metadata(raw_p)
-        clean_p = meta["passage"]
+        meta, clean_p, p_norm, spans, norm_words, token_set = _get_cached_passage_index(raw_p)
         if not clean_p:
             continue
-        p_norm = normalize_for_retrieval(clean_p)
+        surface_w = _find_surface_from_cached(
+            clean_p, spans, norm_words, token_set, target_norm, target_tokens, is_multi_word
+        )
+        if not surface_w or p_norm in seen_passages:
+            continue
         if query_norm and _is_overlapping_leakage(query_norm, p_norm):
             continue
-        surface_w = _find_surface_word(clean_p)
-        if surface_w and p_norm not in seen_passages:
-            seen_passages.add(p_norm)
-            attestations.append(
-                {
-                    "corpus_id": meta["corpus_id"],
-                    "source_id": meta["source_id"],
-                    "attested_form": surface_w,
-                    "passage": clean_p,
-                    "highlighted_passage": highlight_attestation_in_passage(
-                        clean_p, surface_w, target_norm
-                    ),
-                    "doc_freq": max(1, global_doc_freq),
-                    "source_type": "retrieved_passage",
-                }
-            )
-            if len(attestations) >= max_attestations:
-                return attestations
+        seen_passages.add(p_norm)
+        attestations.append(
+            {
+                "corpus_id": meta["corpus_id"],
+                "source_id": meta["source_id"],
+                "attested_form": surface_w,
+                "passage": clean_p,
+                "highlighted_passage": highlight_attestation_in_passage(
+                    clean_p, surface_w, target_norm
+                ),
+                "doc_freq": max(1, global_doc_freq),
+                "source_type": "retrieved_passage",
+            }
+        )
+        if len(attestations) >= max_attestations:
+            return attestations
 
     # 2. Attestazioni nell'indice invertito dell'intera collezione di documenti (corpus)
     if is_multi_word:
@@ -1337,14 +1396,17 @@ def resolve_candidate_attestations(
             if doc_idx < 0 or doc_idx >= len(retriever.corpus):
                 continue
             raw_p = retriever.corpus[doc_idx]
-            meta = parse_passage_metadata(raw_p)
-            clean_p = meta["passage"]
-            p_norm = normalize_for_retrieval(clean_p)
+            meta, clean_p, p_norm, spans, norm_words, token_set = _get_cached_passage_index(raw_p)
             if not clean_p or p_norm in seen_passages:
                 continue
             if query_norm and _is_overlapping_leakage(query_norm, p_norm):
                 continue
-            surface_w = _find_surface_word(clean_p) or reconstructed
+            surface_w = (
+                _find_surface_from_cached(
+                    clean_p, spans, norm_words, token_set, target_norm, target_tokens, False
+                )
+                or reconstructed
+            )
             seen_passages.add(p_norm)
             attestations.append(
                 {
