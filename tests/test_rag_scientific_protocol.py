@@ -169,8 +169,8 @@ def test_icl_example_bank_symmetric_pairing_diversity_and_anti_leakage():
 
     for d_no, d_yes in zip(demos_no, demos_yes):
         assert d_no["retrieved_passages"] == []
-        assert "Attestazioni e luoghi paralleli" not in d_no["philological_reasoning"]
-        assert "Attestazioni e luoghi paralleli" in d_yes["philological_reasoning"]
+        assert "luoghi paralleli" not in d_no["philological_reasoning"].lower()
+        assert "luoghi paralleli" in d_yes["philological_reasoning"].lower()
 
 
 def test_pure_parametric_no_rag_vs_offline_lexicon_ablation(tmp_path: Path):

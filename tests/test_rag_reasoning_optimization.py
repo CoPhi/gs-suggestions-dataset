@@ -26,6 +26,8 @@ from models.rag.evaluation import (
 )
 from models.rag.modules import GreekRAGInfiller
 from models.rag.optimizer import (
+    REQUIRED_COT_AXES,
+    REQUIRED_COT_AXES_NO_RAG,
     GuidedReasoningTeacher,
     compile_greek_rag_infiller,
     greek_infilling_dspy_metric,
@@ -213,19 +215,44 @@ def test_synthesize_clean_gold_reasoning_excludes_diplomatic_traces():
     case = _sample_rag_cases()[0]
     cot = synthesize_clean_gold_reasoning(case)
 
-    assert "Spazio:" in cot
-    assert "Vincoli testuali:" in cot
-    assert "Grammatica e sintassi:" in cot
-    assert "Attestazioni e luoghi paralleli:" in cot
-    assert "Contesto:" in cot
-    assert "Alternative plausibili:" in cot
-    assert "Motivazione principale:" in cot
+    forbidden_kv_headers = (
+        "Spazio:",
+        "Vincoli testuali:",
+        "Grammatica e sintassi:",
+        "Attestazioni e luoghi paralleli:",
+        "Contesto:",
+        "Alternative plausibili:",
+        "Motivazione principale:",
+    )
+    for hdr in forbidden_kv_headers:
+        assert hdr not in cot
+
+    score_prose, notes_prose, breakdown_prose = score_dataset_reasoning_alignment(
+        reasoning=cot,
+        motivation_tags=case.motivation_tags,
+        reference_reasoning=case.gold_reasoning,
+        reference_parallels=case.gold_parallels,
+        reference_macro_context=case.macro_context_note,
+        space_note=case.space_note,
+        candidates=[
+            GreekCandidate(
+                supplement="με",
+                confidence=0.95,
+                rationale="Ricostruisce πλημμελῶν (2 lettere): participio nominativo maschile singolare concordato con ὁ, preferito a πλημμυρῶν nel contesto polemico.",
+            )
+        ],
+    )
+    assert score_prose >= 0.85
+    for ax in REQUIRED_COT_AXES:
+        assert breakdown_prose[ax] >= 0.6
+    assert not notes_prose
+
     # Nessun simbolo o codice di traccia diplomatica dal campo `paleography_note`
     assert "sin. inf. vert." not in cot
     assert "ω" not in cot
     assert "(π, τ)" not in cot
 
-    # Anche con campi minimi e senza attestazioni (No-RAG), restano presenti tutte le categorie ammesse
+    # Anche con campi minimi e senza attestazioni (No-RAG), restano presenti in prosa continua tutte le categorie ammesse
     bare_case = RagTestCase(
         case_id="case-bare",
         row_index=9,
@@ -250,16 +277,14 @@ def test_synthesize_clean_gold_reasoning_excludes_diplomatic_traces():
         macro_context_note="",
     )
     cot_no_rag = synthesize_clean_gold_reasoning(bare_case, include_attestations=False)
-    for required_hdr in (
-        "Spazio:",
-        "Vincoli testuali:",
-        "Grammatica e sintassi:",
-        "Contesto:",
-        "Alternative plausibili:",
-        "Motivazione principale:",
-    ):
-        assert required_hdr in cot_no_rag
-    assert "Attestazioni e luoghi paralleli:" not in cot_no_rag
+    for hdr in forbidden_kv_headers:
+        assert hdr not in cot_no_rag
+    assert "luoghi paralleli" not in cot_no_rag.lower()
+    assert "passi paralleli" not in cot_no_rag.lower()
+
+    _, _, breakdown_no_rag = score_dataset_reasoning_alignment(reasoning=cot_no_rag)
+    for ax in REQUIRED_COT_AXES_NO_RAG:
+        assert breakdown_no_rag[ax] >= 0.6
 
 
 def test_rag_test_cases_to_dspy_examples_strict_runtime_inputs_and_no_adapter_leak():
@@ -336,13 +361,13 @@ def test_score_dataset_reasoning_alignment_and_metrics_with_alternatives_and_gep
 
     aligned_pred = dspy.Prediction(
         philological_reasoning=(
-            "Spazio: la lacuna richiede esattamente due lettere in scriptio continua tra il prefisso 'πλημ' "
-            "e il suffisso 'λῶν'. Vincoli testuali: continuità ortografica in scriptio continua tra i bordi superstiti. "
-            "Grammatica e sintassi: serve un participio nominativo maschile singolare concordato con ὁ, soggetto di "
-            "λαλεῖν ὀκνήσειε. Attestazioni e luoghi paralleli: i loci paralleli in Plutarco confermano πλημμελῶν. "
-            "Contesto: coerenza lessicale e argomentativa con la polemica epicurea contro Colote. "
-            "Alternative plausibili: rispetto a πλημμελῶν, πλημμυρῶν è meno persuasivo nel contesto filosofico. "
-            "Motivazione principale: convergenza decisiva di vincolo spaziale, morfo-sintassi e paralleli."
+            "Sul piano spaziale, la lacuna richiede esattamente due lettere in scriptio continua tra il prefisso 'πλημ' "
+            "e il suffisso 'λῶν', mantenendo continuità ortografica e vincoli testuali osservabili coi bordi superstiti. "
+            "Dal punto di vista grammaticale e sintattico, serve un participio nominativo maschile singolare concordato con ὁ, soggetto di λαλεῖν ὀκνήσειε. "
+            "Sul fronte delle attestazioni e dei luoghi paralleli, i loci paralleli in Plutarco confermano πλημμελῶν. "
+            "Nel contesto micro- e macro-testuale, la voce aderisce sul piano lessicale alla polemica epicurea contro Colote. "
+            "Valutando le integrazioni alternative plausibili rispetto a πλημμελῶν, πλημμυρῶν è meno persuasivo nel contesto filosofico. "
+            "In conclusione, la motivazione principale che rende prioritaria la scelta è la convergenza decisiva di vincolo spaziale, morfo-sintassi e paralleli."
         ),
         candidates=[
             GreekCandidate(
@@ -703,7 +728,9 @@ def test_compiled_program_adapts_demos_for_no_rag_and_formats_wire_prompt(tmp_pa
     )
     loaded_demo = infiller_no_rag.generate_infill.demos[0]
     assert loaded_demo["retrieved_passages"] == []
-    assert "Attestazioni e luoghi paralleli:" not in loaded_demo["philological_reasoning"]
+    assert "luoghi paralleli" not in loaded_demo["philological_reasoning"].lower()
+    assert "passi paralleli" not in loaded_demo["philological_reasoning"].lower()
+    assert "Spazio:" not in loaded_demo["philological_reasoning"]
 
     # Verifica prompt wire-level formattato tramite ChatAdapter (system + demo + user)
     msgs = ChatAdapter().format(
@@ -718,9 +745,8 @@ def test_compiled_program_adapts_demos_for_no_rag_and_formats_wire_prompt(tmp_pa
         },
     )
     assert msgs[0]["role"] == "system"
-    assert "Spazio:" in msgs[0]["content"]
-    assert "Alternative plausibili:" in msgs[0]["content"]
-    assert "Motivazione principale:" in msgs[0]["content"]
+    assert "discorso filologico continuo" in msgs[0]["content"]
+    assert "SENZA etichette chiave-valore" in msgs[0]["content"]
     assert "VIETATO usare formule generiche" in msgs[0]["content"]
     full_prompt = "\n".join(str(m["content"]) for m in msgs)
     assert "sin. inf. vert." not in full_prompt

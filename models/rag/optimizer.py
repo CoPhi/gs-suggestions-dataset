@@ -863,51 +863,61 @@ def synthesize_clean_gold_reasoning(
     include_attestations: bool = True,
 ) -> str:
     """
-    Sintetizza una Macro Chain-of-Thought strutturata su tutte le 7 categorie filologiche
-    osservabili di `rag-test-dataset.csv` (escludendo codici di tracce diplomatiche).
+    Sintetizza una Macro Chain-of-Thought in prosa filologica continua e coesa (senza
+    etichette chiave-valore) che copre tutte le 7 categorie osservabili di
+    `rag-test-dataset.csv` escludendo codici diplomatici di tracce d'inchiostro.
     Con `include_attestations=False` omette i luoghi paralleli per mantenere puro il No-RAG.
     """
-    clauses: list[str] = []
+    sentences: list[str] = []
 
-    # 1. Spazio in lacuna
+    # 1-2. Spazio in lacuna + fenomeni paleografico-testuali osservabili (zero codici d'inchiostro)
     if case.space_note:
-        clauses.append(f"Spazio: {case.space_note.strip().rstrip('.')}.")
+        space_part = case.space_note.strip().rstrip(".")
     elif case.gap_length_dots:
-        clauses.append(f"Spazio: lacuna stimata di {case.gap_length_dots} lettere.")
+        space_part = f"la lacuna misura circa {case.gap_length_dots} lettere"
     else:
-        clauses.append("Spazio: integrazione commisurata all'ampiezza stimata della lacuna.")
+        space_part = "l'integrazione deve commisurarsi all'ampiezza stimata della lacuna"
 
-    # 2. Fenomeni paleografico-testuali osservabili (sempre presente, zero codici d'inchiostro)
     obs_paleo = _build_observable_paleography_note(case)
-    if obs_paleo:
-        clauses.append(f"Vincoli testuali: {obs_paleo}.")
-    else:
-        clauses.append("Vincoli testuali: coerenza ortografica in scriptio continua coi confini di parola.")
+    paleo_part = (
+        obs_paleo.rstrip(".")
+        if obs_paleo
+        else "coerenza ortografica in scriptio continua coi confini di parola"
+    )
+    sentences.append(
+        f"Sul piano spaziale, {space_part}; quanto ai vincoli testuali osservabili, {paleo_part}."
+    )
 
     # 3. Grammatica e sintassi
     if case.gold_reasoning:
-        clauses.append(f"Grammatica e sintassi: {case.gold_reasoning.strip().rstrip('.')}.")
+        sentences.append(
+            f"Dal punto di vista grammaticale e sintattico, {case.gold_reasoning.strip().rstrip('.')}."
+        )
     else:
-        clauses.append(
-            "Grammatica e sintassi: flessione morfologica e reggenze sintattiche coerenti con i costituenti adiacenti."
+        sentences.append(
+            "Dal punto di vista grammaticale e sintattico, la flessione morfologica e le reggenze devono concordare con i costituenti adiacenti."
         )
 
     # 4. Attestazione e luoghi paralleli (solo in modalità RAG / quando abilitato)
     if include_attestations:
         if case.gold_parallels:
-            clauses.append(f"Attestazioni e luoghi paralleli: {case.gold_parallels.strip().rstrip('.')}.")
+            sentences.append(
+                f"Sul fronte delle attestazioni e dei luoghi paralleli, {case.gold_parallels.strip().rstrip('.')}."
+            )
         else:
-            clauses.append(
-                "Attestazioni e luoghi paralleli: verifica della iunctura e dell'usus lessicale nei passi paralleli recuperati."
+            sentences.append(
+                "Sul fronte delle attestazioni e dei luoghi paralleli, la iunctura e l'usus lessicale trovano verifica nei passi paralleli recuperati."
             )
 
     # 5. Confronto con il contesto micro e macro della fonte (incluse scelte lessicali)
     if case.macro_context_note:
-        clauses.append(f"Contesto: {case.macro_context_note.strip().rstrip('.')}.")
+        sentences.append(
+            f"Nel contesto micro- e macro-testuale, {case.macro_context_note.strip().rstrip('.')}."
+        )
     else:
         cats_label = ", ".join(case.text_categories) if case.text_categories else "prosa argomentativa"
-        clauses.append(
-            f"Contesto: coerenza semantico-lessicale con il micro-contesto del brano e il registro macro-testuale ({cats_label})."
+        sentences.append(
+            f"Nel contesto micro- e macro-testuale, l'integrazione mantiene coerenza semantico-lessicale col brano e col registro ({cats_label})."
         )
 
     # 6. Integrazioni plausibili alternative
@@ -938,26 +948,28 @@ def synthesize_clean_gold_reasoning(
             else:
                 formatted_alts.append(a)
         alts_disp = ", ".join(formatted_alts) if formatted_alts else ", ".join(case.alternatives[:3])
-        clauses.append(
-            f"Alternative plausibili: rispetto a '{primary_disp}', le forme concorrenti ({alts_disp}) "
-            "rispettano lo spazio ma risultano secondarie per reggenza sintattica o senso contestuale."
+        sentences.append(
+            f"Valutando le integrazioni alternative plausibili rispetto a '{primary_disp}', "
+            f"le forme concorrenti ({alts_disp}) rispettano lo spazio ma risultano secondarie per reggenza sintattica o senso contestuale."
         )
     else:
-        clauses.append(
-            f"Alternative plausibili: eventuali concorrenti compatibili con lo spazio non soddisfano con pari precisione i vincoli grammaticali e lessicali di '{primary_disp}'."
+        sentences.append(
+            f"Valutando eventuali alternative plausibili compatibili con lo spazio, le forme concorrenti non soddisfano con pari precisione i vincoli grammaticali e lessicali di '{primary_disp}'."
         )
 
     # 7. Motivazione principale della scelta
     tags = _normalize_motivation_tag_list(case.motivation_tags)
     if tags:
         labels = [DATASET_REASONING_AXES[t]["label"].lower() for t in tags if t in DATASET_REASONING_AXES]
-        clauses.append(f"Motivazione principale: convergenza decisiva di {', '.join(labels)}.")
+        sentences.append(
+            f"In conclusione, la motivazione principale che rende prioritaria questa scelta è la convergenza decisiva di {', '.join(labels)}."
+        )
     else:
-        clauses.append(
-            "Motivazione principale: convergenza tra vincolo spaziale, analisi morfo-sintattica e coerenza lessicale del passo."
+        sentences.append(
+            "In conclusione, la motivazione principale che rende prioritaria questa scelta è la convergenza decisiva tra vincolo spaziale, analisi morfo-sintattica e coerenza lessicale del passo."
         )
 
-    return " ".join(clauses)
+    return " ".join(sentences)
 
 
 def rag_test_cases_to_dspy_examples(
@@ -1482,8 +1494,9 @@ class GuidedReasoningTeacher(GreekRAGInfiller):
             cues_parts.append(f"Contesto dell'opera: {guidance['macro_context_note'][:180]}")
 
         lines = [
-            "GUIDA DI RAGIONAMENTO PER QUESTO ESEMPIO DI TRAINING (distilla una Macro CoT strutturata su "
-            "TUTTI i 7 assi seguenti e una Micro CoT specifica per ciascun candidato, giustificandole solo "
+            "GUIDA DI RAGIONAMENTO PER QUESTO ESEMPIO DI TRAINING (scrivi la Macro CoT `philological_reasoning` "
+            "come un unico discorso filologico continuo e fluido in prosa, SENZA etichette chiave-valore né elenchi puntati, "
+            "integrando organicamente TUTTI i 7 assi seguenti e una Micro CoT specifica per ciascun candidato, giustificandole solo "
             "con evidenze osservabili nel frammento, nei vincoli di lacuna e nei passi paralleli, senza citare "
             "note esterne né codici diplomatici di tracce; VIETA frasi fatte generiche nei `rationale`):",
             *axis_lines,

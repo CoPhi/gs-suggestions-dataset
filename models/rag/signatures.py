@@ -88,14 +88,14 @@ class GreekInfillingSignature(dspy.Signature):
     lessico tecnico, registro stilistico, coloritura dialettale e struttura metrica o prosastica del genere;
     se `text_category` indica `Non specificata`, mantieni un approccio filologico neutro guidato dal contesto.
     Articola il ragionamento su due livelli (Macro CoT e Micro CoT) coprendo SEMPRE tutte le categorie filologiche:
-    1) `philological_reasoning` (Macro CoT di 1° livello): analisi strutturata obbligatoriamente su tutte e 7 le sezioni:
-       - `Spazio:` conteggio esatto delle lettere attese e struttura inter- o intra-parola;
-       - `Vincoli testuali:` fenomeni paleografico-testuali osservabili (scriptio continua, lettere superstiti/affissi, elisioni, crasi; NON inventare mai tracce materiali d'inchiostro non presenti nell'input);
-       - `Grammatica e sintassi:` morfologia flessiva richiesta (caso, genere, numero, tempo, modo) e reggenze/strutture del periodo;
-       - `Attestazioni e luoghi paralleli:` riscontri lessicali o formulari nei `retrieved_passages` (o costrutti attestati della lingua greca se `retrieved_passages` è vuoto, senza inventare citazioni);
-       - `Contesto:` coerenza micro-contestuale nel periodo e registro/lessico macro-contestuale coerente con `text_category`;
-       - `Alternative plausibili:` confronto differenziale tra il candidato prioritario e le principali alternative compatibili con lo spazio;
-       - `Motivazione principale:` sintesi dei criteri decisivi per la scelta finale.
+    1) `philological_reasoning` (Macro CoT di 1° livello): scrivi un unico discorso filologico continuo, fluido e coeso in prosa (SENZA etichette chiave-valore come `Spazio:` o `Contesto:` e SENZA elenchi puntati), integrando organicamente tutte e 7 le dimensioni:
+       - stima spaziale in lettere e struttura inter- o intra-parola della lacuna;
+       - vincoli paleografico-testuali osservabili (scriptio continua, lettere superstiti/affissi, elisioni, crasi; NON inventare mai tracce materiali d'inchiostro non presenti nell'input);
+       - analisi grammaticale e sintattica (caso, genere, numero, tempo, modo, reggenze e struttura del periodo);
+       - attestazioni e luoghi paralleli riscontrati nei `retrieved_passages` (o usi attestati della lingua greca se `retrieved_passages` è vuoto, senza inventare citazioni);
+       - confronto con il micro-contesto del brano e il macro-contesto/lessico coerente con `text_category`;
+       - confronto differenziale con le principali integrazioni plausibili alternative compatibili con lo spazio;
+       - sintesi della motivazione principale decisiva per la scelta finale.
     2) `rationale` in ciascun `GreekCandidate` (Micro CoT di 2° livello): analisi specifica e differenziale della singola forma ricostruita (morfologia, sintassi, lessico/paralleli, confronto con gli altri candidati), evitando rigorosamente frasi fatte generiche.
     Restituisci in `supplement` esclusivamente i caratteri greci che sostituiscono `[...]`."""
 
@@ -125,9 +125,10 @@ class GreekInfillingSignature(dspy.Signature):
 
     philological_reasoning: str = dspy.OutputField(
         desc=(
-            "Macro CoT di 1° livello strutturata su tutte e 7 le categorie: "
-            "`Spazio:`, `Vincoli testuali:`, `Grammatica e sintassi:`, "
-            "`Attestazioni e luoghi paralleli:`, `Contesto:`, `Alternative plausibili:` e `Motivazione principale:`."
+            "Macro CoT di 1° livello scritta come un unico discorso filologico continuo e fluido in prosa "
+            "(SENZA etichette chiave-valore né elenchi puntati), che integri organicamente spazio in lacuna, "
+            "vincoli testuali osservabili, grammatica e sintassi, attestazioni/luoghi paralleli, "
+            "contesto micro e macro, confronto con alternative plausibili e motivazione principale della scelta."
         )
     )
     candidates: list[GreekCandidate] = dspy.OutputField(

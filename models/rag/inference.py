@@ -166,9 +166,20 @@ def _load_compiled_program_state_cached(ckpt_path: Path) -> dict[str, Any]:
 def _adapt_compiled_demos_for_no_rag(infiller: GreekRAGInfiller) -> None:
     """
     Quando un programma DSPy compilato viene usato in modalità No-RAG (`top_k_passages=0`),
-    svuota `retrieved_passages` nei `demos` caricati e rimuove eventuali clausole sui passi
+    svuota `retrieved_passages` nei `demos` caricati e rimuove eventuali frasi sui passi
     paralleli dalla CoT di esempio per mantenere puramente parametrico il confronto No-RAG.
     """
+    # Supporta sia le vecchie etichette chiave-valore sia la forma discorsiva continua
+    _parallel_sentence_re = re.compile(
+        r"attestazioni(?:\s+e\s+luoghi\s+paralleli)?\s*:|"
+        r"sul fronte delle attestazioni|"
+        r"luoghi paralleli|"
+        r"passi paralleli|"
+        r"loci paralleli|"
+        r"loci similes|"
+        r"retrieved_passages",
+        flags=re.IGNORECASE,
+    )
     for predictor in infiller.predictors():
         demos = getattr(predictor, "demos", None)
         if not demos:
@@ -180,12 +191,9 @@ def _adapt_compiled_demos_for_no_rag(infiller: GreekRAGInfiller) -> None:
                 demo_dict["retrieved_passages"] = []
             reasoning = demo_dict.get("philological_reasoning")
             if isinstance(reasoning, str) and reasoning:
-                cleaned_cot = re.sub(
-                    r"\s*Attestazioni(?:\s+e\s+luoghi\s+paralleli)?\s*:[^.]*\.(?:\s|$)",
-                    " ",
-                    reasoning,
-                    flags=re.IGNORECASE,
-                )
+                sentences = re.split(r"(?<=[.!?])\s+", reasoning.strip())
+                kept_sentences = [s for s in sentences if s and not _parallel_sentence_re.search(s)]
+                cleaned_cot = " ".join(kept_sentences) if kept_sentences else reasoning
                 demo_dict["philological_reasoning"] = re.sub(r"\s+", " ", cleaned_cot).strip()
             adapted_demos.append(demo_dict)
         predictor.demos = adapted_demos
