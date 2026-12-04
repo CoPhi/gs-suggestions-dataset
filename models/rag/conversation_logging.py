@@ -44,6 +44,7 @@ from dspy.utils.callback import BaseCallback
 from dspy.utils.usage_tracker import UsageTracker
 
 DEFAULT_CONVERSATION_LOG_FILE = Path("logs/dspy_conversations.jsonl")
+FALLBACK_CONVERSATION_LOG_FILE = Path("eval/results/logs/dspy_conversations.jsonl")
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024  # 20 MiB per file prima della rotazione
 DEFAULT_BACKUP_COUNT = 5
 
@@ -81,6 +82,7 @@ _writer_lock = threading.Lock()
 _cached_handler_path: Path | None = None
 _cached_handler: RotatingFileHandler | None = None
 _warned_write_error = False
+_warned_fallback_path = False
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -97,8 +99,17 @@ def is_conversation_logging_enabled() -> bool:
 
 def resolve_conversation_log_file() -> Path:
     """Restituisce il percorso del file JSONL configurato tramite ``RAG_CONVERSATION_LOG_FILE``."""
-    raw = os.getenv("RAG_CONVERSATION_LOG_FILE") or str(DEFAULT_CONVERSATION_LOG_FILE)
-    return Path(raw).expanduser()
+    raw = (os.getenv("RAG_CONVERSATION_LOG_FILE") or "").strip()
+    if raw:
+        p = Path(raw).expanduser()
+        if p.exists() or not FALLBACK_CONVERSATION_LOG_FILE.exists():
+            return p
+        return FALLBACK_CONVERSATION_LOG_FILE
+    if DEFAULT_CONVERSATION_LOG_FILE.exists():
+        return DEFAULT_CONVERSATION_LOG_FILE
+    if FALLBACK_CONVERSATION_LOG_FILE.exists():
+        return FALLBACK_CONVERSATION_LOG_FILE
+    return DEFAULT_CONVERSATION_LOG_FILE
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -187,10 +198,11 @@ def _serialize_lm_outputs(outputs: Any) -> list[Any]:
 
 
 def _get_or_create_handler(log_path: Path) -> RotatingFileHandler:
-    """Restituisce un ``RotatingFileHandler`` thread-safe ricreandolo se il percorso cambia."""
-    global _cached_handler_path, _cached_handler
+    """Restituisce un ``RotatingFileHandler`` thread-safe ricreandolo se il percorso cambia, con fallback scrivibile."""
+    global _cached_handler_path, _cached_handler, _warned_fallback_path
     resolved = log_path.resolve()
-    if _cached_handler is not None and _cached_handler_path == resolved:
+    fallback_resolved = FALLBACK_CONVERSATION_LOG_FILE.resolve()
+    if _cached_handler is not None and _cached_handler_path in (resolved, fallback_resolved):
         return _cached_handler
 
     if _cached_handler is not None:
@@ -201,22 +213,44 @@ def _get_or_create_handler(log_path: Path) -> RotatingFileHandler:
         _cached_handler = None
         _cached_handler_path = None
 
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    handler = RotatingFileHandler(
-        resolved,
-        maxBytes=DEFAULT_MAX_BYTES,
-        backupCount=DEFAULT_BACKUP_COUNT,
-        encoding="utf-8",
-    )
-    _cached_handler = handler
-    _cached_handler_path = resolved
-    return handler
+    candidates = [resolved]
+    if resolved != fallback_resolved:
+        candidates.append(fallback_resolved)
+
+    last_exc: Exception | None = None
+    for idx, cand in enumerate(candidates):
+        try:
+            cand.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(
+                cand,
+                maxBytes=DEFAULT_MAX_BYTES,
+                backupCount=DEFAULT_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            _cached_handler = handler
+            _cached_handler_path = cand
+            if idx > 0 and not _warned_fallback_path:
+                _warned_fallback_path = True
+                print(
+                    f"[gs.dspy] Directory '{resolved}' non scrivibile; "
+                    f"uso il fallback '{cand}'.",
+                    file=sys.stderr,
+                )
+            return handler
+        except (PermissionError, OSError) as exc:
+            last_exc = exc
+            continue
+    assert last_exc is not None
+    raise last_exc
 
 
 def _write_jsonl_record(record: dict[str, Any], log_path: Path | None = None) -> None:
     """Scrive una singola riga JSONL in modo thread-safe senza mai propagare eccezioni all'inferenza."""
     global _warned_write_error
-    target_path = log_path or resolve_conversation_log_file()
+    raw_env = (os.getenv("RAG_CONVERSATION_LOG_FILE") or "").strip()
+    target_path = log_path or (
+        Path(raw_env).expanduser() if raw_env else DEFAULT_CONVERSATION_LOG_FILE
+    )
     line = json.dumps(record, ensure_ascii=False, default=str)
     with _writer_lock:
         try:
@@ -245,7 +279,7 @@ def _write_jsonl_record(record: dict[str, Any], log_path: Path | None = None) ->
 
 def reset_conversation_logging_for_tests() -> None:
     """Chiude e azzera gli handler file in cache (usato esclusivamente nei test)."""
-    global _cached_handler_path, _cached_handler, _warned_write_error
+    global _cached_handler_path, _cached_handler, _warned_write_error, _warned_fallback_path
     with _writer_lock:
         if _cached_handler is not None:
             try:
@@ -255,6 +289,7 @@ def reset_conversation_logging_for_tests() -> None:
         _cached_handler = None
         _cached_handler_path = None
         _warned_write_error = False
+        _warned_fallback_path = False
 
 
 class _TraceUsageTracker(UsageTracker):

@@ -478,12 +478,21 @@ class SuggestionsService:
                 display_type = "BERT + RAG"
             else:
                 display_type = m_type
+            first_pred = preds[0] if preds else {}
+            eff_model = first_pred.get("effective_model") or ckpt
+            eff_backend = first_pred.get("effective_backend") or (
+                model_doc.get("BACKEND") if m_type == ModelType.RAG.value else m_type.lower()
+            )
+            fb_triggered = first_pred.get("fallback_triggered")
             return {
                 "model_id": mid,
                 "model_label": label,
                 "model_type": display_type,
                 "checkpoint": ckpt,
                 "use_rag": effective_rag,
+                "effective_model": eff_model,
+                "effective_backend": eff_backend,
+                "fallback_triggered": bool(fb_triggered) if fb_triggered is not None else False,
                 "predictions": preds,
                 "error": err_msg,
             }
@@ -782,7 +791,7 @@ class SuggestionsService:
             cand_rationale = candidate_rationales.get(p[0]) or candidate_rationales.get(token_lower)
             if cand_rationale:
                 item["candidate_reasoning"] = str(cand_rationale)
-            # Allega CoT di 1° livello e loci similes (primari + completi) solo al primo candidato per non duplicare il payload JSON
+            # Allega CoT di 1° livello, loci similes e metadati di audit solo al primo candidato per non duplicare il payload JSON
             if idx == 0 and details:
                 reasoning = details.get("philological_reasoning")
                 passages = details.get("retrieved_passages")
@@ -793,6 +802,14 @@ class SuggestionsService:
                     item["retrieved_passages"] = list(passages)
                 if all_passages:
                     item["all_retrieved_passages"] = list(all_passages)
+                if details.get("effective_model"):
+                    item["effective_model"] = details["effective_model"]
+                if details.get("effective_backend"):
+                    item["effective_backend"] = details["effective_backend"]
+                if details.get("fallback_triggered") is not None:
+                    item["fallback_triggered"] = bool(details["fallback_triggered"])
+                if details.get("trace_id"):
+                    item["trace_id"] = details["trace_id"]
             results.append(item)
         return results
 

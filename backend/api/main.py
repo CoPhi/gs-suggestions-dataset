@@ -8,6 +8,7 @@ import dspy
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from backend.api.routes import logs
 from backend.api.routes import predictions
 from backend.api.routes import models
 from backend.api.exceptions import (
@@ -118,6 +119,7 @@ app.add_middleware(
 
 app.include_router(models.router, include_in_schema=True)
 app.include_router(predictions.router, include_in_schema=True)
+app.include_router(logs.router, include_in_schema=True)
 
 
 @app.exception_handler(ModelNotFoundError)

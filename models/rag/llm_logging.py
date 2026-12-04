@@ -23,17 +23,23 @@ vengono mai scritte nei log.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
 import threading
-from datetime import datetime
+from collections import OrderedDict
+from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
 LOGGER_NAME = "gs.llm"
 DEFAULT_LOG_FILE = Path("logs/llm_calls.log")
+DEFAULT_WIRE_LOG_FILE = Path("logs/llm_wire_calls.jsonl")
+FALLBACK_WIRE_LOG_FILE = Path("eval/results/logs/llm_wire_calls.jsonl")
+DEFAULT_WIRE_MAX_BYTES = 20 * 1024 * 1024  # 20 MiB prima della rotazione
+DEFAULT_WIRE_BACKUP_COUNT = 5
 
 # Header di risposta potenzialmente interessanti per diagnosticare una chiamata
 # remota (rate limit, routing del provider, richiesta correlata). In modalità
@@ -71,6 +77,39 @@ _HF_TRANSFORMATION_LOGGER_NAME = "litellm.llms.huggingface.chat.transformation"
 _configured = False
 _callback_installed = False
 _configure_lock = threading.Lock()
+
+_WIRE_SENSITIVE_EXACT = frozenset(
+    {
+        "token",
+        "api_key",
+        "apikey",
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "password",
+        "passwd",
+        "secret",
+        "x-api-key",
+    }
+)
+_WIRE_SENSITIVE_SUBSTRINGS = (
+    "api_key",
+    "apikey",
+    "authorization",
+    "secret",
+    "cookie",
+    "password",
+)
+_WIRE_SENSITIVE_SUFFIXES = ("_token", "-token", "_apikey", "-apikey")
+
+_wire_lock = threading.Lock()
+_wire_handler: RotatingFileHandler | None = None
+_wire_handler_path: Path | None = None
+_wire_warned_fallback = False
+_wire_warned_error = False
+_pending_pre_calls: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_pending_pre_calls_lock = threading.Lock()
 
 
 class _IgnoreHfMaxRetriesFilter(logging.Filter):
@@ -121,6 +160,169 @@ def _resolve_destination() -> str:
 def _resolve_header_mode() -> str:
     mode = (os.getenv("RAG_LLM_LOG_HEADERS") or "safe").strip().lower()
     return mode if mode in ("safe", "all", "none") else "safe"
+
+
+def is_wire_logging_enabled() -> bool:
+    """Restituisce True se il logging JSONL wire-level delle chiamate LLM è abilitato."""
+    if _resolve_destination() == "off":
+        return False
+    return _env_bool("RAG_LLM_WIRE_LOG_ENABLED", default=True)
+
+
+def resolve_wire_log_file() -> Path:
+    """Restituisce il percorso del file JSONL wire-level da leggere o configurare."""
+    explicit = (os.getenv("RAG_LLM_WIRE_LOG_FILE") or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.exists() or not FALLBACK_WIRE_LOG_FILE.exists():
+            return p
+        return FALLBACK_WIRE_LOG_FILE
+    if DEFAULT_WIRE_LOG_FILE.exists():
+        return DEFAULT_WIRE_LOG_FILE
+    if FALLBACK_WIRE_LOG_FILE.exists():
+        return FALLBACK_WIRE_LOG_FILE
+    return DEFAULT_WIRE_LOG_FILE
+
+
+def _is_wire_sensitive_key(key: str) -> bool:
+    low = key.lower().strip()
+    if low in _WIRE_SENSITIVE_EXACT or low.endswith(_WIRE_SENSITIVE_SUFFIXES):
+        return True
+    return any(frag in low for frag in _WIRE_SENSITIVE_SUBSTRINGS)
+
+
+def _sanitize_wire_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if hasattr(value, "model_dump") and callable(value.model_dump):
+        try:
+            return _sanitize_wire_value(value.model_dump())
+        except Exception:
+            pass
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = str(k)
+            if _is_wire_sensitive_key(ks):
+                continue
+            out[ks] = _sanitize_wire_value(v)
+        return out
+    if isinstance(value, (list, tuple, set)):
+        return [_sanitize_wire_value(item) for item in value]
+    return str(value)
+
+
+def _extract_raw_response_text(response_obj: Any) -> tuple[str | None, str | None]:
+    """Estrae `(content, reasoning_content)` dalla risposta grezza di LiteLLM/provider."""
+    if response_obj is None:
+        return None, None
+    choices = getattr(response_obj, "choices", None)
+    if choices is None and isinstance(response_obj, dict):
+        choices = response_obj.get("choices")
+    if not choices:
+        return None, None
+    first = choices[0]
+    msg = getattr(first, "message", None) if not isinstance(first, dict) else first.get("message")
+    if msg is None:
+        text = getattr(first, "text", None) if not isinstance(first, dict) else first.get("text")
+        return (str(text) if text is not None else None), None
+    content = getattr(msg, "content", None) if not isinstance(msg, dict) else msg.get("content")
+    reasoning = (
+        getattr(msg, "reasoning_content", None)
+        if not isinstance(msg, dict)
+        else msg.get("reasoning_content")
+    )
+    return (
+        str(content) if content is not None else None,
+        str(reasoning) if reasoning is not None else None,
+    )
+
+
+def _get_or_create_wire_handler(explicit_path: Path | None = None) -> RotatingFileHandler | None:
+    """Restituisce un RotatingFileHandler scrivibile con fallback automatico su `eval/results/logs/`."""
+    global _wire_handler, _wire_handler_path, _wire_warned_fallback, _wire_warned_error
+    raw_target = explicit_path or Path(
+        (os.getenv("RAG_LLM_WIRE_LOG_FILE") or "").strip() or DEFAULT_WIRE_LOG_FILE
+    ).expanduser()
+
+    if _wire_handler is not None and _wire_handler_path in (
+        raw_target.resolve(),
+        FALLBACK_WIRE_LOG_FILE.resolve(),
+    ):
+        return _wire_handler
+
+    candidates = [raw_target]
+    if raw_target.resolve() != FALLBACK_WIRE_LOG_FILE.resolve():
+        candidates.append(FALLBACK_WIRE_LOG_FILE)
+
+    for idx, cand in enumerate(candidates):
+        try:
+            resolved = cand.resolve()
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(
+                resolved,
+                maxBytes=DEFAULT_WIRE_MAX_BYTES,
+                backupCount=DEFAULT_WIRE_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            if _wire_handler is not None:
+                try:
+                    _wire_handler.close()
+                except Exception:
+                    pass
+            _wire_handler = handler
+            _wire_handler_path = resolved
+            if idx > 0 and not _wire_warned_fallback:
+                _wire_warned_fallback = True
+                print(
+                    f"[gs.llm] Directory log '{raw_target}' non scrivibile; "
+                    f"uso il fallback '{resolved}'.",
+                    file=sys.stderr,
+                )
+            return handler
+        except (PermissionError, OSError):
+            continue
+        except Exception as exc:
+            if not _wire_warned_error:
+                _wire_warned_error = True
+                print(f"[gs.llm] Errore apertura wire log '{cand}': {exc}", file=sys.stderr)
+            return None
+
+    if not _wire_warned_error:
+        _wire_warned_error = True
+        print(
+            f"[gs.llm] Impossibile scrivere il wire log JSONL né in '{raw_target}' "
+            f"né in '{FALLBACK_WIRE_LOG_FILE}'.",
+            file=sys.stderr,
+        )
+    return None
+
+
+def _write_wire_jsonl_record(record: dict[str, Any], log_path: Path | None = None) -> None:
+    """Scrive una riga JSONL wire-level in modo thread-safe senza propagare eccezioni."""
+    if not is_wire_logging_enabled():
+        return
+    line = json.dumps(_sanitize_wire_value(record), ensure_ascii=False, default=str)
+    with _wire_lock:
+        handler = _get_or_create_wire_handler(log_path)
+        if handler is None:
+            return
+        try:
+            log_rec = logging.LogRecord(
+                name="gs.llm.wire",
+                level=logging.INFO,
+                pathname=__file__,
+                lineno=0,
+                msg=line,
+                args=(),
+                exc_info=None,
+            )
+            handler.emit(log_rec)
+            handler.flush()
+        except Exception:
+            pass
 
 
 def _remove_our_handlers(logger: logging.Logger) -> None:
@@ -358,12 +560,19 @@ class HuggingFaceCallLogger:
     def log_pre_api_call(self, model: Any, messages: Any, kwargs: dict[str, Any]) -> None:
         try:
             params = kwargs.get("litellm_params") or {}
+            req_model = str(model or kwargs.get("model") or "")
+            provider = str(params.get("custom_llm_provider") or _infer_provider(req_model))
+            endpoint = _endpoint(req_model, params.get("api_base"))
+            request_id = (
+                kwargs.get("litellm_call_id")
+                or params.get("litellm_call_id")
+                or kwargs.get("id")
+            )
             fields: list[str] = [
-                f"model={_truncate(model or kwargs.get('model'), 120)}",
-                f"provider={_truncate(params.get('custom_llm_provider') or _infer_provider(str(model or '')), 80)}",
-                f"endpoint={_truncate(_endpoint(str(model or ''), params.get('api_base')), 160)}",
+                f"model={_truncate(req_model, 120)}",
+                f"provider={_truncate(provider, 80)}",
+                f"endpoint={_truncate(endpoint, 160)}",
             ]
-            request_id = kwargs.get("litellm_call_id") or params.get("litellm_call_id") or kwargs.get("id")
             if request_id:
                 fields.append(f"request_id={request_id}")
             if params.get("timeout") is not None:
@@ -381,6 +590,27 @@ class HuggingFaceCallLogger:
                 if preview:
                     fields.append(f'prompt_preview="{preview}"')
             self.logger.info("HF/LLM request start | %s", " | ".join(fields))
+
+            if request_id and not self.logger.disabled and is_wire_logging_enabled():
+                req_params = {
+                    k: kwargs.get(k)
+                    for k in ("temperature", "max_tokens", "reasoning_effort", "top_p", "num_retries")
+                    if kwargs.get(k) is not None
+                }
+                if params.get("timeout") is not None:
+                    req_params["timeout"] = params.get("timeout")
+                if kwargs.get("stream") or params.get("stream"):
+                    req_params["stream"] = True
+                with _pending_pre_calls_lock:
+                    _pending_pre_calls[str(request_id)] = {
+                        "requested_model": req_model,
+                        "provider": provider,
+                        "endpoint": endpoint,
+                        "wire_messages": _sanitize_wire_value(messages) if messages is not None else None,
+                        "request_params": _sanitize_wire_value(req_params),
+                    }
+                    if len(_pending_pre_calls) > 512:
+                        _pending_pre_calls.popitem(last=False)
         except Exception:
             # Il logging non deve mai interrompere l'inferenza.
             pass
@@ -396,11 +626,9 @@ class HuggingFaceCallLogger:
             params = kwargs.get("litellm_params") or {}
             hidden = getattr(response_obj, "_hidden_params", None) or {}
             elapsed = _elapsed_seconds(start_time, end_time)
-            request_id = (
-                getattr(response_obj, "id", None)
-                or kwargs.get("litellm_call_id")
-                or params.get("litellm_call_id")
-            )
+            call_id = kwargs.get("litellm_call_id") or params.get("litellm_call_id")
+            provider_req_id = getattr(response_obj, "id", None)
+            request_id = provider_req_id or call_id
             fields: list[str] = ["status=200"]
             if elapsed is not None:
                 fields.append(f"elapsed={elapsed:.3f}s")
@@ -429,6 +657,55 @@ class HuggingFaceCallLogger:
             if headers:
                 fields.append(f"headers={headers}")
             self.logger.info("HF/LLM request success | %s", " | ".join(fields))
+
+            if not self.logger.disabled and is_wire_logging_enabled():
+                pre = None
+                if call_id:
+                    with _pending_pre_calls_lock:
+                        pre = _pending_pre_calls.pop(str(call_id), None)
+                wire_messages = (
+                    (pre or {}).get("wire_messages")
+                    if (pre and pre.get("wire_messages") is not None)
+                    else _sanitize_wire_value(kwargs.get("messages"))
+                )
+                msg_list = wire_messages if isinstance(wire_messages, list) else []
+                prompt_chars = sum(
+                    len(str(m.get("content", ""))) if isinstance(m, dict) else len(str(m))
+                    for m in msg_list
+                )
+                req_model = (pre or {}).get("requested_model") or str(kwargs.get("model") or model or "")
+                provider = (pre or {}).get("provider") or str(
+                    params.get("custom_llm_provider") or _infer_provider(req_model)
+                )
+                endpoint = (pre or {}).get("endpoint") or _endpoint(req_model, params.get("api_base"))
+                raw_text, reasoning_text = _extract_raw_response_text(response_obj)
+                _write_wire_jsonl_record(
+                    {
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "event": "success",
+                        "request_id": str(call_id or request_id or ""),
+                        "provider_request_id": str(provider_req_id) if provider_req_id else None,
+                        "requested_model": req_model,
+                        "response_model": str(model) if model else req_model,
+                        "provider": provider,
+                        "endpoint": endpoint,
+                        "status_code": 200,
+                        "elapsed_ms": round(elapsed * 1000.0, 2) if elapsed is not None else None,
+                        "finish_reason": finish_reason,
+                        "usage": usage,
+                        "cost_usd": float(cost) if cost is not None else None,
+                        "cache_hit": bool(kwargs.get("cache_hit", False)),
+                        "request_params": (pre or {}).get("request_params") or {},
+                        "response_headers": headers,
+                        "wire_messages": wire_messages,
+                        "wire_message_count": len(msg_list),
+                        "wire_prompt_chars": prompt_chars,
+                        "raw_response_text": raw_text,
+                        "reasoning_content": reasoning_text,
+                        "error_type": None,
+                        "error": None,
+                    }
+                )
         except Exception:
             pass
 
@@ -456,9 +733,8 @@ class HuggingFaceCallLogger:
             fields.append(f"error_type={type(exc).__name__}")
             error_message = getattr(exc, "message", None) or exc
             fields.append(f'error="{_truncate(error_message)}"')
-            request_id = kwargs.get("litellm_call_id") or (kwargs.get("litellm_params") or {}).get(
-                "litellm_call_id"
-            )
+            params = kwargs.get("litellm_params") or {}
+            request_id = kwargs.get("litellm_call_id") or params.get("litellm_call_id")
             if request_id:
                 fields.append(f"request_id={request_id}")
             headers = _safe_headers(
@@ -469,6 +745,54 @@ class HuggingFaceCallLogger:
             if headers:
                 fields.append(f"headers={headers}")
             self.logger.warning("HF/LLM request failure | %s", " | ".join(fields))
+
+            if not self.logger.disabled and is_wire_logging_enabled():
+                pre = None
+                if request_id:
+                    with _pending_pre_calls_lock:
+                        pre = _pending_pre_calls.pop(str(request_id), None)
+                wire_messages = (
+                    (pre or {}).get("wire_messages")
+                    if (pre and pre.get("wire_messages") is not None)
+                    else _sanitize_wire_value(kwargs.get("messages"))
+                )
+                msg_list = wire_messages if isinstance(wire_messages, list) else []
+                prompt_chars = sum(
+                    len(str(m.get("content", ""))) if isinstance(m, dict) else len(str(m))
+                    for m in msg_list
+                )
+                req_model = (pre or {}).get("requested_model") or str(kwargs.get("model") or "")
+                provider = (pre or {}).get("provider") or str(
+                    params.get("custom_llm_provider") or _infer_provider(req_model)
+                )
+                endpoint = (pre or {}).get("endpoint") or _endpoint(req_model, params.get("api_base"))
+                _write_wire_jsonl_record(
+                    {
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "event": "failure",
+                        "request_id": str(request_id or ""),
+                        "provider_request_id": None,
+                        "requested_model": req_model,
+                        "response_model": None,
+                        "provider": provider,
+                        "endpoint": endpoint,
+                        "status_code": status_code,
+                        "elapsed_ms": round(elapsed * 1000.0, 2) if elapsed is not None else None,
+                        "finish_reason": None,
+                        "usage": {},
+                        "cost_usd": None,
+                        "cache_hit": False,
+                        "request_params": (pre or {}).get("request_params") or {},
+                        "response_headers": headers,
+                        "wire_messages": wire_messages,
+                        "wire_message_count": len(msg_list),
+                        "wire_prompt_chars": prompt_chars,
+                        "raw_response_text": None,
+                        "reasoning_content": None,
+                        "error_type": type(exc).__name__,
+                        "error": str(error_message),
+                    }
+                )
         except Exception:
             pass
 
@@ -485,6 +809,33 @@ def log_llm_skipped_event(model: str, reason: str) -> None:
                 'HF/LLM request skipped | model=%s | reason="%s"',
                 _truncate(model, 120),
                 _truncate(reason, 300),
+            )
+            _write_wire_jsonl_record(
+                {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "event": "skipped",
+                    "request_id": "",
+                    "provider_request_id": None,
+                    "requested_model": model,
+                    "response_model": None,
+                    "provider": _infer_provider(model),
+                    "endpoint": _endpoint(model, None),
+                    "status_code": None,
+                    "elapsed_ms": None,
+                    "finish_reason": None,
+                    "usage": {},
+                    "cost_usd": None,
+                    "cache_hit": False,
+                    "request_params": {},
+                    "response_headers": {},
+                    "wire_messages": None,
+                    "wire_message_count": 0,
+                    "wire_prompt_chars": 0,
+                    "raw_response_text": None,
+                    "reasoning_content": None,
+                    "error_type": "Skipped",
+                    "error": reason,
+                }
             )
     except Exception:
         pass
@@ -504,6 +855,33 @@ def log_llm_fallback_event(primary_model: str, target_model: str, reason: str) -
                 _truncate(primary_model, 120),
                 _truncate(target_model, 120),
                 _truncate(reason, 300),
+            )
+            _write_wire_jsonl_record(
+                {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "event": "fallback",
+                    "request_id": "",
+                    "provider_request_id": None,
+                    "requested_model": primary_model,
+                    "response_model": target_model,
+                    "provider": _infer_provider(primary_model),
+                    "endpoint": _endpoint(primary_model, None),
+                    "status_code": None,
+                    "elapsed_ms": None,
+                    "finish_reason": None,
+                    "usage": {},
+                    "cost_usd": None,
+                    "cache_hit": False,
+                    "request_params": {},
+                    "response_headers": {},
+                    "wire_messages": None,
+                    "wire_message_count": 0,
+                    "wire_prompt_chars": 0,
+                    "raw_response_text": None,
+                    "reasoning_content": None,
+                    "error_type": "FallbackActivated",
+                    "error": reason,
+                }
             )
     except Exception:
         pass
@@ -564,9 +942,88 @@ def install_llm_call_logging(force: bool = False) -> bool:
     return True
 
 
+def load_llm_wire_records(
+    log_path: Path | None = None,
+    *,
+    model: str | None = None,
+    provider: str | None = None,
+    request_id: str | None = None,
+    event: str | None = None,
+    last: int | None = 20,
+    include_messages: bool = True,
+    include_raw_response: bool = True,
+    include_system: bool = True,
+) -> list[dict[str, Any]]:
+    """Carica e filtra le chiamate wire-level registrate nel JSONL."""
+    target = log_path or resolve_wire_log_file()
+    if not target.exists():
+        return []
+
+    records: list[dict[str, Any]] = []
+    with target.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+
+            if event and str(rec.get("event") or "").lower() != event.strip().lower():
+                continue
+            if provider:
+                p_needle = provider.strip().lower()
+                if p_needle not in str(rec.get("provider") or "").lower():
+                    continue
+            if request_id:
+                r_id = str(rec.get("request_id") or "")
+                p_id = str(rec.get("provider_request_id") or "")
+                if (
+                    r_id != request_id
+                    and not r_id.startswith(request_id)
+                    and p_id != request_id
+                    and not p_id.startswith(request_id)
+                ):
+                    continue
+            if model:
+                m_needle = model.strip().lower()
+                m_hay = f"{rec.get('requested_model', '')} {rec.get('response_model', '')}".lower()
+                if m_needle not in m_hay:
+                    continue
+
+            filtered = dict(rec)
+            if not include_messages:
+                filtered.pop("wire_messages", None)
+            elif not include_system and isinstance(filtered.get("wire_messages"), list):
+                masked_msgs = []
+                for m in filtered["wire_messages"]:
+                    if isinstance(m, dict) and str(m.get("role", "")).lower() == "system":
+                        content_len = len(str(m.get("content", "")))
+                        masked_msgs.append(
+                            {**m, "content": f"<system message omitted ({content_len} chars)>"}
+                        )
+                    else:
+                        masked_msgs.append(m)
+                filtered["wire_messages"] = masked_msgs
+
+            if not include_raw_response:
+                filtered.pop("raw_response_text", None)
+                filtered.pop("reasoning_content", None)
+
+            records.append(filtered)
+
+    if last is not None and last > 0:
+        return records[-last:]
+    return records
+
+
 def reset_llm_logging_for_tests() -> None:
     """Ripristina lo stato globale del logger (solo per la suite di test)."""
-    global _configured, _callback_installed
+    global _configured, _callback_installed, _wire_handler, _wire_handler_path
+    global _wire_warned_fallback, _wire_warned_error
 
     logger = logging.getLogger(LOGGER_NAME)
     with _configure_lock:
@@ -576,3 +1033,17 @@ def reset_llm_logging_for_tests() -> None:
         logger.disabled = False
         _configured = False
         _callback_installed = False
+
+    with _wire_lock:
+        if _wire_handler is not None:
+            try:
+                _wire_handler.close()
+            except Exception:
+                pass
+        _wire_handler = None
+        _wire_handler_path = None
+        _wire_warned_fallback = False
+        _wire_warned_error = False
+
+    with _pending_pre_calls_lock:
+        _pending_pre_calls.clear()

@@ -5,6 +5,7 @@ Test unitari per il logging osservabile delle chiamate LLM remote
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -15,15 +16,18 @@ from models.rag import llm_logging
 
 
 @pytest.fixture(autouse=True)
-def _clean_llm_logging(monkeypatch):
+def _clean_llm_logging(monkeypatch, tmp_path):
     for name in (
         "RAG_LLM_LOG_DEST",
         "RAG_LLM_LOG_FILE",
         "RAG_LLM_LOG_LEVEL",
         "RAG_LLM_LOG_HEADERS",
         "RAG_LLM_LOG_PROMPTS",
+        "RAG_LLM_WIRE_LOG_ENABLED",
+        "RAG_LLM_WIRE_LOG_FILE",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("RAG_LLM_WIRE_LOG_FILE", str(tmp_path / "llm_wire_calls.jsonl"))
     llm_logging.reset_llm_logging_for_tests()
     yield
     llm_logging.reset_llm_logging_for_tests()
@@ -218,5 +222,118 @@ def test_hf_max_retries_warning_is_filtered(caplog, monkeypatch):
 
     assert "`max_retries` is not supported" not in caplog.text
     assert "Altro warning reale da non sopprimere." in caplog.text
+
+
+def test_wire_jsonl_captures_exact_messages_raw_response_and_strips_secrets(tmp_path, monkeypatch):
+    wire_file = tmp_path / "wire_calls.jsonl"
+    monkeypatch.setenv("RAG_LLM_LOG_DEST", "stdout")
+    monkeypatch.setenv("RAG_LLM_WIRE_LOG_ENABLED", "true")
+    monkeypatch.setenv("RAG_LLM_WIRE_LOG_FILE", str(wire_file))
+
+    logger = llm_logging.configure_llm_logging(force=True)
+    callback = llm_logging.HuggingFaceCallLogger(logger)
+    start = datetime.now(timezone.utc)
+    end = start + timedelta(milliseconds=420)
+
+    wire_msgs = [
+        {"role": "system", "content": "System prompt reale inviato all'LLM"},
+        {"role": "user", "content": "Frammento greco [...] con vincoli"},
+    ]
+    callback.log_pre_api_call(
+        "openai/gpt-6.2-astra",
+        wire_msgs,
+        {
+            "litellm_call_id": "wire-call-1",
+            "litellm_params": {"custom_llm_provider": "openai", "timeout": 120},
+            "reasoning_effort": "low",
+            "max_tokens": 3072,
+            "api_key": "sk-secret-do-not-log",
+        },
+    )
+    resp = SimpleNamespace(
+        id="resp-openai-99",
+        model="gpt-6.2-astra-2026",
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(content='{"philological_reasoning": "Spazio...", "candidates": []}'),
+            )
+        ],
+        usage=SimpleNamespace(prompt_tokens=210, completion_tokens=85, total_tokens=295),
+        _hidden_params={"response_cost": 0.0021},
+    )
+    callback.log_success_event(
+        {
+            "litellm_call_id": "wire-call-1",
+            "response_headers": {"x-request-id": "req-99", "authorization": "Bearer secret-abc"},
+        },
+        resp,
+        start,
+        end,
+    )
+
+    assert wire_file.exists()
+    raw_content = wire_file.read_text(encoding="utf-8")
+    assert "sk-secret-do-not-log" not in raw_content
+    assert "secret-abc" not in raw_content
+
+    recs = llm_logging.load_llm_wire_records(log_path=wire_file, last=10)
+    assert len(recs) == 1
+    rec = recs[0]
+    assert rec["event"] == "success"
+    assert rec["requested_model"] == "openai/gpt-6.2-astra"
+    assert rec["response_model"] == "gpt-6.2-astra-2026"
+    assert rec["provider"] == "openai"
+    assert rec["request_params"]["reasoning_effort"] == "low"
+    assert rec["wire_messages"] == wire_msgs
+    assert rec["wire_message_count"] == 2
+    assert '"philological_reasoning"' in rec["raw_response_text"]
+
+    # Verifica filtri load_llm_wire_records con include_system=False
+    masked = llm_logging.load_llm_wire_records(
+        log_path=wire_file,
+        provider="openai",
+        include_system=False,
+        include_raw_response=False,
+    )
+    assert len(masked) == 1
+    assert masked[0]["wire_messages"][0]["content"].startswith("<system message omitted")
+    assert "raw_response_text" not in masked[0]
+
+
+def test_wire_jsonl_fallback_on_permission_error(tmp_path, monkeypatch):
+    forbidden_dir = tmp_path / "locked_logs" / "llm_wire_calls.jsonl"
+    fallback_file = tmp_path / "fallback_logs" / "llm_wire_calls.jsonl"
+    monkeypatch.setenv("RAG_LLM_LOG_DEST", "stdout")
+    monkeypatch.setenv("RAG_LLM_WIRE_LOG_FILE", str(forbidden_dir))
+    monkeypatch.setattr(llm_logging, "FALLBACK_WIRE_LOG_FILE", fallback_file)
+
+    orig_mkdir = type(forbidden_dir).mkdir
+
+    def _mock_mkdir(self, *args, **kwargs):
+        if "locked_logs" in str(self):
+            raise PermissionError("Permission denied")
+        return orig_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(forbidden_dir), "mkdir", _mock_mkdir)
+
+    logger = llm_logging.configure_llm_logging(force=True)
+    callback = llm_logging.HuggingFaceCallLogger(logger)
+    callback.log_pre_api_call(
+        "anthropic/claude-opus-5-5",
+        [{"role": "user", "content": "Test fallback path"}],
+        {"litellm_call_id": "fb-call-1"},
+    )
+    callback.log_failure_event(
+        {"litellm_call_id": "fb-call-1", "exception": RuntimeError("boom")},
+        None,
+        datetime.now(timezone.utc),
+        datetime.now(timezone.utc),
+    )
+
+    assert fallback_file.exists()
+    recs = json.loads(fallback_file.read_text(encoding="utf-8").splitlines()[0])
+    assert recs["event"] == "failure"
+    assert recs["requested_model"] == "anthropic/claude-opus-5-5"
 
 

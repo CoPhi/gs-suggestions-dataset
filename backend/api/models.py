@@ -116,6 +116,10 @@ class Prediction(BaseModel):
     retrieved_passages: List[str] | None = None
     all_retrieved_passages: List[str] | None = None
     attestations: List[CorpusAttestation] | None = None
+    effective_model: str | None = None
+    effective_backend: str | None = None
+    fallback_triggered: bool | None = None
+    trace_id: str | None = None
 
 class PredictionsResponse(BaseModel):
     predictions: List[Prediction]
@@ -152,6 +156,9 @@ class ModelPredictionsItem(BaseModel):
     model_type: str = Field(description="Famiglia architetturale ('RAG', 'BERT', 'Ithaca', 'Ngrams')")
     checkpoint: str | None = Field(default=None, description="Checkpoint o identificativo del modello")
     use_rag: bool = Field(default=False, description="True se il sistema RAG di recupero informazioni è attivo")
+    effective_model: str | None = Field(default=None, description="Identificativo effettivo del modello invocato a runtime")
+    effective_backend: str | None = Field(default=None, description="Backend di esecuzione effettivo utilizzato")
+    fallback_triggered: bool | None = Field(default=None, description="True se è stato attivato un fallback rispetto al modello/backend richiesto")
     predictions: List[Prediction] = Field(default_factory=list, description="Suggerimenti generati dal modello")
     error: str | None = Field(default=None, description="Messaggio d'errore eventuale in caso di fallimento isolato")
 
