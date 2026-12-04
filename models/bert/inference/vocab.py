@@ -28,6 +28,44 @@ DEFAULT_TLG_VOCAB_PATH = PROJECT_ROOT / "backend" / "core" / "resources" / "tlg.
 # Uniche parole greche autonome di 1 sola lettera (ὁ/ὅ, ἡ/ἤ/ἦ, ἃ, ὦ)
 VALID_SINGLE_CHAR_WORDS = frozenset({"ο", "η", "α", "ω"})
 
+# Forme elise canoniche del greco antico (senza apostrofo dopo `remove_punctuation`)
+# mappate alle corrispondenti forme piene attestate nel lessico TLG.
+_ELIDED_GREEK_EXPANSIONS: dict[str, tuple[str, ...]] = {
+    "δ": ("δε",),
+    "τ": ("τε",),
+    "γ": ("γε",),
+    "θ": ("τε",),
+    "μ": ("με",),
+    "σ": ("σε",),
+    "αλλ": ("αλλα",),
+    "ουδ": ("ουδε",),
+    "μηδ": ("μηδε",),
+    "κατ": ("κατα",),
+    "καθ": ("κατα",),
+    "επ": ("επι",),
+    "εφ": ("επι",),
+    "υπ": ("υπο",),
+    "υφ": ("υπο",),
+    "παρ": ("παρα",),
+    "μετ": ("μετα",),
+    "μεθ": ("μετα",),
+    "αντ": ("αντι",),
+    "ανθ": ("αντι",),
+    "απ": ("απο",),
+    "αφ": ("απο",),
+    "δι": ("δια",),
+    "ουτ": ("ουτε",),
+    "μητ": ("μητε",),
+    "μηθ": ("μητε",),
+    "ουθ": ("ουτε",),
+    "τουτ": ("τουτο",),
+    "ταυτ": ("ταυτα",),
+    "οτ": ("οτε", "οτι"),
+    "ποτ": ("ποτε",),
+    "τοτ": ("τοτε",),
+}
+_APOSTROPHE_RE = re.compile(r"['’ʼ`]")
+
 _AFFIX_LACUNA_REGEX = re.compile(r"((?:[^\W\d_][\u0300-\u036f]*)*)\[(\.+|\-+)\]((?:[^\W\d_][\u0300-\u036f]*)*)")
 _TARGET_LACUNA_REGEX = re.compile(r"\[(\.+|\-+)\]")
 _PRE_NORMALIZED_GREEK_REGEX = re.compile(r"^[α-ωσ]+$")
@@ -383,25 +421,105 @@ def reconstruct_word_with_context(
 
         raw_reconstructed = f"{prefix}{clean_supp}{suffix}"
 
-    display_form = normalize_greek(
-        raw_reconstructed,
-        case_folding="lower",
-        strip_diacritics_flag=False,
+    # Normalizza gli spazi (inclusi NBSP/tab) così la forma visualizzata e quella di lookup restino allineate
+    display_form = re.sub(
+        r"\s+",
+        " ",
+        normalize_greek(
+            raw_reconstructed,
+            case_folding="lower",
+            strip_diacritics_flag=False,
+        ),
     ).strip()
 
-    # Se la stringa contiene più token separati da spazio (es. N-grammi con num_tokens > 1),
-    # normalizza ciascun token mantenendo lo spazio singolo come separatore.
-    if " " in raw_reconstructed:
-        norm_tokens = [
-            normalize_for_tlg_lookup(tok)
-            for tok in raw_reconstructed.split()
-            if tok.strip()
-        ]
+    # Splitta sempre su qualsiasi whitespace per gestire correttamente supplementi multi-parola
+    raw_parts = [tok for tok in re.split(r"\s+", raw_reconstructed.strip()) if tok]
+    if len(raw_parts) > 1:
+        norm_tokens = [normalize_for_tlg_lookup(tok) for tok in raw_parts]
         norm_form = " ".join(t for t in norm_tokens if t)
     else:
         norm_form = normalize_for_tlg_lookup(raw_reconstructed)
 
     return display_form, norm_form
+
+
+def _is_token_attested_in_vocab(
+    token: str,
+    vocab: Set[str],
+    *,
+    allow_elision: bool = False,
+) -> bool:
+    """Verifica se un singolo token normalizzato (o la sua forma elisa canonica) è attestato nel TLG."""
+    if not token:
+        return False
+    if token in vocab:
+        return True
+    if allow_elision and token in _ELIDED_GREEK_EXPANSIONS:
+        return any(full_form in vocab for full_form in _ELIDED_GREEK_EXPANSIONS[token])
+    return False
+
+
+def check_tlg_attestation_detailed(
+    supplement: str,
+    context_with_gap: str = "",
+    word_prefix: Optional[str] = None,
+    word_suffix: Optional[str] = None,
+    already_full_word: bool = False,
+    vocab_path: Optional[str] = None,
+    vocab: Optional[Set[str]] = None,
+) -> dict[str, Any]:
+    """
+    Verifica parola per parola l'attestazione lessicale nel TLG della forma ricostruita
+    (`word_prefix + supplement + word_suffix`), supportando lacune multi-parola ed elisioni.
+    """
+    display_form, norm_form = reconstruct_word_with_context(
+        supplement=supplement,
+        context_with_gap=context_with_gap,
+        word_prefix=word_prefix,
+        word_suffix=word_suffix,
+        already_full_word=already_full_word,
+    )
+    if not norm_form:
+        return {
+            "tlg_attested": False,
+            "reconstructed_word": display_form,
+            "is_multi_word": False,
+            "word_attestations": [],
+        }
+
+    active_vocab = vocab if vocab is not None else get_normalized_vocab(vocab_path)
+    if not active_vocab:
+        return {
+            "tlg_attested": False,
+            "reconstructed_word": display_form,
+            "is_multi_word": False,
+            "word_attestations": [],
+        }
+
+    tokens = norm_form.split()
+    display_tokens = [t for t in re.split(r"\s+", display_form) if t]
+    is_multi_word = len(tokens) > 1
+    word_attestations: list[dict[str, Any]] = []
+
+    for idx, tok in enumerate(tokens):
+        disp_tok = display_tokens[idx] if idx < len(display_tokens) else tok
+        # Ammette l'espansione di elisioni su ciascun token di sequenze multi-parola oppure
+        # quando il token singolo conserva esplicitamente un apostrofo di elisione.
+        allow_elision = is_multi_word or bool(_APOSTROPHE_RE.search(disp_tok))
+        tok_ok = _is_token_attested_in_vocab(
+            tok,
+            active_vocab,
+            allow_elision=allow_elision,
+        )
+        word_attestations.append({"word": tok, "attested": tok_ok})
+
+    is_attested = bool(word_attestations) and all(entry["attested"] for entry in word_attestations)
+    return {
+        "tlg_attested": is_attested,
+        "reconstructed_word": display_form,
+        "is_multi_word": is_multi_word,
+        "word_attestations": word_attestations,
+    }
 
 
 def check_tlg_attestation(
@@ -420,23 +538,16 @@ def check_tlg_attestation(
     Returns:
         Tupla `(tlg_attested, reconstructed_word)`.
     """
-    display_form, norm_form = reconstruct_word_with_context(
+    detail = check_tlg_attestation_detailed(
         supplement=supplement,
         context_with_gap=context_with_gap,
         word_prefix=word_prefix,
         word_suffix=word_suffix,
         already_full_word=already_full_word,
+        vocab_path=vocab_path,
+        vocab=vocab,
     )
-    if not norm_form:
-        return False, display_form
-
-    active_vocab = vocab if vocab is not None else get_normalized_vocab(vocab_path)
-    if not active_vocab:
-        return False, display_form
-
-    tokens = norm_form.split()
-    is_attested = bool(tokens) and all(tok in active_vocab for tok in tokens)
-    return is_attested, display_form
+    return bool(detail["tlg_attested"]), str(detail["reconstructed_word"])
 
 
 def postprocess_tlg_attestations(

@@ -12,6 +12,10 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import torch
 
+from models.bert.inference.vocab import (
+    check_tlg_attestation,
+    check_tlg_attestation_detailed,
+)
 from models.rag.inference import (
     _score_candidates_with_mlm_pll,
     fill_mask_rag,
@@ -354,3 +358,43 @@ def test_mlm_pll_rescoring_and_fill_mask_rag_multi_word_preserves_space_and_dedu
             return_details=False,
         )
         assert all(s not in {"ον τε", "οντε"} for s, _sc in preds_rej)
+
+
+def test_check_tlg_attestation_multi_word_split_elisions_and_nbsp():
+    vocab = {"δε", "ουν", "τε", "εγω", "γε", "αν", "αλλα", "οτι", "κατα", "εκεινο", "και", "σοι"}
+
+    # Elisioni multi-word splittate parola per parola
+    for supp, ctx in [
+        ("δ ουν", "τοῦτο [....] ἐστίν"),
+        ("τ εγω", "ἄν [....] σοι"),
+        ("γ αν", "τοῦτο [....] εἴη"),
+        ("αλλ οτι", "τί γάρ; [......] τῶν πλειόνων"),
+        ("κατ εκεινο", "οὐ [.........] λέγει"),
+        ("αι\xa0σο", "ἥπτετο κ[....]ι καὶ ἀδελφῷ"),
+    ]:
+        ok, rec = check_tlg_attestation(supp, context_with_gap=ctx, vocab=vocab)
+        assert ok is True, f"Atteso True per {supp!r} -> {rec!r}"
+
+    # Verifica dettaglio parola per parola e caso negativo se una parola non è attestata
+    detail_ok = check_tlg_attestation_detailed(
+        "δ ουν",
+        context_with_gap="τοῦτο [....] ἐστίν",
+        vocab=vocab,
+    )
+    assert detail_ok["tlg_attested"] is True
+    assert detail_ok["is_multi_word"] is True
+    assert detail_ok["word_attestations"] == [
+        {"word": "δ", "attested": True},
+        {"word": "ουν", "attested": True},
+    ]
+
+    detail_fail = check_tlg_attestation_detailed(
+        "δ χχχχ",
+        context_with_gap="τοῦτο [.....] ἐστίν",
+        vocab=vocab,
+    )
+    assert detail_fail["tlg_attested"] is False
+    assert detail_fail["word_attestations"] == [
+        {"word": "δ", "attested": True},
+        {"word": "χχχχ", "attested": False},
+    ]
