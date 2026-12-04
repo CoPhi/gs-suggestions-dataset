@@ -218,10 +218,48 @@ def test_synthesize_clean_gold_reasoning_excludes_diplomatic_traces():
     assert "Grammatica e sintassi:" in cot
     assert "Attestazioni e luoghi paralleli:" in cot
     assert "Contesto:" in cot
+    assert "Alternative plausibili:" in cot
+    assert "Motivazione principale:" in cot
     # Nessun simbolo o codice di traccia diplomatica dal campo `paleography_note`
     assert "sin. inf. vert." not in cot
     assert "ω" not in cot
     assert "(π, τ)" not in cot
+
+    # Anche con campi minimi e senza attestazioni (No-RAG), restano presenti tutte le categorie ammesse
+    bare_case = RagTestCase(
+        case_id="case-bare",
+        row_index=9,
+        difficulty=1,
+        papyrus="PHerc. 1032",
+        location="Col. 1",
+        text_categories=["phil."],
+        x="τὸ [..] ὕειν",
+        y=["μὴ"],
+        alternatives=[],
+        gold_word="μὴ",
+        gap_length_dots=2,
+        gap_length_gold=2,
+        char_tolerance_hint=0,
+        gap_type="word",
+        is_multi_word=False,
+        space_note="",
+        motivation_tags=[],
+        paleography_note="",
+        gold_reasoning="",
+        gold_parallels="",
+        macro_context_note="",
+    )
+    cot_no_rag = synthesize_clean_gold_reasoning(bare_case, include_attestations=False)
+    for required_hdr in (
+        "Spazio:",
+        "Vincoli testuali:",
+        "Grammatica e sintassi:",
+        "Contesto:",
+        "Alternative plausibili:",
+        "Motivazione principale:",
+    ):
+        assert required_hdr in cot_no_rag
+    assert "Attestazioni e luoghi paralleli:" not in cot_no_rag
 
 
 def test_rag_test_cases_to_dspy_examples_strict_runtime_inputs_and_no_adapter_leak():
@@ -256,6 +294,41 @@ def test_rag_test_cases_to_dspy_examples_strict_runtime_inputs_and_no_adapter_le
         rendered = "\n".join(m["content"] for m in msgs)
         for forbidden in ("motivation_tags", "gold_supplement", "gold_alternatives", "gold_parallels", "sin. inf. vert."):
             assert forbidden not in rendered
+        # Nessuna frase fatta generica nei rationale dei demo né nei gold/alternative
+        for cand in ex.candidates:
+            rat_low = cand.rationale.lower()
+            assert "conforme a spazio, sintassi e contesto" not in rat_low
+            assert "alternativa filologicamente plausibile rispetto al contesto" not in rat_low
+            assert len(cand.rationale) >= 25
+
+    # Verifica preservazione dello spazio singolo per target multi-parola nei demo compilati
+    mw_case = RagTestCase(
+        case_id="case-mw",
+        row_index=99,
+        difficulty=3,
+        papyrus="PHerc. 1032",
+        location="Col. 73",
+        text_categories=["phil."],
+        x="τί δεῖ ϲ[...]νγενέϲθαι",
+        y=["οι ε"],
+        alternatives=["οφον γ"],
+        gold_word="ϲοι ἐνγενέϲθαι",
+        gap_length_dots=3,
+        gap_length_gold=4,
+        char_tolerance_hint=1,
+        gap_type="default",
+        is_multi_word=True,
+        space_note="tre lettere",
+        motivation_tags=["spazio", "grammatica", "sintassi"],
+        paleography_note="",
+        gold_reasoning="Richiede il dativo σοι davanti all'infinito ἐνγενέσθαι.",
+        gold_parallels="",
+        macro_context_note="",
+    )
+    mw_examples = rag_test_cases_to_dspy_examples([mw_case], retriever=None, top_k_passages=0)
+    assert len(mw_examples) == 1
+    assert mw_examples[0].gold_supplement == "οι ε"
+    assert mw_examples[0].candidates[0].supplement == "οι ε"
 
 
 def test_score_dataset_reasoning_alignment_and_metrics_with_alternatives_and_gepa():
@@ -264,14 +337,18 @@ def test_score_dataset_reasoning_alignment_and_metrics_with_alternatives_and_gep
     aligned_pred = dspy.Prediction(
         philological_reasoning=(
             "Spazio: la lacuna richiede esattamente due lettere in scriptio continua tra il prefisso 'πλημ' "
-            "e il suffisso 'λῶν'. Grammatica e sintassi: serve un participio nominativo maschile singolare "
-            "concordato con ὁ, soggetto di λαλεῖν ὀκνήσειε. Attestazioni: i loci paralleli in Plutarco confermano πλημμελῶν."
+            "e il suffisso 'λῶν'. Vincoli testuali: continuità ortografica in scriptio continua tra i bordi superstiti. "
+            "Grammatica e sintassi: serve un participio nominativo maschile singolare concordato con ὁ, soggetto di "
+            "λαλεῖν ὀκνήσειε. Attestazioni e luoghi paralleli: i loci paralleli in Plutarco confermano πλημμελῶν. "
+            "Contesto: coerenza lessicale e argomentativa con la polemica epicurea contro Colote. "
+            "Alternative plausibili: rispetto a πλημμελῶν, πλημμυρῶν è meno persuasivo nel contesto filosofico. "
+            "Motivazione principale: convergenza decisiva di vincolo spaziale, morfo-sintassi e paralleli."
         ),
         candidates=[
             GreekCandidate(
                 supplement="με",
                 confidence=0.95,
-                rationale="Integra il participio nominativo πλημμελῶν attestato in Plutarco.",
+                rationale="Ricostruisce πλημμελῶν (2 lettere): participio nominativo maschile singolare concordato con ὁ, preferito a πλημμυρῶν per uso polemico.",
             )
         ],
     )
@@ -284,10 +361,39 @@ def test_score_dataset_reasoning_alignment_and_metrics_with_alternatives_and_gep
         space_note=ex.space_note,
         candidates=aligned_pred.candidates,
     )
-    assert score_good >= 0.80
+    assert score_good >= 0.85
     assert breakdown_good["spazio"] == 1.0
     assert breakdown_good["attestazioni"] == 1.0
+    assert breakdown_good["alternative"] == 1.0
+    assert breakdown_good["motivazione"] == 1.0
     assert not notes_good
+
+    # Una CoT parziale (mancano contesto, alternative e motivazione) o con Micro CoT boilerplate viene penalizzata
+    partial_boilerplate_pred = dspy.Prediction(
+        philological_reasoning=(
+            "Spazio: due lettere tra prefisso e suffisso. Grammatica e sintassi: participio nominativo concordato con ὁ. "
+            "Attestazioni: Plutarco conferma πλημμελῶν."
+        ),
+        candidates=[
+            GreekCandidate(
+                supplement="με",
+                confidence=0.95,
+                rationale="Integrazione conforme a spazio, sintassi e contesto.",
+            )
+        ],
+    )
+    score_partial, notes_partial, _ = score_dataset_reasoning_alignment(
+        reasoning=partial_boilerplate_pred.philological_reasoning,
+        motivation_tags=ex.motivation_tags,
+        reference_reasoning=ex.gold_reasoning,
+        reference_parallels=ex.gold_parallels,
+        reference_macro_context=ex.macro_context_note,
+        space_note=ex.space_note,
+        candidates=partial_boilerplate_pred.candidates,
+    )
+    assert score_partial < score_good - 0.15
+    assert any("frasi fatte" in n.lower() for n in notes_partial)
+    assert any("assi di ragionamento trascurati" in n.lower() for n in notes_partial)
 
     weak_pred = dspy.Prediction(
         philological_reasoning="Inserisco due lettere casuali.",
@@ -338,25 +444,37 @@ def test_guided_reasoning_teacher_and_bootstrap_miprov2_gepa_zero_leakage(tmp_pa
     rich_cots = [
         {
             "philological_reasoning": (
-                "Spazio: due lettere tra prefisso 'πλημ' e suffisso 'λῶν' in scriptio continua. "
+                "Spazio: due lettere tra prefisso 'πλημ' e suffisso 'λῶν'. "
+                "Vincoli testuali: continuità ortografica in scriptio continua tra i bordi superstiti. "
                 "Grammatica e sintassi: participio nominativo concordato con ὁ, soggetto di λαλεῖν. "
-                "Attestazioni: parallelo πλημμελῶν in Plutarco."
+                "Attestazioni e luoghi paralleli: parallelo πλημμελῶν in Plutarco. "
+                "Contesto: polemica epicurea contro Colote. "
+                "Alternative plausibili: πλημμυρῶν è meno aderente al registro filosofico. "
+                "Motivazione principale: convergenza di spazio, sintassi e paralleli."
             ),
-            "candidates": [{"supplement": "με", "confidence": 0.95, "rationale": "Participio nominativo attestato in Plutarco."}],
+            "candidates": [{"supplement": "με", "confidence": 0.95, "rationale": "Ricostruisce πλημμελῶν (2 lettere), participio nominativo attestato in Plutarco nel contesto polemico."}],
         },
         {
             "philological_reasoning": (
-                "Spazio: una lettera. Grammatica e sintassi: ἄν richiede l'ottativo presente medio in -οῖτο. "
-                "Attestazioni: parallelo in Platone Fedone 101c."
+                "Spazio: una lettera. Vincoli testuali: continuità tra εὐλαβ e ῖτ’. "
+                "Grammatica e sintassi: ἄν richiede l'ottativo presente medio in -οῖτο. "
+                "Attestazioni e luoghi paralleli: parallelo in Platone Fedone 101c. "
+                "Contesto: argomentazione filosofica ipotetica. "
+                "Alternative plausibili: εὐλαβεῖτ’ viola la costruzione potenziale. "
+                "Motivazione principale: vincolo modale di ἄν e spazio di una lettera."
             ),
-            "candidates": [{"supplement": "ο", "confidence": 0.95, "rationale": "Forma l'ottativo εὐλαβοῖτ’ richiesto da ἄν."}],
+            "candidates": [{"supplement": "ο", "confidence": 0.95, "rationale": "Forma l'ottativo εὐλαβοῖτ’ (1 lettera) richiesto dalla particella potenziale ἄν."}],
         },
         {
             "philological_reasoning": (
-                "Spazio: tre lettere dopo prefisso 'κατη'. Sintassi: verbo finito coordinato con οὔτε "
-                "che regge l'accusativo τι δεῖγμα. Contesto: critica polemica dell'ἀδολεσχία."
+                "Spazio: tre lettere dopo prefisso 'κατη'. Vincoli testuali: continuità dopo prefisso 'κατη'. "
+                "Grammatica e sintassi: verbo finito coordinato con οὔτε che regge l'accusativo τι δεῖγμα. "
+                "Attestazioni e luoghi paralleli: Plat. Men. 80e attesta κατάγω. "
+                "Contesto: critica polemica dell'ἀδολεσχία retorica. "
+                "Alternative plausibili: κατη[γορεῖ] richiede predicazione assente. "
+                "Motivazione principale: reggenza transitiva e coerenza argomentativa."
             ),
-            "candidates": [{"supplement": "γεν", "confidence": 0.9, "rationale": "Completa l'imperfetto κατῆγεν nel contesto."}],
+            "candidates": [{"supplement": "γεν", "confidence": 0.9, "rationale": "Completa l'imperfetto κατῆγεν (3 lettere) che regge τι δεῖγμα meglio di κατηγορεῖ."}],
         },
     ]
 
@@ -562,3 +680,48 @@ def test_evaluate_models_on_split_manifest_baseline_vs_compiled_and_motivation_b
     assert "Delta ($\\Delta$ Compiled vs RAG)" in md
     assert "Breakdown per Categoria/Tag di Ragionamento (`by_motivation`)" in md
     assert "With-RAG vs Compiled" in md
+
+
+def test_compiled_program_adapts_demos_for_no_rag_and_formats_wire_prompt(tmp_path: Path):
+    from models.rag.inference import _load_or_create_infiller
+
+    cases = _sample_rag_cases()
+    ex = rag_test_cases_to_dspy_examples([cases[0]], retriever=None, top_k_passages=0)[0]
+    demo_dict = {k: v for k, v in ex.toDict().items() if k in set(GreekInfillingSignature.fields.keys())}
+    demo_dict["retrieved_passages"] = ["[Corpus: tlg | Plut. Adv. Col. 1119f] πλημμελῶν"]
+
+    prog = GreekRAGInfiller(retriever=None, top_k_passages=5)
+    prog.generate_infill.demos = [demo_dict]
+    compiled_json = tmp_path / "shared_compiled.json"
+    prog.save(str(compiled_json))
+
+    # In modalità No-RAG (retriever=None, top_k_passages=0) i demo compilati vengono ripuliti in-memory
+    infiller_no_rag = _load_or_create_infiller(
+        retriever=None,
+        top_k_passages=0,
+        compiled_program_path=compiled_json,
+    )
+    loaded_demo = infiller_no_rag.generate_infill.demos[0]
+    assert loaded_demo["retrieved_passages"] == []
+    assert "Attestazioni e luoghi paralleli:" not in loaded_demo["philological_reasoning"]
+
+    # Verifica prompt wire-level formattato tramite ChatAdapter (system + demo + user)
+    msgs = ChatAdapter().format(
+        infiller_no_rag.generate_infill.signature,
+        demos=infiller_no_rag.generate_infill.demos,
+        inputs={
+            "context_with_gap": "οὐδ’ ἄν που τοϲαῦτ’ εὐλαβ[.]ῖτ’ ἀνέκαθεν",
+            "text_category": "Filosofia (phil.)",
+            "gap_constraints": "esattamente 1 lettera greca",
+            "retrieved_passages": [],
+            "num_candidates": 5,
+        },
+    )
+    assert msgs[0]["role"] == "system"
+    assert "Spazio:" in msgs[0]["content"]
+    assert "Alternative plausibili:" in msgs[0]["content"]
+    assert "Motivazione principale:" in msgs[0]["content"]
+    assert "VIETATO usare formule generiche" in msgs[0]["content"]
+    full_prompt = "\n".join(str(m["content"]) for m in msgs)
+    assert "sin. inf. vert." not in full_prompt
+    assert "motivation_tags" not in full_prompt

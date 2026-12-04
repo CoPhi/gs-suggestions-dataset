@@ -25,7 +25,10 @@ from backend.config.settings import RAG_TOP_K_PASSAGES
 from backend.core.preprocess import normalize_greek
 from models.rag.categories import format_text_category_for_prompt, normalize_text_categories
 from models.rag.modules import _greek_char_len, extract_lacuna_metadata
-from models.rag.optimizer import synthesize_clean_gold_reasoning
+from models.rag.optimizer import (
+    _synthesize_candidate_rationale,
+    synthesize_clean_gold_reasoning,
+)
 from models.rag.rag_test_dataset import (
     RagTestCase,
     _norm_cmp,
@@ -196,14 +199,18 @@ class GreekIclExampleBank:
                 except Exception:
                     retrieved_passages = []
 
+            primary_form = f"{meta['word_prefix']}{norm_targets[0]}{meta['word_suffix']}".strip()
             gold_cands: list[GreekCandidate] = [
                 GreekCandidate(
                     supplement=tgt,
                     confidence=0.95 if idx == 0 else 0.85,
-                    rationale=(
-                        case.gold_reasoning.strip()[:140]
-                        if case.gold_reasoning
-                        else "Integrazione conforme a spazio, sintassi e contesto."
+                    rationale=_synthesize_candidate_rationale(
+                        case,
+                        tgt,
+                        is_gold=True,
+                        word_prefix=meta["word_prefix"],
+                        word_suffix=meta["word_suffix"],
+                        primary_form=primary_form,
                     ),
                 )
                 for idx, tgt in enumerate(norm_targets[:demo_num_candidates])
@@ -216,7 +223,14 @@ class GreekIclExampleBank:
                         GreekCandidate(
                             supplement=alt,
                             confidence=0.60,
-                            rationale="Alternativa filologicamente plausibile rispetto al contesto e allo spazio.",
+                            rationale=_synthesize_candidate_rationale(
+                                case,
+                                alt,
+                                is_gold=False,
+                                word_prefix=meta["word_prefix"],
+                                word_suffix=meta["word_suffix"],
+                                primary_form=primary_form,
+                            ),
                         )
                     )
 

@@ -556,8 +556,8 @@ DATASET_REASONING_AXES: dict[str, dict[str, Any]] = {
         ),
     },
     "contesto": {
-        "label": "Contesto micro e macro",
-        "focus": "coerenza argomentativa, polemica, lessicale e dottrinale con l'opera e il genere",
+        "label": "Contesto micro e macro della fonte",
+        "focus": "coerenza micro/macro, scelte lessicali, registro e ambito dottrinale dell'opera",
         "cues": (
             "contest",
             "micro",
@@ -573,16 +573,23 @@ DATASET_REASONING_AXES: dict[str, dict[str, Any]] = {
             "interlocut",
             "gener",
             "stil",
+            "lessic",
+            "vocab",
+            "termin",
+            "accez",
+            "usus",
+            "significat",
         ),
     },
     "paleografia": {
-        "label": "Vincoli paleografico-testuali osservabili",
+        "label": "Fenomeni paleografico-testuali osservabili",
         "focus": (
             "compatibilità ortografica con le lettere superstiti adiacenti alla lacuna, "
             "confini di parola, elisioni, crasi e scriptio continua"
         ),
         "cues": (
             "paleograf",
+            "vincol",
             "affiss",
             "prefiss",
             "suffiss",
@@ -600,7 +607,61 @@ DATASET_REASONING_AXES: dict[str, dict[str, Any]] = {
             "final",
         ),
     },
+    "alternative": {
+        "label": "Integrazioni plausibili alternative",
+        "focus": "confronto differenziale tra il candidato principale e le alternative compatibili con lo spazio",
+        "cues": (
+            "alternativ",
+            "rispetto",
+            "confront",
+            "preferib",
+            "concorrent",
+            "esclud",
+            "secondar",
+            "invece",
+            "oppure",
+            "meno persuasiv",
+        ),
+    },
+    "motivazione": {
+        "label": "Motivazione principale della scelta",
+        "focus": "sintesi esplicita dei criteri decisivi che determinano il supplemento prioritario",
+        "cues": (
+            "motivazion",
+            "principal",
+            "decisiv",
+            "determinant",
+            "criter",
+            "preval",
+            "scelt",
+            "prioritar",
+        ),
+    },
 }
+
+# Tutte le categorie filologiche che devono orientare stabilmente la Macro CoT (nessuna data in input).
+REQUIRED_COT_AXES: tuple[str, ...] = (
+    "spazio",
+    "paleografia",
+    "grammatica",
+    "sintassi",
+    "attestazioni",
+    "contesto",
+    "alternative",
+    "motivazione",
+)
+REQUIRED_COT_AXES_NO_RAG: tuple[str, ...] = tuple(
+    ax for ax in REQUIRED_COT_AXES if ax != "attestazioni"
+)
+
+_BOILERPLATE_RATIONALE_PATTERNS: tuple[str, ...] = (
+    "integrazione conforme a spazio, sintassi e contesto",
+    "alternativa filologicamente plausibile rispetto al contesto e allo spazio",
+    "plausibile per sintassi, morfologia e coerenza semantica col contesto",
+    "completa la parola greca",
+    "tentativo errato",
+    "inserisco due lettere casuali",
+)
 
 _ITALIAN_REF_STOPWORDS = frozenset(
     {
@@ -724,42 +785,178 @@ def _build_observable_paleography_note(case: RagTestCase) -> str:
     return "; ".join(parts)
 
 
+def _extract_complete_sentences(text: str, max_len: int = 240) -> list[str]:
+    """Spezza un testo in frasi complete senza troncare a metà parola."""
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    if not cleaned:
+        return []
+    raw_sents = [s.strip() for s in re.split(r"(?<=[.!;])\s+", cleaned) if s.strip()]
+    out: list[str] = []
+    for s in raw_sents:
+        if len(s) <= max_len:
+            out.append(s)
+        else:
+            cut = s[:max_len].rsplit(" ", 1)[0].strip()
+            out.append((cut or s[:max_len]).rstrip(",;:") + ".")
+    return out
+
+
+def _synthesize_candidate_rationale(
+    case: RagTestCase,
+    supplement: str,
+    *,
+    is_gold: bool,
+    word_prefix: str = "",
+    word_suffix: str = "",
+    primary_form: str = "",
+) -> str:
+    """
+    Costruisce una Micro CoT (`rationale`) specifica per singolo candidato, priva di frasi
+    fatte generiche, esplicitando forma ricostruita, lunghezza, funzione morfologico-sintattica
+    e confronto differenziale (per le alternative).
+    """
+    reconstructed = f"{word_prefix}{supplement}{word_suffix}".strip() or supplement
+    n_letters = _greek_char_len(supplement)
+    len_label = f"{n_letters} {'lettera' if n_letters == 1 else 'lettere'}"
+    sentences = _extract_complete_sentences(case.gold_reasoning, max_len=200)
+    alt_norm = normalize_greek(reconstructed, case_folding="fold", strip_diacritics_flag=True)
+    supp_norm = normalize_greek(supplement, case_folding="fold", strip_diacritics_flag=True)
+
+    if is_gold:
+        parts: list[str] = [f"Ricostruisce '{reconstructed}' ({len_label})."]
+        if sentences:
+            parts.append(sentences[0].rstrip(".") + ".")
+        elif word_prefix or word_suffix:
+            parts.append(
+                f"Salda prefisso/suffisso superstiti in scriptio continua rispettando la reggenza del contesto."
+            )
+        else:
+            parts.append(
+                f"Soddisfa i vincoli morfo-sintattici e semantici del periodo rispetto al lessico circostante."
+            )
+        if case.alternatives:
+            parts.append("Preferita alle alternative concorrenti per migliore tenuta sintattica.")
+        return " ".join(parts)
+
+    # Per un'alternativa plausibile cerca eventuale analisi esplicita nelle note gold del dataset
+    matched_alt_sent = ""
+    for sent in sentences:
+        sent_norm = normalize_greek(sent, case_folding="fold", strip_diacritics_flag=True)
+        if (alt_norm and alt_norm in sent_norm) or (supp_norm and len(supp_norm) >= 2 and supp_norm in sent_norm):
+            if any(kw in sent.lower() for kw in ("alternativ", "meno", "richiederebbe", "esclud", "invece", "mentre")):
+                matched_alt_sent = sent.rstrip(".") + "."
+                break
+    primary_ref = primary_form or case.gold_word or (case.y[0] if case.y else "")
+    if matched_alt_sent:
+        return (
+            f"Variante '{reconstructed}' ({len_label}), compatibile con lo spazio ma secondaria rispetto "
+            f"a '{primary_ref}': {matched_alt_sent}"
+        )
+    return (
+        f"Alternativa '{reconstructed}' ({len_label}) compatibile con i confini di lacuna, "
+        f"ma meno persuasiva di '{primary_ref}' per reggenza sintattica o aderenza semantica al passo."
+    )
+
+
 def synthesize_clean_gold_reasoning(
     case: RagTestCase,
     include_attestations: bool = True,
 ) -> str:
     """
-    Sintetizza una Chain-of-Thought filologica pulita e strutturata sugli assi osservabili
-    a partire dalle annotazioni del dataset (escludendo codici di tracce diplomatiche).
-    Con `include_attestations=False` omette i luoghi paralleli per l'allineamento simmetrico No-RAG + ICL.
+    Sintetizza una Macro Chain-of-Thought strutturata su tutte le 7 categorie filologiche
+    osservabili di `rag-test-dataset.csv` (escludendo codici di tracce diplomatiche).
+    Con `include_attestations=False` omette i luoghi paralleli per mantenere puro il No-RAG.
     """
     clauses: list[str] = []
+
+    # 1. Spazio in lacuna
     if case.space_note:
         clauses.append(f"Spazio: {case.space_note.strip().rstrip('.')}.")
     elif case.gap_length_dots:
         clauses.append(f"Spazio: lacuna stimata di {case.gap_length_dots} lettere.")
+    else:
+        clauses.append("Spazio: integrazione commisurata all'ampiezza stimata della lacuna.")
 
-    if "paleografia" in (case.motivation_tags or []) or case.paleography_note:
-        obs_paleo = _build_observable_paleography_note(case)
-        if obs_paleo:
-            clauses.append(f"Vincoli testuali: {obs_paleo}.")
+    # 2. Fenomeni paleografico-testuali osservabili (sempre presente, zero codici d'inchiostro)
+    obs_paleo = _build_observable_paleography_note(case)
+    if obs_paleo:
+        clauses.append(f"Vincoli testuali: {obs_paleo}.")
+    else:
+        clauses.append("Vincoli testuali: coerenza ortografica in scriptio continua coi confini di parola.")
 
+    # 3. Grammatica e sintassi
     if case.gold_reasoning:
         clauses.append(f"Grammatica e sintassi: {case.gold_reasoning.strip().rstrip('.')}.")
-    if include_attestations and case.gold_parallels:
-        clauses.append(f"Attestazioni e luoghi paralleli: {case.gold_parallels.strip().rstrip('.')}.")
-    if case.macro_context_note:
-        clauses.append(f"Contesto: {case.macro_context_note.strip().rstrip('.')}.")
+    else:
+        clauses.append(
+            "Grammatica e sintassi: flessione morfologica e reggenze sintattiche coerenti con i costituenti adiacenti."
+        )
 
-    if not clauses:
-        if include_attestations:
-            clauses.append(
-                "Analisi filologica guidata da spazio in lacuna, morfologia, sintassi e riscontro nei passi paralleli."
-            )
+    # 4. Attestazione e luoghi paralleli (solo in modalità RAG / quando abilitato)
+    if include_attestations:
+        if case.gold_parallels:
+            clauses.append(f"Attestazioni e luoghi paralleli: {case.gold_parallels.strip().rstrip('.')}.")
         else:
             clauses.append(
-                "Analisi filologica guidata esclusivamente da spazio in lacuna, morfologia, sintassi e contesto."
+                "Attestazioni e luoghi paralleli: verifica della iunctura e dell'usus lessicale nei passi paralleli recuperati."
             )
+
+    # 5. Confronto con il contesto micro e macro della fonte (incluse scelte lessicali)
+    if case.macro_context_note:
+        clauses.append(f"Contesto: {case.macro_context_note.strip().rstrip('.')}.")
+    else:
+        cats_label = ", ".join(case.text_categories) if case.text_categories else "prosa argomentativa"
+        clauses.append(
+            f"Contesto: coerenza semantico-lessicale con il micro-contesto del brano e il registro macro-testuale ({cats_label})."
+        )
+
+    # 6. Integrazioni plausibili alternative
+    primary_disp = case.gold_word or (case.y[0] if case.y else "principale")
+    if case.alternatives:
+        try:
+            gap_meta = extract_lacuna_metadata(
+                case.x,
+                n_chars=case.gap_length_dots or None,
+                char_tolerance=case.char_tolerance_hint or 0,
+            )
+        except Exception:
+            gap_meta = {"word_prefix": "", "word_suffix": "", "min_chars": 1, "max_chars": 99}
+        w_pref = str(gap_meta.get("word_prefix") or "")
+        w_suff = str(gap_meta.get("word_suffix") or "")
+        w_pref_norm = normalize_greek(w_pref, case_folding="fold", strip_diacritics_flag=True)
+        w_suff_norm = normalize_greek(w_suff, case_folding="fold", strip_diacritics_flag=True)
+        formatted_alts: list[str] = []
+        for a in case.alternatives[:3]:
+            if not a:
+                continue
+            a_norm = normalize_greek(a, case_folding="fold", strip_diacritics_flag=True)
+            a_len = _greek_char_len(a)
+            if gap_meta["min_chars"] <= a_len <= gap_meta["max_chars"]:
+                formatted_alts.append(f"{w_pref}{a}{w_suff}")
+            elif w_pref and not a_norm.startswith(w_pref_norm) and (not w_suff_norm or not a_norm.endswith(w_suff_norm)):
+                formatted_alts.append(f"{w_pref}{a}")
+            else:
+                formatted_alts.append(a)
+        alts_disp = ", ".join(formatted_alts) if formatted_alts else ", ".join(case.alternatives[:3])
+        clauses.append(
+            f"Alternative plausibili: rispetto a '{primary_disp}', le forme concorrenti ({alts_disp}) "
+            "rispettano lo spazio ma risultano secondarie per reggenza sintattica o senso contestuale."
+        )
+    else:
+        clauses.append(
+            f"Alternative plausibili: eventuali concorrenti compatibili con lo spazio non soddisfano con pari precisione i vincoli grammaticali e lessicali di '{primary_disp}'."
+        )
+
+    # 7. Motivazione principale della scelta
+    tags = _normalize_motivation_tag_list(case.motivation_tags)
+    if tags:
+        labels = [DATASET_REASONING_AXES[t]["label"].lower() for t in tags if t in DATASET_REASONING_AXES]
+        clauses.append(f"Motivazione principale: convergenza decisiva di {', '.join(labels)}.")
+    else:
+        clauses.append(
+            "Motivazione principale: convergenza tra vincolo spaziale, analisi morfo-sintattica e coerenza lessicale del passo."
+        )
+
     return " ".join(clauses)
 
 
@@ -790,7 +987,7 @@ def rag_test_cases_to_dspy_examples(
         norm_targets: list[str] = []
         for raw_y in case.y:
             y_norm = normalize_greek(raw_y, case_folding="fold", strip_diacritics_flag=True)
-            y_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", y_norm).strip()
+            y_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]+", " ", y_norm).strip()
             if y_norm and y_norm not in norm_targets:
                 norm_targets.append(y_norm)
         if not norm_targets:
@@ -799,7 +996,7 @@ def rag_test_cases_to_dspy_examples(
         norm_alts: list[str] = []
         for raw_alt in case.alternatives or []:
             alt_norm = normalize_greek(raw_alt, case_folding="fold", strip_diacritics_flag=True)
-            alt_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", alt_norm).strip()
+            alt_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]+", " ", alt_norm).strip()
             if alt_norm and alt_norm not in norm_targets and alt_norm not in norm_alts:
                 norm_alts.append(alt_norm)
 
@@ -819,26 +1016,41 @@ def rag_test_cases_to_dspy_examples(
         retrieved_passages: list[str] = []
         if retriever is not None and top_k_passages > 0:
             try:
-                ret_pred = retriever(
-                    query=meta["context_with_gap"],
-                    k=top_k_passages,
-                    word_prefix=meta["word_prefix"],
-                    word_suffix=meta["word_suffix"],
-                    exclude_query_overlap=True,
-                )
+                try:
+                    ret_pred = retriever(
+                        query=meta["context_with_gap"],
+                        k=top_k_passages,
+                        word_prefix=meta["word_prefix"],
+                        word_suffix=meta["word_suffix"],
+                        exclude_query_overlap=True,
+                        min_chars=meta["min_chars"],
+                        max_chars=meta["max_chars"],
+                    )
+                except TypeError:
+                    ret_pred = retriever(
+                        query=meta["context_with_gap"],
+                        k=top_k_passages,
+                        word_prefix=meta["word_prefix"],
+                        word_suffix=meta["word_suffix"],
+                        exclude_query_overlap=True,
+                    )
                 retrieved_passages = list(getattr(ret_pred, "passages", []) or [])
             except Exception:
                 retrieved_passages = []
 
-        clean_cot = synthesize_clean_gold_reasoning(case)
+        clean_cot = synthesize_clean_gold_reasoning(case, include_attestations=True)
+        primary_form = f"{meta['word_prefix']}{norm_targets[0]}{meta['word_suffix']}".strip()
         gold_cands: list[GreekCandidate] = [
             GreekCandidate(
                 supplement=tgt,
                 confidence=0.95 if idx == 0 else 0.85,
-                rationale=(
-                    case.gold_reasoning.strip()[:140]
-                    if case.gold_reasoning
-                    else "Integrazione conforme a spazio, sintassi e contesto."
+                rationale=_synthesize_candidate_rationale(
+                    case,
+                    tgt,
+                    is_gold=True,
+                    word_prefix=meta["word_prefix"],
+                    word_suffix=meta["word_suffix"],
+                    primary_form=primary_form,
                 ),
             )
             for idx, tgt in enumerate(norm_targets[:demo_num_candidates])
@@ -851,7 +1063,14 @@ def rag_test_cases_to_dspy_examples(
                     GreekCandidate(
                         supplement=alt,
                         confidence=0.60,
-                        rationale="Alternativa filologicamente plausibile rispetto al contesto e allo spazio.",
+                        rationale=_synthesize_candidate_rationale(
+                            case,
+                            alt,
+                            is_gold=False,
+                            word_prefix=meta["word_prefix"],
+                            word_suffix=meta["word_suffix"],
+                            primary_form=primary_form,
+                        ),
                     )
                 )
 
@@ -922,6 +1141,65 @@ def _extract_reference_keywords(
     return greek_tokens, latin_keywords
 
 
+def _score_micro_cot_quality(
+    candidates: Sequence[Any],
+) -> tuple[float, list[str]]:
+    """
+    Valuta specificità e assenza di frasi fatte nella Micro CoT (`rationale`) dei candidati Top-3.
+    Restituisce `(score in [0.0, 1.0], note_di_feedback)`.
+    """
+    top_slice = list((candidates or ())[:3])
+    if not top_slice:
+        return 0.0, ["Nessun candidato disponibile per valutare la Micro CoT."]
+
+    notes: list[str] = []
+    per_cand_scores: list[float] = []
+    seen_rationales: list[str] = []
+    boilerplate_found = False
+    too_short_found = False
+
+    for c in top_slice:
+        rat = str(getattr(c, "rationale", "") or "").strip()
+        if not rat:
+            per_cand_scores.append(0.0)
+            continue
+        low = rat.lower()
+        if any(bp in low for bp in _BOILERPLATE_RATIONALE_PATTERNS):
+            boilerplate_found = True
+            per_cand_scores.append(0.20)
+            continue
+        if len(rat) < 25:
+            too_short_found = True
+            per_cand_scores.append(0.45)
+            continue
+        norm_rat = re.sub(r"\s+", " ", low)
+        if norm_rat in seen_rationales:
+            # Penalizza Micro CoT copiate identiche su candidati diversi
+            per_cand_scores.append(0.35)
+            continue
+        seen_rationales.append(norm_rat)
+
+        has_greek = bool(re.search(r"[\u0370-\u03ff\u1f00-\u1fff]", rat))
+        has_phil_cue = any(cue in low for cue in _GENERAL_PHILOLOGY_CUES) or any(
+            cue in low
+            for ax in ("grammatica", "sintassi", "spazio", "alternative")
+            for cue in DATASET_REASONING_AXES[ax]["cues"][:10]
+        )
+        score = 0.60 + (0.20 if has_greek else 0.0) + (0.20 if has_phil_cue else 0.0)
+        per_cand_scores.append(min(1.0, score))
+
+    if any(not str(getattr(c, "rationale", "") or "").strip() for c in top_slice):
+        notes.append("Alcuni candidati Top-3 sono privi di `rationale` (Micro CoT).")
+    if boilerplate_found:
+        notes.append("Rilevate frasi fatte generiche nella Micro CoT (`rationale`).")
+    if too_short_found:
+        notes.append("Micro CoT troppo sintetica (<25 caratteri) su alcuni candidati.")
+    if len(seen_rationales) < sum(1 for c in top_slice if str(getattr(c, "rationale", "") or "").strip()) and not boilerplate_found:
+        notes.append("Micro CoT duplicata tra candidati distinti: rendi il confronto differenziale.")
+
+    return sum(per_cand_scores) / len(top_slice), notes
+
+
 def score_dataset_reasoning_alignment(
     reasoning: str,
     motivation_tags: Sequence[str] | str | None = None,
@@ -933,12 +1211,12 @@ def score_dataset_reasoning_alignment(
     text_categories: Sequence[str] | str | None = None,
 ) -> tuple[float, list[str], dict[str, float]]:
     """
-    Valuta in modo deterministico l'allineamento della CoT (`philological_reasoning` +
-    `rationale` Top-3) alle categorie/assi di ragionamento del dataset strutturato:
-    - Sostanza del ragionamento (peso 0.20)
-    - Copertura degli assi attivi in `motivation_tags` (peso 0.40)
+    Valuta in modo deterministico l'allineamento di Macro CoT (`philological_reasoning`) e
+    Micro CoT (`rationale` Top-3) rispetto a tutte le 7 categorie filologiche del dataset:
+    - Sostanza e articolazione della Macro CoT (peso 0.15)
+    - Copertura di TUTTE le categorie richieste in `REQUIRED_COT_AXES` con peso 1.5x sugli assi prioritari (peso 0.40)
     - Ancoraggio lessicale/filologico alle annotazioni di riferimento (peso 0.25)
-    - Copertura della CoT di 2° livello nei candidati Top-3 (peso 0.15)
+    - Qualità specifica e anti-boilerplate della Micro CoT nei Top-3 candidati (peso 0.20)
     Restituisce `(score in [0.0, 1.0], note_di_feedback, axis_breakdown)`.
     """
     clean_reasoning = (reasoning or "").strip()
@@ -957,46 +1235,50 @@ def score_dataset_reasoning_alignment(
         strip_diacritics_flag=True,
     )
 
-    # 1. Sostanza (peso 0.20)
-    if len(clean_reasoning) >= 60:
-        substance_score = 0.20
+    # 1. Sostanza (peso 0.15)
+    if len(clean_reasoning) >= 120:
+        substance_score = 0.15
+    elif len(clean_reasoning) >= 60:
+        substance_score = 0.11
     elif len(clean_reasoning) >= 25:
-        substance_score = 0.10
+        substance_score = 0.06
         feedback_notes.append(
-            "Il ragionamento filologico di 1° livello è sintetico (<60 caratteri)."
+            "La Macro CoT (`philological_reasoning`) è troppo sintetica rispetto alle 7 categorie."
         )
     else:
         substance_score = 0.0
         feedback_notes.append(
-            "Manca un ragionamento filologico articolato lungo gli assi richiesti."
+            "Manca una Macro CoT articolata lungo le categorie filologiche richieste."
         )
 
-    # 2. Copertura degli assi attivi in motivation_tags (peso 0.40)
-    active_axes = _normalize_motivation_tag_list(motivation_tags)
-    if not active_axes:
-        active_axes = ["spazio", "grammatica", "sintassi"]
-
+    # 2. Copertura di TUTTE le categorie richieste (peso 0.40; 1.5x sugli assi attivi in motivation_tags)
+    priority_axes = set(_normalize_motivation_tag_list(motivation_tags))
     axis_breakdown: dict[str, float] = {}
     missed_axes: list[str] = []
-    for axis in active_axes:
+    weighted_sum = 0.0
+    total_weight = 0.0
+
+    for axis in REQUIRED_COT_AXES:
         axis_meta = DATASET_REASONING_AXES[axis]
         cues = axis_meta["cues"]
         hits = sum(1 for cue in cues if cue in combined_lower)
         label_hit = axis_meta["label"].split()[0].lower() in combined_lower
         if hits >= 2 or (hits >= 1 and label_hit):
-            axis_breakdown[axis] = 1.0
-        elif hits == 1:
-            axis_breakdown[axis] = 0.6
+            ax_val = 1.0
+        elif hits == 1 or label_hit:
+            ax_val = 0.6
         else:
-            axis_breakdown[axis] = 0.0
-            missed_axes.append(f"'{axis_meta['label']}' ({axis_meta['focus']})")
+            ax_val = 0.0
+            missed_axes.append(f"'{axis_meta['label']}'")
+        axis_breakdown[axis] = ax_val
+        w = 1.5 if axis in priority_axes else 1.0
+        weighted_sum += w * ax_val
+        total_weight += w
 
-    axis_coverage_score = 0.40 * (
-        sum(axis_breakdown.values()) / max(1, len(active_axes))
-    )
+    axis_coverage_score = 0.40 * (weighted_sum / max(1e-6, total_weight))
     if missed_axes:
         feedback_notes.append(
-            f"Assi di ragionamento trascurati nella CoT: {'; '.join(missed_axes)}."
+            f"Assi di ragionamento trascurati nella CoT: {', '.join(missed_axes)}."
         )
 
     # 3. Ancoraggio alle note filologiche di riferimento (peso 0.25)
@@ -1038,23 +1320,14 @@ def score_dataset_reasoning_alignment(
         )
         ref_grounding_score = 0.25 * base_score
 
-    # 4. Copertura della CoT di 2° livello nei candidati Top-3 (peso 0.15)
-    top_slice = list((candidates or ())[:3])
-    if top_slice:
-        rationale_ratio = sum(
-            1 for c in top_slice if str(getattr(c, "rationale", "") or "").strip()
-        ) / len(top_slice)
-        rationale_score = 0.15 * rationale_ratio
-        if rationale_ratio < 1.0:
-            feedback_notes.append(
-                "Alcuni candidati Top-3 sono privi di `rationale` (CoT di 2° livello)."
-            )
-    else:
-        rationale_score = 0.0
+    # 4. Qualità specifica e anti-boilerplate della Micro CoT nei Top-3 (peso 0.20)
+    micro_quality, micro_notes = _score_micro_cot_quality(candidates)
+    micro_cot_score = 0.20 * micro_quality
+    feedback_notes.extend(micro_notes)
 
     total = min(
         1.0,
-        max(0.0, substance_score + axis_coverage_score + ref_grounding_score + rationale_score),
+        max(0.0, substance_score + axis_coverage_score + ref_grounding_score + micro_cot_score),
     )
     return float(total), feedback_notes, axis_breakdown
 
@@ -1187,18 +1460,16 @@ class GuidedReasoningTeacher(GreekRAGInfiller):
         )
 
     def _build_steering_addendum(self, guidance: dict[str, Any]) -> str:
-        """Costruisce un addendum di steering pulito basato sugli assi attivi dell'esempio."""
-        tags = guidance.get("motivation_tags") or []
+        """Costruisce un addendum di steering che impone tutte le 7 categorie nella Macro CoT e Micro CoT specifiche."""
+        priority_set = set(guidance.get("motivation_tags") or ())
         axis_lines = [
-            f"- {DATASET_REASONING_AXES[t]['label']}: {DATASET_REASONING_AXES[t]['focus']}"
-            for t in tags
-            if t in DATASET_REASONING_AXES
+            (
+                f"- {'[PRIORITARIO] ' if ax in priority_set else ''}"
+                f"{DATASET_REASONING_AXES[ax]['label']}: {DATASET_REASONING_AXES[ax]['focus']}"
+            )
+            for ax in REQUIRED_COT_AXES
+            if ax in DATASET_REASONING_AXES
         ]
-        if not axis_lines:
-            axis_lines = [
-                f"- {DATASET_REASONING_AXES[t]['label']}: {DATASET_REASONING_AXES[t]['focus']}"
-                for t in ("spazio", "grammatica", "sintassi")
-            ]
 
         cues_parts: list[str] = []
         if guidance.get("space_note"):
@@ -1211,13 +1482,14 @@ class GuidedReasoningTeacher(GreekRAGInfiller):
             cues_parts.append(f"Contesto dell'opera: {guidance['macro_context_note'][:180]}")
 
         lines = [
-            "GUIDA DI RAGIONAMENTO PER QUESTO ESEMPIO DI TRAINING (distilla una CoT rigorosa "
-            "giustificandola solo con evidenze osservabili nel frammento, nei vincoli di lacuna "
-            "e nei passi paralleli, senza citare note esterne né codici diplomatici di tracce):",
+            "GUIDA DI RAGIONAMENTO PER QUESTO ESEMPIO DI TRAINING (distilla una Macro CoT strutturata su "
+            "TUTTI i 7 assi seguenti e una Micro CoT specifica per ciascun candidato, giustificandole solo "
+            "con evidenze osservabili nel frammento, nei vincoli di lacuna e nei passi paralleli, senza citare "
+            "note esterne né codici diplomatici di tracce; VIETA frasi fatte generiche nei `rationale`):",
             *axis_lines,
         ]
         if cues_parts:
-            lines.append("Elementi filologici chiave da verificare ed esplicitare nella CoT:")
+            lines.append("Elementi filologici chiave da verificare ed esplicitare nella Macro e Micro CoT:")
             lines.extend(f"  * {p}" for p in cues_parts)
         return "\n".join(lines)
 
@@ -1396,14 +1668,14 @@ def _evaluate_prediction_components(
     gold_norms: list[str] = []
     for raw_t in raw_targets:
         t_norm = normalize_greek(str(raw_t), case_folding="fold", strip_diacritics_flag=True)
-        t_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", t_norm).strip()
+        t_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]+", " ", t_norm).strip()
         if t_norm and t_norm not in gold_norms:
             gold_norms.append(t_norm)
 
     if not gold_norms:
         gold = getattr(example, "gold_supplement", "") or ""
         gold_norm = normalize_greek(gold, case_folding="fold", strip_diacritics_flag=True)
-        gold_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", gold_norm).strip()
+        gold_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]+", " ", gold_norm).strip()
         if gold_norm:
             gold_norms.append(gold_norm)
 
@@ -1414,7 +1686,7 @@ def _evaluate_prediction_components(
     alt_norms: list[str] = []
     for raw_alt in getattr(example, "gold_alternatives", None) or []:
         a_norm = normalize_greek(str(raw_alt), case_folding="fold", strip_diacritics_flag=True)
-        a_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", a_norm).strip()
+        a_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]+", " ", a_norm).strip()
         if a_norm and a_norm not in gold_norms and a_norm not in alt_norms:
             alt_norms.append(a_norm)
 
@@ -1422,8 +1694,8 @@ def _evaluate_prediction_components(
     if not raw_cands:
         return {"valid": False, "score": 0.0, "gold_norm": gold_norm, "no_cands": True}
 
-    min_chars = int(getattr(example, "min_chars", len(gold_norm)))
-    max_chars = int(getattr(example, "max_chars", len(gold_norm)))
+    min_chars = int(getattr(example, "min_chars", _greek_char_len(gold_norm)))
+    max_chars = int(getattr(example, "max_chars", _greek_char_len(gold_norm)))
 
     norm_supps: list[str] = []
     valid_len_count = 0
@@ -1433,11 +1705,11 @@ def _evaluate_prediction_components(
             case_folding="fold",
             strip_diacritics_flag=True,
         )
-        s_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]", "", s_norm).strip()
+        s_norm = re.sub(r"[\s\u200B-\u200D\uFEFF]+", " ", s_norm).strip()
         if not s_norm:
             continue
         norm_supps.append(s_norm)
-        if min_chars <= len(strip_diacritics(s_norm)) <= max_chars:
+        if min_chars <= _greek_char_len(s_norm) <= max_chars:
             valid_len_count += 1
 
     if not norm_supps:
@@ -1962,8 +2234,14 @@ def main() -> None:
     parser.add_argument(
         "--split-manifest",
         type=str,
-        default="eval/results/rag_test_split_25_75.json",
+        default="eval/results/rag_test_split_20_80.json",
         help="Percorso al manifest JSON dello split train/test disgiunto (creato se assente)",
+    )
+    parser.add_argument(
+        "--difficulties",
+        type=str,
+        default=None,
+        help="Livelli di difficoltà ammessi nel trainset separati da virgola (es. '1,2')",
     )
     parser.add_argument(
         "--train-ratio",
@@ -2058,8 +2336,9 @@ def main() -> None:
     lm_kwargs: dict[str, Any] = {"checkpoint": args.lm, "backend": args.backend}
     if args.reasoning_effort is not None:
         lm_kwargs["reasoning_effort"] = args.reasoning_effort
-    if args.max_tokens is not None:
-        lm_kwargs["max_tokens"] = args.max_tokens
+    eff_max_tokens = args.max_tokens if args.max_tokens is not None else (3072 if args.rag_test_csv else None)
+    if eff_max_tokens is not None:
+        lm_kwargs["max_tokens"] = eff_max_tokens
     lm = build_dspy_lm(**lm_kwargs)
 
     if args.rag_test_csv:
@@ -2101,6 +2380,18 @@ def main() -> None:
             )
 
         selected_train = list(train_cases)
+        if args.difficulties:
+            allowed_diffs = {
+                int(d.strip())
+                for d in args.difficulties.split(",")
+                if d.strip().isdigit()
+            }
+            if allowed_diffs:
+                selected_train = [c for c in selected_train if c.difficulty in allowed_diffs]
+                print(
+                    f"[DSPy Optimizer] Filtrato trainset su difficoltà {sorted(allowed_diffs)}: "
+                    f"{len(selected_train)}/{len(train_cases)} casi."
+                )
         if args.max_train_cases is not None and 0 < int(args.max_train_cases) < len(selected_train):
             rng = random.Random(args.seed)
             rng.shuffle(selected_train)

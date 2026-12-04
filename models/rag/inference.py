@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
+import json
 import math
 import re
 import threading
@@ -41,7 +43,7 @@ from backend.core.preprocess import (
 from models.bert.finetuning import get_model_config
 from models.bert.inference.predict import fill_mask
 from models.bert.inference.vocab import (
-    check_tlg_attestation,
+    check_tlg_attestation_detailed,
     get_normalized_vocab,
     normalize_for_tlg_lookup,
 )
@@ -80,6 +82,8 @@ from models.rag.retriever import (
 from models.rag.signatures import GreekCandidate, format_gap_constraints
 
 _COMPILED_MODULE_CACHE: dict[str, GreekRAGInfiller] = {}
+_COMPILED_PROGRAM_STATE_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
+_COMPILED_PROGRAM_STATE_LOCK = threading.Lock()
 # Condivide la cache LRU unificata con SuggestionsService e GreekBertEmbedder per evitare copie duplicate in RAM
 _LOCAL_MLM_CACHE = shared_bert_cache.cache
 # Temperatura softmax calibrata per amplificare il distacco percentuale dei candidati con doppia attestazione
@@ -143,6 +147,50 @@ def calibrate_candidate_attestation_score(
     return float(base_score + delta), tier
 
 
+def _load_compiled_program_state_cached(ckpt_path: Path) -> dict[str, Any]:
+    """Carica e memorizza in cache thread-safe lo stato JSON di un programma DSPy compilato."""
+    resolved = str(ckpt_path.resolve())
+    mtime_ns = ckpt_path.stat().st_mtime_ns
+    cache_key = (resolved, mtime_ns)
+    with _COMPILED_PROGRAM_STATE_LOCK:
+        cached = _COMPILED_PROGRAM_STATE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        state = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        if len(_COMPILED_PROGRAM_STATE_CACHE) >= 8:
+            _COMPILED_PROGRAM_STATE_CACHE.clear()
+        _COMPILED_PROGRAM_STATE_CACHE[cache_key] = state
+        return state
+
+
+def _adapt_compiled_demos_for_no_rag(infiller: GreekRAGInfiller) -> None:
+    """
+    Quando un programma DSPy compilato viene usato in modalità No-RAG (`top_k_passages=0`),
+    svuota `retrieved_passages` nei `demos` caricati e rimuove eventuali clausole sui passi
+    paralleli dalla CoT di esempio per mantenere puramente parametrico il confronto No-RAG.
+    """
+    for predictor in infiller.predictors():
+        demos = getattr(predictor, "demos", None)
+        if not demos:
+            continue
+        adapted_demos: list[dict[str, Any]] = []
+        for demo in demos:
+            demo_dict = dict(demo.toDict()) if hasattr(demo, "toDict") else dict(demo)
+            if "retrieved_passages" in demo_dict:
+                demo_dict["retrieved_passages"] = []
+            reasoning = demo_dict.get("philological_reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                cleaned_cot = re.sub(
+                    r"\s*Attestazioni(?:\s+e\s+luoghi\s+paralleli)?\s*:[^.]*\.(?:\s|$)",
+                    " ",
+                    reasoning,
+                    flags=re.IGNORECASE,
+                )
+                demo_dict["philological_reasoning"] = re.sub(r"\s+", " ", cleaned_cot).strip()
+            adapted_demos.append(demo_dict)
+        predictor.demos = adapted_demos
+
+
 def _load_or_create_infiller(
     retriever: GreekHybridRetriever | None,
     top_k_passages: int = RAG_TOP_K_PASSAGES,
@@ -157,7 +205,11 @@ def _load_or_create_infiller(
     if compiled_program_path:
         ckpt_path = Path(compiled_program_path)
         if ckpt_path.exists():
-            infiller.load(str(ckpt_path))
+            state = _load_compiled_program_state_cached(ckpt_path)
+            # Carica da una deep copy in memoria evitando riletture/parsing JSON a ogni chiamata
+            infiller.load_state(copy.deepcopy(state))
+            if retriever is None or top_k_passages <= 0:
+                _adapt_compiled_demos_for_no_rag(infiller)
     return infiller
 
 
@@ -1462,25 +1514,41 @@ def fill_mask_rag(
             else []
         )
 
-        # Intercetta l'attestazione TLG sia dal lookup lessicale sull'intero TLG sia dai documenti RAG recuperati
-        lex_attested, recon_word = check_tlg_attestation(
+        # Intercetta l'attestazione TLG parola-per-parola sia dal lessico TLG sia dai documenti RAG recuperati
+        tlg_detail = check_tlg_attestation_detailed(
             supplement=norm_key,
             word_prefix=word_prefix,
             word_suffix=word_suffix,
             vocab=tlg_vocab,
         )
+        lex_attested = bool(tlg_detail["tlg_attested"])
+        recon_word = str(tlg_detail["reconstructed_word"])
         corpus_tlg_attested = any(
             str(a.get("corpus_id", "")).strip().lower().startswith("tlg")
             for a in atts
         )
-        if (
-            corpus_tlg_attested
-            and atts
-            and atts[0].get("attested_form")
-            and normalize_for_tlg_lookup(str(atts[0]["attested_form"]))
-            == normalize_for_tlg_lookup(recon_word)
-        ):
-            recon_word = str(atts[0]["attested_form"]).lower()
+        if corpus_tlg_attested and atts and atts[0].get("attested_form"):
+            att_form_raw = str(atts[0]["attested_form"])
+            att_tokens_norm = " ".join(
+                t
+                for t in (
+                    normalize_for_tlg_lookup(tok)
+                    for tok in re.split(r"\s+", att_form_raw.strip())
+                    if tok
+                )
+                if t
+            )
+            recon_tokens_norm = " ".join(
+                t
+                for t in (
+                    normalize_for_tlg_lookup(tok)
+                    for tok in re.split(r"\s+", recon_word.strip())
+                    if tok
+                )
+                if t
+            )
+            if att_tokens_norm and att_tokens_norm == recon_tokens_norm:
+                recon_word = att_form_raw.lower()
 
         is_tlg_attested = bool(lex_attested or corpus_tlg_attested)
         calibrated_score, att_tier = calibrate_candidate_attestation_score(
@@ -1497,6 +1565,7 @@ def fill_mask_rag(
             "tlg_attested": is_tlg_attested,
             "reconstructed_word": recon_word,
             "attestation_tier": att_tier,
+            "word_attestations": tlg_detail.get("word_attestations", []),
         }
         calibrated_pool.append((norm_key, effective_score, is_valid_len))
 
@@ -1644,6 +1713,7 @@ def fill_mask_rag(
             "effective_backend": effective_backend,
             "effective_model": effective_model,
             "fallback_triggered": fallback_triggered,
+            "trace_id": trace_recorder.trace_id if trace_recorder is not None else None,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "usage": usage_collector.summary(),
             "lexicon_calibrated": should_calibrate_lexicon,

@@ -65,8 +65,12 @@ class GreekCandidate(BaseModel):
     rationale: str = Field(
         default="",
         description=(
-            "CoT di secondo livello (1 frase breve, max 15-20 parole): spiega perché questo "
-            "specifico supplemento è plausibile per morfologia, sintassi, semantica o attestazione nei passi paralleli."
+            "CoT di 2° livello (Micro CoT specifica per questo singolo candidato, 25-45 parole): "
+            "indica la parola greca ricostruita (`word_prefix + supplement + word_suffix`) con il numero "
+            "esatto di lettere, l'analisi morfologica (caso/genere/numero o tempo/modo/persona), "
+            "l'accordo sintattico/lessicale nel brano (ed eventuali riscontri nei `retrieved_passages`) "
+            "e la giustificazione differenziale rispetto agli altri candidati. "
+            "VIETATO usare formule generiche o ripetitive (es. 'conforme a spazio, sintassi e contesto')."
         ),
     )
     attestations: list[CorpusAttestation] = Field(
@@ -83,15 +87,16 @@ class GreekInfillingSignature(dspy.Signature):
     Quando `text_category` specifica una o più categorie TLG (`<cla>`), calibra le ipotesi su
     lessico tecnico, registro stilistico, coloritura dialettale e struttura metrica o prosastica del genere;
     se `text_category` indica `Non specificata`, mantieni un approccio filologico neutro guidato dal contesto.
-    Articola il ragionamento su due livelli:
-    1) `philological_reasoning` (CoT di 1° livello): analisi strutturata lungo gli assi filologici osservabili
-       pertinenti al caso: (a) Spazio e vincoli paleografico-testuali (conteggio in scriptio continua,
-       compatibilità con eventuali affissi/lettere superstiti, elisioni e crasi, senza inventare tracce
-       diplomatiche non presenti nell'input), (b) Grammatica e morfologia, (c) Sintassi e reggenze,
-       (d) Attestazioni e luoghi paralleli in `retrieved_passages`, (e) Contesto micro e macro dell'opera
-       e genere in `text_category`;
-    2) `rationale` in ciascun `GreekCandidate` (CoT di 2° livello): spiegazione puntuale e concisa del perché
-       quella singola integrazione è plausibile per colmare la lacuna.
+    Articola il ragionamento su due livelli (Macro CoT e Micro CoT) coprendo SEMPRE tutte le categorie filologiche:
+    1) `philological_reasoning` (Macro CoT di 1° livello): analisi strutturata obbligatoriamente su tutte e 7 le sezioni:
+       - `Spazio:` conteggio esatto delle lettere attese e struttura inter- o intra-parola;
+       - `Vincoli testuali:` fenomeni paleografico-testuali osservabili (scriptio continua, lettere superstiti/affissi, elisioni, crasi; NON inventare mai tracce materiali d'inchiostro non presenti nell'input);
+       - `Grammatica e sintassi:` morfologia flessiva richiesta (caso, genere, numero, tempo, modo) e reggenze/strutture del periodo;
+       - `Attestazioni e luoghi paralleli:` riscontri lessicali o formulari nei `retrieved_passages` (o costrutti attestati della lingua greca se `retrieved_passages` è vuoto, senza inventare citazioni);
+       - `Contesto:` coerenza micro-contestuale nel periodo e registro/lessico macro-contestuale coerente con `text_category`;
+       - `Alternative plausibili:` confronto differenziale tra il candidato prioritario e le principali alternative compatibili con lo spazio;
+       - `Motivazione principale:` sintesi dei criteri decisivi per la scelta finale.
+    2) `rationale` in ciascun `GreekCandidate` (Micro CoT di 2° livello): analisi specifica e differenziale della singola forma ricostruita (morfologia, sintassi, lessico/paralleli, confronto con gli altri candidati), evitando rigorosamente frasi fatte generiche.
     Restituisci in `supplement` esclusivamente i caratteri greci che sostituiscono `[...]`."""
 
     context_with_gap: str = dspy.InputField(
@@ -120,15 +125,15 @@ class GreekInfillingSignature(dspy.Signature):
 
     philological_reasoning: str = dspy.OutputField(
         desc=(
-            "CoT di 1° livello (3-5 frasi concise): ragionamento filologico strutturato sugli assi osservabili "
-            "(spazio/affissi/ortografia, grammatica e morfologia, sintassi, attestazioni/luoghi paralleli nei "
-            "`retrieved_passages`, contesto micro e macro) prima di proporre i candidati."
+            "Macro CoT di 1° livello strutturata su tutte e 7 le categorie: "
+            "`Spazio:`, `Vincoli testuali:`, `Grammatica e sintassi:`, "
+            "`Attestazioni e luoghi paralleli:`, `Contesto:`, `Alternative plausibili:` e `Motivazione principale:`."
         )
     )
     candidates: list[GreekCandidate] = dspy.OutputField(
         desc=(
             "Lista ordinata di K supplementi candidati in greco antico che rispettano la lunghezza della lacuna, "
-            "ciascuno corredato dal proprio `rationale` (CoT di 2° livello)."
+            "ciascuno corredato dalla propria Micro CoT specifica e non ripetitiva (`rationale`)."
         )
     )
 
