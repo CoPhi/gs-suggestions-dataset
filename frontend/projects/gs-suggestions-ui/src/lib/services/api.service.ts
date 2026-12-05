@@ -59,23 +59,6 @@ export class ApiService {
     });
   }
 
-  private buildOptionalRequestFields(options?: HitlRefinementOptions): Record<string, any> {
-    const extra: Record<string, any> = {};
-    if (options?.human_feedback && options.human_feedback.trim()) {
-      extra['human_feedback'] = options.human_feedback.trim();
-    }
-    if (options?.rejected_candidates && options.rejected_candidates.length > 0) {
-      extra['rejected_candidates'] = options.rejected_candidates;
-    }
-    if (options?.use_rag) {
-      extra['use_rag'] = true;
-    }
-    if (options?.session_id && options.session_id.trim()) {
-      extra['session_id'] = options.session_id.trim();
-    }
-    return extra;
-  }
-
   generateSuggestion(
     model_id: string,
     context: string,
@@ -83,26 +66,22 @@ export class ApiService {
     num_predictions: number,
     options?: HitlRefinementOptions
   ): Observable<SuggestionInterface[]> {
-    const extra = this.buildOptionalRequestFields(options);
-    // Se sono presenti esempi few-shot manuali (demos), usa POST JSON per evitare limiti di URL;
-    // altrimenti mantiene GET /predictions per piena retrocompatibilità.
-    if (options?.demos && options.demos.length > 0) {
-      const body: Record<string, any> = {
-        model_id,
-        context,
-        num_tokens,
-        num_predictions,
-        demos: options.demos,
-        ...extra,
-      };
-      return this.http.post<{ predictions: SuggestionInterface[] }>(`${this.apiUrl}/predictions`, body, {
-        responseType: 'json',
-      }).pipe(
-        map(response => response.predictions)
-      );
+    // Costruisce i query params mantenendo invariata la firma base e aggiungendo
+    // opzionalmente i vincoli Human-in-the-loop (Fase 2) e il session_id solo quando valorizzati.
+    const params: Record<string, any> = { model_id, context, num_tokens, num_predictions };
+    if (options?.human_feedback && options.human_feedback.trim()) {
+      params['human_feedback'] = options.human_feedback.trim();
+    }
+    if (options?.rejected_candidates && options.rejected_candidates.length > 0) {
+      params['rejected_candidates'] = options.rejected_candidates;
+    }
+    if (options?.use_rag) {
+      params['use_rag'] = true;
+    }
+    if (options?.session_id && options.session_id.trim()) {
+      params['session_id'] = options.session_id.trim();
     }
 
-    const params: Record<string, any> = { model_id, context, num_tokens, num_predictions, ...extra };
     return this.http.get<{ predictions: SuggestionInterface[] }>(`${this.apiUrl}/predictions`, {
       params,
       responseType: 'json',
@@ -121,24 +100,20 @@ export class ApiService {
     num_predictions: number,
     options?: HitlRefinementOptions
   ): Observable<ModelPredictionResultInterface[]> {
-    const extra = this.buildOptionalRequestFields(options);
-    if (options?.demos && options.demos.length > 0) {
-      const body: Record<string, any> = {
-        model_ids,
-        context,
-        num_tokens,
-        num_predictions,
-        demos: options.demos,
-        ...extra,
-      };
-      return this.http.post<{ results: ModelPredictionResultInterface[] }>(`${this.apiUrl}/predictions/batch`, body, {
-        responseType: 'json',
-      }).pipe(
-        map(response => response.results)
-      );
+    const params: Record<string, any> = { model_ids, context, num_tokens, num_predictions };
+    if (options?.human_feedback && options.human_feedback.trim()) {
+      params['human_feedback'] = options.human_feedback.trim();
+    }
+    if (options?.rejected_candidates && options.rejected_candidates.length > 0) {
+      params['rejected_candidates'] = options.rejected_candidates;
+    }
+    if (options?.use_rag) {
+      params['use_rag'] = true;
+    }
+    if (options?.session_id && options.session_id.trim()) {
+      params['session_id'] = options.session_id.trim();
     }
 
-    const params: Record<string, any> = { model_ids, context, num_tokens, num_predictions, ...extra };
     return this.http.get<{ results: ModelPredictionResultInterface[] }>(`${this.apiUrl}/predictions/batch`, {
       params,
       responseType: 'json',

@@ -277,52 +277,6 @@ class FeedbackResponse(BaseModel):
     status: str = "saved"
 
 
-class ManualFewShotDemo(BaseModel):
-    """Singolo esempio few-shot manuale iniettato a inference time (scheda semplificata o payload raw DSPy)."""
-
-    context_with_gap: str = Field(..., min_length=1, max_length=2000)
-    supplement: str | None = Field(default=None, max_length=256)
-    alternatives: List[str] | None = None
-    philological_reasoning: str | None = Field(default=None, max_length=4000)
-    rationale: str | None = Field(default=None, max_length=1000)
-    retrieved_passages: List[str] | None = None
-    text_category: str | None = None
-    text_categories: List[str] | None = None
-    gap_constraints: str | None = None
-    num_candidates: int | None = Field(default=None, ge=1, le=20)
-    candidates: List[dict[str, Any]] | None = None
-
-
-class PredictionRequest(BaseModel):
-    """Payload JSON per `POST /predictions` con supporto a esempi few-shot manuali (`demos`)."""
-
-    model_id: str
-    context: str = Field(..., max_length=512)
-    num_predictions: PredictionCount
-    num_tokens: int | None = Field(default=None, ge=1, le=10)
-    human_feedback: str | None = Field(default=None, max_length=512)
-    rejected_candidates: List[str] | None = None
-    use_rag: bool | None = None
-    session_id: str | None = Field(default=None, max_length=128)
-    text_categories: List[str] | None = None
-    demos: List[ManualFewShotDemo] | None = Field(default=None, max_length=12)
-
-
-class BatchPredictionRequest(BaseModel):
-    """Payload JSON per `POST /predictions/batch` con supporto a esempi few-shot manuali (`demos`)."""
-
-    model_ids: List[str] = Field(..., min_length=1)
-    context: str = Field(..., max_length=512)
-    num_predictions: PredictionCount
-    num_tokens: int | None = Field(default=None, ge=1, le=10)
-    human_feedback: str | None = Field(default=None, max_length=512)
-    rejected_candidates: List[str] | None = None
-    use_rag: bool | None = None
-    session_id: str | None = Field(default=None, max_length=128)
-    text_categories: List[str] | None = None
-    demos: List[ManualFewShotDemo] | None = Field(default=None, max_length=12)
-
-
 class ModelType(str, Enum):
     NGRAMS = "Ngrams"
     BERT = "BERT"

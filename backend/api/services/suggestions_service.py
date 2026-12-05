@@ -37,7 +37,6 @@ from models.bert.inference.vocab import (
     postprocess_tlg_attestations,
 )
 from models.rag.categories import normalize_text_categories
-from models.rag.icl import normalize_manual_demos
 from backend.core.preprocess import normalize_greek, test_case_contains_lacuna
 
 LACUNA_PATTERN = r"\S*\[.*?\]\S*"
@@ -249,7 +248,6 @@ class SuggestionsService:
         use_rag: bool = False,
         session_id: str | None = None,
         text_categories: list[str] | None = None,
-        demos: list[dict[str, Any]] | None = None,
     ) -> list[dict]:
         self._validate_context(context)
         normalized_categories = (
@@ -257,12 +255,6 @@ class SuggestionsService:
             if text_categories is not None
             else []
         )
-        normalized_demos: list[dict[str, Any]] | None = None
-        if demos:
-            try:
-                normalized_demos = normalize_manual_demos(demos)
-            except ValueError as exc:
-                raise InvalidContextError(str(exc)) from exc
         model = await self._fetch_model(model_id)
         model_type = model.get("TYPE")
 
@@ -330,8 +322,6 @@ class SuggestionsService:
                         rag_extra["session_id"] = session_id
                     if normalized_categories:
                         rag_extra["text_categories"] = normalized_categories
-                    if normalized_demos:
-                        rag_extra["demos"] = normalized_demos
                     predictions = await self._predict_rag(
                         model,
                         context,
@@ -419,7 +409,6 @@ class SuggestionsService:
         use_rag: bool = False,
         session_id: str | None = None,
         text_categories: list[str] | None = None,
-        demos: list[dict[str, Any]] | None = None,
     ) -> list[dict]:
         """
         Esegue in parallelo l'inferenza su più modelli sincronizzando il rilascio delle risposte
@@ -432,12 +421,6 @@ class SuggestionsService:
             if text_categories is not None
             else []
         )
-        normalized_demos: list[dict[str, Any]] | None = None
-        if demos:
-            try:
-                normalized_demos = normalize_manual_demos(demos)
-            except ValueError as exc:
-                raise InvalidContextError(str(exc)) from exc
         unique_ids = list(dict.fromkeys(mid.strip() for mid in model_ids if mid and mid.strip()))
         if not unique_ids:
             return []
@@ -455,8 +438,6 @@ class SuggestionsService:
                     extra_pred_kwargs["session_id"] = session_id
                 if normalized_categories:
                     extra_pred_kwargs["text_categories"] = normalized_categories
-                if normalized_demos:
-                    extra_pred_kwargs["demos"] = normalized_demos
                 preds = await self.get_predictions(
                     model_id=mid,
                     context=context,
@@ -727,7 +708,6 @@ class SuggestionsService:
         rejected_candidates: list[str] | None = None,
         session_id: str | None = None,
         text_categories: list[str] | None = None,
-        demos: list[dict[str, Any]] | None = None,
     ) -> list[dict]:
         """Genera predizioni usando il sistema DSPy RAG specificato dal modello."""
         from models.rag.inference import fill_mask_rag
@@ -758,8 +738,6 @@ class SuggestionsService:
             rag_kwargs["session_id"] = session_id.strip()
         if text_categories:
             rag_kwargs["text_categories"] = list(text_categories)
-        if demos:
-            rag_kwargs["demos"] = list(demos)
         if model.get("_id") is not None:
             rag_kwargs["model_id"] = str(model["_id"])
 

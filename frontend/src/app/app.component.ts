@@ -885,8 +885,7 @@ export class AppComponent {
       },
       {
         human_feedback: event.human_feedback,
-        rejected_candidates: event.rejected_candidates,
-        ...(event.demos?.length ? { demos: event.demos } : {})
+        rejected_candidates: event.rejected_candidates
       },
       targetTurn.turnId
     );
@@ -900,7 +899,6 @@ export class AppComponent {
       num_tokens: number;
       num_predictions: number;
       use_rag?: boolean;
-      demos?: HitlRefinementOptions['demos'];
     },
     hitlOptions?: HitlRefinementOptions,
     parentTurnId?: string
@@ -941,17 +939,15 @@ export class AppComponent {
     this.activeRefinementTurnId.set(null);
     this.lastGenerationPayload.set(payload);
 
-    const { text: rawText, modelID, modelIDs, num_tokens, num_predictions, use_rag, demos } = payload;
+    const { text: rawText, modelID, modelIDs, num_tokens, num_predictions, use_rag } = payload;
     // Pre-processing a livello di coordinamento: garantisce che la lacuna target con asterischi (*...*)
     // sia convertita nel formato atteso dalle API ([...]) e che eventuali lacune contestuali
     // in parentesi quadre non vengano scambiate per il target. L'operazione è idempotente.
     const text = normalizeLacunaeForApi(rawText || '');
 
-    const effectiveDemos = hitlOptions?.demos?.length ? hitlOptions.demos : demos;
     const mergedOptions: HitlRefinementOptions = {
       ...(hitlOptions || {}),
       ...(use_rag ? { use_rag: true } : {}),
-      ...(effectiveDemos?.length ? { demos: effectiveDemos } : {}),
       session_id: sessionId,
     };
 

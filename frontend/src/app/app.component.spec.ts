@@ -1784,27 +1784,4 @@ describe('AppComponent', () => {
     const persistedAfterCloseTurn = await historyService.getChat('older-chat');
     expect(persistedAfterCloseTurn?.updatedAt).toBe(turnCreatedAt);
   });
-
-  it('should forward manual few-shot demos from generateSuggestions to ApiService.generateSuggestion', () => {
-    const fixture = TestBed.createComponent(AppComponent);
-    const app = fixture.componentInstance;
-    fixture.detectChanges();
-
-    const apiSpy = spyOn(app['api'], 'generateSuggestion').and.returnValue(
-      of([{ sentence: 'τοῦτο γε ἀληθές', token_str: 'γε', score: 0.9 }])
-    );
-    const demos = [{ context_with_gap: 'εἰ μόνοϲ ὁ πλημ[..]λῶν', supplement: 'με' }];
-
-    app.generateSuggestions({
-      text: 'τοῦτο *..* ἀληθές',
-      modelID: 'm1',
-      num_tokens: 1,
-      num_predictions: 5,
-      demos,
-    });
-
-    expect(apiSpy).toHaveBeenCalledTimes(1);
-    const callOptions = apiSpy.calls.mostRecent().args[4];
-    expect(callOptions?.demos).toEqual(demos);
-  });
 });

@@ -21,7 +21,6 @@ import {
   isIthacaCheckpoint,
   isLlmRefinementSupported,
   isLocalNeuroLexicalCheckpoint,
-  ManualFewShotDemoInterface,
   modelType,
   PromptGenerateEvent,
   PromptValidationErrorEvent,
@@ -40,7 +39,6 @@ export interface PromptRefineSubmitEvent {
   num_tokens: number;
   num_predictions: number;
   use_rag?: boolean;
-  demos?: ManualFewShotDemoInterface[];
 }
 
 @Component({
@@ -59,8 +57,6 @@ export class PromptBoxComponent {
   readonly dropdownId = `${this.instanceId}-model-dropdown`;
   readonly manualModalId = `${this.instanceId}-manual-modal`;
   readonly manualModalLabelId = `${this.instanceId}-manual-modal-label`;
-  readonly fewShotModalId = `${this.instanceId}-fewshot-modal`;
-  readonly fewShotModalLabelId = `${this.instanceId}-fewshot-modal-label`;
 
   private readonly notifications = inject(NotificationService, { optional: true });
   private readonly elementRef = inject(ElementRef);
@@ -91,11 +87,6 @@ export class PromptBoxComponent {
 
   isDropdownOpen = signal<boolean>(false);
   isManualModalOpen = signal<boolean>(false);
-  isFewShotModalOpen = signal<boolean>(false);
-  manualDemos = signal<ManualFewShotDemoInterface[]>([]);
-  fewShotEditorTab = signal<'cards' | 'json'>('cards');
-  fewShotJsonDraft = signal<string>('');
-  fewShotError = signal<string | null>(null);
   isCompareMode = model<boolean>(false);
   coupleBertWithRag = signal<boolean>(false);
   selectedModelIds = model<string[]>([]);
@@ -110,20 +101,9 @@ export class PromptBoxComponent {
     this.compactMode()
     && !this.isFocused()
     && !this.isExpandedInteraction()
-    && !this.isFewShotModalOpen()
     && !this.isRefinementMode()
     && !this.hasPromptText()
   );
-  showFewShotButton = computed<boolean>(() => {
-    if (this.manualDemos().length > 0) {
-      return true;
-    }
-    const ids = this.effectiveSelectedIds();
-    return ids.some(id => {
-      const m = this.models().find(item => item._id === id);
-      return m ? isLlmRefinementSupported(m) : false;
-    });
-  });
   effectiveTextareaRows = computed<number>(() => (this.isCompactResting() ? 1 : this.textareaRows()));
 
   effectiveSelectedIds = computed<string[]>(() => {
@@ -407,173 +387,6 @@ export class PromptBoxComponent {
     }
   }
 
-  openFewShotModal(event?: Event) {
-    event?.stopPropagation();
-    this.fewShotError.set(null);
-    if (this.fewShotEditorTab() === 'json' && !this.fewShotJsonDraft().trim()) {
-      this.fewShotJsonDraft.set(JSON.stringify(this.manualDemos(), null, 2));
-    }
-    this.isFewShotModalOpen.set(true);
-  }
-
-  closeFewShotModal(event?: Event) {
-    event?.stopPropagation();
-    this.isFewShotModalOpen.set(false);
-    this.fewShotError.set(null);
-  }
-
-  onFewShotBackdropClick(event: MouseEvent) {
-    const target = event.target as HTMLElement | null;
-    if (target?.classList.contains('prompt-fewshot-modal')) {
-      this.closeFewShotModal();
-    }
-  }
-
-  switchFewShotTab(tab: 'cards' | 'json') {
-    this.fewShotError.set(null);
-    if (tab === 'json') {
-      this.fewShotJsonDraft.set(JSON.stringify(this.manualDemos(), null, 2));
-    }
-    this.fewShotEditorTab.set(tab);
-  }
-
-  updateFewShotJsonDraft(value: string) {
-    this.fewShotJsonDraft.set(value);
-  }
-
-  private hasValidLacunaMarker(text: string): boolean {
-    return TARGET_LACUNA_REGEX.test(text) || /\[(?:\.+|-+|…)\]/u.test(text);
-  }
-
-  addManualDemoFromCard() {
-    this.fewShotError.set(null);
-    if (this.manualDemos().length >= 12) {
-      this.fewShotError.set('È possibile configurare al massimo 12 esempi few-shot.');
-      return;
-    }
-
-    const raw = this.draftDemoForm.getRawValue();
-    const rawCtx = String(raw.context_with_gap || '').trim();
-    const rawSupp = String(raw.supplement || '').trim();
-    if (!rawCtx) {
-      this.fewShotError.set('Inserisci il frammento greco con la lacuna (*...* o [...]).');
-      return;
-    }
-    if (!this.hasValidLacunaMarker(rawCtx)) {
-      this.fewShotError.set('Il contesto dell\'esempio deve contenere una lacuna (*...* o [...]).');
-      return;
-    }
-    if (!rawSupp) {
-      this.fewShotError.set('Inserisci il supplemento greco atteso per l\'esempio.');
-      return;
-    }
-
-    const normalizedCtx = normalizeLacunaeForApi(rawCtx);
-    const demo: ManualFewShotDemoInterface = {
-      context_with_gap: normalizedCtx,
-      supplement: rawSupp,
-    };
-
-    const reasoning = String(raw.philological_reasoning || '').trim();
-    if (reasoning) {
-      demo.philological_reasoning = reasoning;
-    }
-    const passagesRaw = String(raw.retrieved_passages || '').trim();
-    if (passagesRaw) {
-      demo.retrieved_passages = passagesRaw.split(/\r?\n/u).map(s => s.trim()).filter(Boolean);
-    }
-    const textCat = String(raw.text_category || '').trim();
-    if (textCat) {
-      demo.text_category = textCat;
-    }
-    const altsRaw = String(raw.alternatives || '').trim();
-    if (altsRaw) {
-      demo.alternatives = altsRaw.split(/[,;\n]+/u).map(s => s.trim()).filter(Boolean);
-    }
-
-    this.manualDemos.update(list => [...list, demo]);
-    this.draftDemoForm.reset({
-      context_with_gap: '',
-      supplement: '',
-      philological_reasoning: '',
-      retrieved_passages: '',
-      text_category: '',
-      alternatives: '',
-    });
-  }
-
-  removeManualDemo(index: number) {
-    this.manualDemos.update(list => list.filter((_, i) => i !== index));
-    if (this.fewShotEditorTab() === 'json') {
-      this.fewShotJsonDraft.set(JSON.stringify(this.manualDemos(), null, 2));
-    }
-  }
-
-  clearManualDemos() {
-    this.manualDemos.set([]);
-    this.fewShotError.set(null);
-    if (this.fewShotEditorTab() === 'json') {
-      this.fewShotJsonDraft.set('[]');
-    }
-  }
-
-  applyFewShotJson() {
-    this.fewShotError.set(null);
-    const raw = this.fewShotJsonDraft().trim();
-    if (!raw) {
-      this.manualDemos.set([]);
-      return;
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      this.fewShotError.set('JSON non valido: verifica sintassi, virgolette e parentesi.');
-      return;
-    }
-    const rawList = (
-      parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'demos' in parsed
-        ? (parsed as { demos: unknown }).demos
-        : parsed
-    );
-    if (!Array.isArray(rawList)) {
-      this.fewShotError.set('Il JSON deve essere un array di esempi o un oggetto {"demos": [...]}.');
-      return;
-    }
-    if (rawList.length > 12) {
-      this.fewShotError.set('Sono consentiti al massimo 12 esempi few-shot.');
-      return;
-    }
-
-    const validated: ManualFewShotDemoInterface[] = [];
-    for (let i = 0; i < rawList.length; i++) {
-      const item = rawList[i];
-      if (!item || typeof item !== 'object' || Array.isArray(item)) {
-        this.fewShotError.set(`Esempio #${i + 1}: atteso un oggetto JSON.`);
-        return;
-      }
-      const rec = item as Record<string, any>;
-      const ctx = String(rec['context_with_gap'] || rec['context'] || '').trim();
-      if (!ctx || !this.hasValidLacunaMarker(ctx)) {
-        this.fewShotError.set(`Esempio #${i + 1}: 'context_with_gap' mancante o privo di lacuna (*...* / [...]).`);
-        return;
-      }
-      const hasSupp = typeof rec['supplement'] === 'string' && rec['supplement'].trim().length > 0;
-      const hasCands = Array.isArray(rec['candidates']) && rec['candidates'].length > 0;
-      if (!hasSupp && !hasCands) {
-        this.fewShotError.set(`Esempio #${i + 1}: specificare 'supplement' oppure 'candidates'.`);
-        return;
-      }
-      validated.push({
-        ...rec,
-        context_with_gap: normalizeLacunaeForApi(ctx),
-      } as ManualFewShotDemoInterface);
-    }
-
-    this.manualDemos.set(validated);
-    this.fewShotJsonDraft.set(JSON.stringify(validated, null, 2));
-  }
-
   selectModel(id: string) {
     const chosen = this.models().find(m => m._id === id);
     if (this.isRefinementMode() && chosen && !this.isModelRefinementCompatible(chosen)) {
@@ -636,13 +449,9 @@ export class PromptBoxComponent {
     if (this.isManualModalOpen()) {
       this.closeManualModal();
     }
-    if (this.isFewShotModalOpen()) {
-      this.closeFewShotModal();
-    }
   }
 
   form: FormGroup;
-  draftDemoForm: FormGroup;
   private lastRefiningState: boolean | null = null;
 
   constructor() {
@@ -653,14 +462,6 @@ export class PromptBoxComponent {
       }),
       num_tokens: new FormControl<number>(1, { validators: [Validators.required, Validators.min(1), Validators.max(10)] }),
       num_predictions: new FormControl<number>(10, { validators: [Validators.required] }),
-    });
-    this.draftDemoForm = new FormGroup({
-      context_with_gap: new FormControl<string>('', { nonNullable: true }),
-      supplement: new FormControl<string>('', { nonNullable: true }),
-      philological_reasoning: new FormControl<string>('', { nonNullable: true }),
-      retrieved_passages: new FormControl<string>('', { nonNullable: true }),
-      text_category: new FormControl<string>('', { nonNullable: true }),
-      alternatives: new FormControl<string>('', { nonNullable: true }),
     });
 
     // Sincronizza le mutazioni programmatiche del FormGroup con ChangeDetectionStrategy.OnPush
@@ -851,7 +652,6 @@ export class PromptBoxComponent {
         || this.curr_type_model() === 'Ithaca'
         || ids.some(id => supportsLocalUseRag(this.models().find(m => m._id === id)))
       ) && this.coupleBertWithRag();
-      const activeDemos = this.manualDemos().map(d => ({ ...d }));
       this.onRefineSubmit.emit({
         human_feedback: humanFeedback,
         rejected_candidates: rejected,
@@ -860,7 +660,6 @@ export class PromptBoxComponent {
         num_tokens: rawValue.num_tokens,
         num_predictions: Number(rawValue.num_predictions),
         ...(useRag ? { use_rag: true } : {}),
-        ...(activeDemos.length > 0 ? { demos: activeDemos } : {}),
       });
       this.clearForm();
       return;
@@ -918,9 +717,6 @@ export class PromptBoxComponent {
       && this.coupleBertWithRag()
     ) {
       payload.use_rag = true;
-    }
-    if (this.manualDemos().length > 0) {
-      payload.demos = this.manualDemos().map(d => ({ ...d }));
     }
     this.onGenerate.emit(payload);
   }
