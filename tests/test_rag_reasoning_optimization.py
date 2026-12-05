@@ -751,3 +751,36 @@ def test_compiled_program_adapts_demos_for_no_rag_and_formats_wire_prompt(tmp_pa
     full_prompt = "\n".join(str(m["content"]) for m in msgs)
     assert "sin. inf. vert." not in full_prompt
     assert "motivation_tags" not in full_prompt
+
+
+def test_synthesize_clean_gold_reasoning_strict_grounding_alignment():
+    case = _sample_rag_cases()[0]
+    passages = [
+        "[Corpus: tlg | Plut. Adv. Col. 1119f] εἰ μόνος ὁ πλημμελῶν λαλεῖν ὀκνήσειε.",
+    ]
+    cot_grounded = synthesize_clean_gold_reasoning(
+        case,
+        include_attestations=True,
+        retrieved_passages=passages,
+        strict_grounding=True,
+    )
+    assert "tlg | Plut. Adv. Col. 1119f" in cot_grounded
+    assert "Plat. Legg. 795d" not in cot_grounded
+
+    score, notes, breakdown = score_dataset_reasoning_alignment(
+        reasoning=cot_grounded,
+        motivation_tags=case.motivation_tags,
+        reference_reasoning=case.gold_reasoning,
+        space_note=case.space_note,
+        candidates=[
+            GreekCandidate(
+                supplement="με",
+                confidence=0.95,
+                rationale="Ricostruisce πλημμελῶν (2 lettere): participio nominativo maschile singolare concordato con ὁ, preferito a πλημμυρῶν nel contesto polemico.",
+            )
+        ],
+    )
+    assert score >= 0.85
+    for ax in REQUIRED_COT_AXES:
+        assert breakdown[ax] >= 0.6
+    assert not notes

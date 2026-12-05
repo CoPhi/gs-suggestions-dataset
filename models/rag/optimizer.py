@@ -62,6 +62,7 @@ from models.rag.retriever import (
     GreekHybridRetriever,
     get_or_build_default_retriever,
     load_rag_extra_blocks,
+    parse_passage_metadata,
 )
 from models.rag.signatures import GreekCandidate, format_gap_constraints
 
@@ -858,17 +859,114 @@ def _synthesize_candidate_rationale(
     )
 
 
+# Regex per individuare citazioni bibliografiche/papirologiche esterne puntuali (es. Plut. Adv. Col.,
+# PHerc., col. 59, 1122A) così da filtrarle in modalità `strict_grounding=True` ed evitare che i demo
+# insegnino all'LLM a citare opere o colonne non presenti in `context_with_gap` né in `retrieved_passages`.
+_EXTERNAL_BIBLIO_CITATION_RE = re.compile(
+    r"(?:"
+    r"\b(?:PHerc|col|coll|rr|cap|Plut|Plat|Pl|Arist|Xen|Thuc|Dem|Diog|Philod|Isoc|Epic|Epicur|Sext|Lys|Eur|Greg|Dion|Hipp|Hipparch|Strab|Polyb|Epict|Tat|Philo)\."
+    r"|\b(?:PHerc|Phaedo|Adv\.?\s*Col|Euthd|Euthyd|De\s+rhet|Resp|Symp|Phd|Phdr|Grg|Lys|Charm|Men|Prot|Prt|Soph|Cat|Olynth|Hell|Arat|Nub)\b"
+    r"|\b\d{2,4}[a-fA-F]\b"
+    r"|\b\d+\.\d+\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+
+def _clean_display_greek_form(raw_form: str) -> str:
+    """Rimuove eventuali marcatori editoriali `*` preservando la grafia greca leggibile."""
+    return re.sub(r"\*+", "", (raw_form or "")).strip() or "principale"
+
+
+def _build_grounded_parallels_sentence(
+    case: RagTestCase,
+    retrieved_passages: Sequence[str] | None,
+    reconstructed_form: str,
+) -> str:
+    """
+    Genera la frase sui luoghi paralleli ancorandola esclusivamente ai `retrieved_passages`
+    passati in input al demo, evitando citazioni esterne non osservabili dal modello.
+    """
+    display_form = _clean_display_greek_form(reconstructed_form)
+    target_norm = normalize_greek(display_form, case_folding="fold", strip_diacritics_flag=True)
+    target_tokens = [t for t in re.findall(r"[^\W\d_]+", target_norm) if t]
+
+    passages_list = [p for p in (retrieved_passages or []) if p and p.strip()]
+    exact_labels: list[str] = []
+    partial_labels: list[str] = []
+
+    for raw_p in passages_list:
+        meta = parse_passage_metadata(raw_p)
+        norm_p = normalize_greek(meta.get("passage", ""), case_folding="fold", strip_diacritics_flag=True)
+        p_words = re.findall(r"[^\W\d_]+", norm_p)
+        if not p_words or not target_tokens:
+            continue
+
+        exact_hit = False
+        partial_hit = False
+        if len(target_tokens) == 1:
+            exact_hit = target_tokens[0] in p_words
+        else:
+            n_t = len(target_tokens)
+            for i in range(max(0, len(p_words) - n_t + 1)):
+                if p_words[i : i + n_t] == target_tokens:
+                    exact_hit = True
+                    break
+            if not exact_hit:
+                long_tokens = [t for t in target_tokens if len(t) >= 4]
+                if long_tokens and any(t in p_words for t in long_tokens):
+                    partial_hit = True
+
+        if exact_hit or partial_hit:
+            corpus_id = meta.get("corpus_id") or "corpus"
+            source_id = meta.get("source_id") or ""
+            label = f"{corpus_id} | {source_id}" if source_id else corpus_id
+            bucket = exact_labels if exact_hit else partial_labels
+            if label not in bucket:
+                bucket.append(label)
+
+    matched_labels: list[str] = []
+    for lbl in exact_labels + partial_labels:
+        if lbl not in matched_labels:
+            matched_labels.append(lbl)
+        if len(matched_labels) >= 2:
+            break
+
+    if matched_labels:
+        return (
+            f"Sul fronte delle attestazioni e dei luoghi paralleli, la forma '{display_form}' "
+            f"trova riscontro diretto nei passi paralleli recuperati ({', '.join(matched_labels)})."
+        )
+    if passages_list:
+        return (
+            f"Sul fronte delle attestazioni e dei luoghi paralleli, i passi paralleli recuperati "
+            f"non offrono un riscontro letterale della forma '{display_form}', ma il confronto con "
+            f"l'usus lessicale attestato nella lingua greca ne conferma la piena plausibilità."
+        )
+    return (
+        f"Sul fronte delle attestazioni e dei luoghi paralleli, in assenza di passi paralleli "
+        f"recuperati il riscontro si fonda sull'usus lessicale attestato nella lingua greca per '{display_form}'."
+    )
+
+
 def synthesize_clean_gold_reasoning(
     case: RagTestCase,
     include_attestations: bool = True,
+    *,
+    retrieved_passages: Sequence[str] | None = None,
+    strict_grounding: bool = False,
 ) -> str:
     """
     Sintetizza una Macro Chain-of-Thought in prosa filologica continua e coesa (senza
     etichette chiave-valore) che copre tutte le 7 categorie osservabili di
     `rag-test-dataset.csv` escludendo codici diplomatici di tracce d'inchiostro.
     Con `include_attestations=False` omette i luoghi paralleli per mantenere puro il No-RAG.
+    Con `strict_grounding=True` evita qualsiasi citazione bibliografica esterna non presente
+    nei `retrieved_passages` forniti al demo.
     """
     sentences: list[str] = []
+    primary_raw = case.gold_word or (case.y[0] if case.y else "principale")
+    primary_disp = _clean_display_greek_form(primary_raw) if strict_grounding else primary_raw
 
     # 1-2. Spazio in lacuna + fenomeni paleografico-testuali osservabili (zero codici d'inchiostro)
     if case.space_note:
@@ -900,7 +998,15 @@ def synthesize_clean_gold_reasoning(
 
     # 4. Attestazione e luoghi paralleli (solo in modalità RAG / quando abilitato)
     if include_attestations:
-        if case.gold_parallels:
+        if strict_grounding:
+            sentences.append(
+                _build_grounded_parallels_sentence(
+                    case=case,
+                    retrieved_passages=retrieved_passages,
+                    reconstructed_form=primary_disp,
+                )
+            )
+        elif case.gold_parallels:
             sentences.append(
                 f"Sul fronte delle attestazioni e dei luoghi paralleli, {case.gold_parallels.strip().rstrip('.')}."
             )
@@ -910,18 +1016,29 @@ def synthesize_clean_gold_reasoning(
             )
 
     # 5. Confronto con il contesto micro e macro della fonte (incluse scelte lessicali)
-    if case.macro_context_note:
+    cats_label = ", ".join(case.text_categories) if case.text_categories else "prosa argomentativa"
+    if strict_grounding:
+        macro_note = (case.macro_context_note or "").strip()
+        # Esclude note di macro-contesto contenenti citazioni bibliografiche esterne assenti dall'input
+        if macro_note and not _EXTERNAL_BIBLIO_CITATION_RE.search(macro_note):
+            sentences.append(
+                f"Nel contesto micro- e macro-testuale, {macro_note.rstrip('.')}."
+            )
+        else:
+            sentences.append(
+                f"Nel contesto micro- e macro-testuale, '{primary_disp}' si inserisce con coerenza "
+                f"nel filo argomentativo del frammento conservato e nel registro lessicale del genere ({cats_label})."
+            )
+    elif case.macro_context_note:
         sentences.append(
             f"Nel contesto micro- e macro-testuale, {case.macro_context_note.strip().rstrip('.')}."
         )
     else:
-        cats_label = ", ".join(case.text_categories) if case.text_categories else "prosa argomentativa"
         sentences.append(
             f"Nel contesto micro- e macro-testuale, l'integrazione mantiene coerenza semantico-lessicale col brano e col registro ({cats_label})."
         )
 
     # 6. Integrazioni plausibili alternative
-    primary_disp = case.gold_word or (case.y[0] if case.y else "principale")
     if case.alternatives:
         try:
             gap_meta = extract_lacuna_metadata(

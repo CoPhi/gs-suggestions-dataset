@@ -305,3 +305,176 @@ def test_holm_bonferroni_and_2x2_icl_evaluation_pipeline(tmp_path: Path):
     assert "## 9. Scomposizione Lessico Statico vs Retrieval Contestuale" in md
     assert "## 10. Ablation Fattoriale 2×2" in md
     assert "$p_{\\text{Holm}}$" in md
+
+
+def test_icl_bank_strict_grounding_quality_filter_and_richness_ranking():
+    corpus = [
+        "[Corpus: tlg | Plat.] Πλάτων περὶ ψυχῆς καὶ ἀληθείας λέγει.",
+        "[Corpus: DCLP | PHerc. 1020] τοῦτο γὰρ ἀναγκαῖον εἶναι δοκεῖ.",
+    ]
+    retriever = GreekHybridRetriever(corpus=corpus, embedder=_mini_embedder, k=1)
+
+    c_matched = _make_case(
+        "tr-match",
+        "PHerc. 1032",
+        "Col. 1",
+        "Πλάτων περὶ [.....] λέγει",
+        ["ψυχῆς"],
+        gap_type="word",
+    )
+    c_matched = RagTestCase(
+        **{
+            **c_matched.__dict__,
+            "gold_parallels": "Plat. Phd. 101c; Epic. RS 25",
+            "macro_context_note": "Plut. Adv. Col. 1122A-D",
+        }
+    )
+
+    c_unmatched = _make_case(
+        "tr-nomatch",
+        "PHerc. 1032",
+        "Col. 2",
+        "ἄλλος [.....] φησίν",
+        ["σοφίας"],
+        gap_type="word",
+    )
+    c_unmatched = RagTestCase(
+        **{
+            **c_unmatched.__dict__,
+            "gold_parallels": "Arist. EN 1096b30",
+            "macro_context_note": "Philod., De rhet., col. 59, 13-14",
+        }
+    )
+
+    c_empty_reasoning = _make_case(
+        "tr-empty",
+        "PHerc. 1032",
+        "Col. 3",
+        "καὶ [.....] εἶναι",
+        ["τοῦτο"],
+        gap_type="word",
+    )
+    c_empty_reasoning = RagTestCase(**{**c_empty_reasoning.__dict__, "gold_reasoning": ""})
+
+    # 1. Filtro qualità di default: esclude il caso privo di gold_reasoning
+    bank = GreekIclExampleBank([c_matched, c_unmatched, c_empty_reasoning], retriever=retriever, top_k_passages=1)
+    assert len(bank) == 2
+
+    bank_unfiltered = GreekIclExampleBank(
+        [c_matched, c_unmatched, c_empty_reasoning],
+        retriever=retriever,
+        top_k_passages=1,
+        require_gold_reasoning=False,
+    )
+    assert len(bank_unfiltered) == 3
+
+    demos_no, ids_no = bank.select_demos(
+        query_text="Πλάτων περὶ [.....] ἔφη",
+        min_chars=5,
+        max_chars=5,
+        text_categories=["phil."],
+        k_demos=2,
+        with_rag=False,
+    )
+    demos_yes, ids_yes = bank.select_demos(
+        query_text="Πλάτων περὶ [.....] ἔφη",
+        min_chars=5,
+        max_chars=5,
+        text_categories=["phil."],
+        k_demos=2,
+        with_rag=True,
+    )
+    assert ids_no == ids_yes == ["tr-match", "tr-nomatch"]
+
+    # Grounding stretto: nessuna citazione bibliografica esterna dal CSV
+    for d in demos_no + demos_yes:
+        cot = d["philological_reasoning"]
+        assert "Plat. Phd. 101c" not in cot
+        assert "Plut. Adv. Col." not in cot
+        assert "Arist. EN" not in cot
+        assert "Philod., De rhet." not in cot
+
+    # tr-match (indice 0) ha riscontro diretto in [Corpus: tlg | Plat.]
+    assert "tlg | Plat." in demos_yes[0]["philological_reasoning"]
+    assert "riscontro diretto nei passi paralleli recuperati" in demos_yes[0]["philological_reasoning"]
+    # tr-nomatch (indice 1) non ha riscontro letterale della forma target nei passi recuperati
+    assert "non offrono un riscontro letterale" in demos_yes[1]["philological_reasoning"]
+
+    # 2. A parità strutturale e testuale, l'esempio più ricco vince su quello scarno
+    c_poor = RagTestCase(
+        **{
+            **_make_case("tr-a-poor", "PHerc. 1004", "Col. 10", "ταῦτα [....] λέγω", ["καλὰ"], gap_type="word").__dict__,
+            "space_note": "",
+            "motivation_tags": [],
+            "gold_reasoning": "Breve nota.",
+            "alternatives": [],
+        }
+    )
+    c_rich = RagTestCase(
+        **{
+            **_make_case("tr-b-rich", "PHerc. 1004", "Col. 11", "ταῦτα [....] λέγω", ["καλὰ"], gap_type="word").__dict__,
+            "space_note": "quattro lettere",
+            "motivation_tags": ["spazio", "grammatica", "sintassi"],
+            "gold_reasoning": "L'aggettivo neutro plurale καλὰ funge da oggetto diretto di λέγω e si accorda esattamente con il dimostrativo ταῦτα nella proposizione dichiarativa.",
+            "alternatives": ["μέγα"],
+        }
+    )
+    bank_richness = GreekIclExampleBank([c_poor, c_rich], retriever=None)
+    _, ids_rich_no = bank_richness.select_demos(
+        query_text="πάντα [....] φησίν",
+        min_chars=4,
+        max_chars=4,
+        text_categories=["phil."],
+        k_demos=2,
+        with_rag=False,
+    )
+    _, ids_rich_yes = bank_richness.select_demos(
+        query_text="πάντα [....] φησίν",
+        min_chars=4,
+        max_chars=4,
+        text_categories=["phil."],
+        k_demos=2,
+        with_rag=True,
+    )
+    assert ids_rich_no == ids_rich_yes == ["tr-b-rich", "tr-a-poor"]
+
+
+def test_icl_bank_on_real_train_split_filters_missing_reasoning_and_external_citations():
+    import json
+
+    split_path = Path("eval/results/rag_test_split_20_80.json")
+    csv_path = Path("rag-test-dataset.csv")
+    if not split_path.is_file() or not csv_path.is_file():
+        pytest.skip("Dataset o manifest split non presenti nel workspace")
+
+    cases, _ = load_rag_test_dataset(csv_path)
+    manifest = json.loads(split_path.read_text(encoding="utf-8"))
+    train_ids = set(manifest["train_case_ids"])
+    train_cases = [c for c in cases if c.case_id in train_ids]
+
+    bank = GreekIclExampleBank(train_cases, retriever=None)
+    assert len(bank) == 101
+
+    demos_no, ids_no = bank.select_demos(
+        query_text="οὐδὲν [.....] εἶναι δοκεῖ",
+        min_chars=5,
+        max_chars=5,
+        text_categories=["phil."],
+        k_demos=4,
+        with_rag=False,
+    )
+    demos_yes, ids_yes = bank.select_demos(
+        query_text="οὐδὲν [.....] εἶναι δοκεῖ",
+        min_chars=5,
+        max_chars=5,
+        text_categories=["phil."],
+        k_demos=4,
+        with_rag=True,
+    )
+    assert ids_no == ids_yes
+    assert len(ids_no) == 4
+    for d in demos_no + demos_yes:
+        cot = d["philological_reasoning"]
+        assert "Plut. Adv. Col." not in cot
+        assert "Philod., De rhet." not in cot
+        assert "Euthd." not in cot

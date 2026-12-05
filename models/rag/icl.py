@@ -97,6 +97,31 @@ def _resolve_case_gap_bounds(
     return max(1, int(case.gap_length_dots or 1)), int(case.char_tolerance_hint or 0)
 
 
+def _compute_annotation_richness(case: RagTestCase) -> float:
+    """
+    Calcola un punteggio statico di ricchezza filologica in `[0.0, 1.0]` per un esempio `train`
+    (100% label-free rispetto alla query). Premia solo le annotazioni effettivamente preservate
+    nei demo con grounding stretto (alternative esplicite, analisi morfo-sintattica estesa,
+    tag di motivazione e note spaziali), escludendo `gold_parallels` e `macro_context_note`.
+    """
+    score = 0.0
+    if case.alternatives:
+        score += 0.35
+    reasoning_len = len((case.gold_reasoning or "").strip())
+    if reasoning_len >= 120:
+        score += 0.25
+    elif reasoning_len >= 60:
+        score += 0.12
+    n_tags = len(case.motivation_tags or [])
+    if n_tags >= 2:
+        score += 0.20
+    elif n_tags >= 1:
+        score += 0.10
+    if (case.space_note or "").strip():
+        score += 0.20
+    return round(min(1.0, score), 6)
+
+
 @dataclass
 class _PreparedIclExemplar:
     case_id: str
@@ -106,6 +131,7 @@ class _PreparedIclExemplar:
     center_chars: int
     is_multi_word: bool
     categories: set[str]
+    richness_score: float
     norm_x: str
     embedding: np.ndarray
     demo_no_rag: dict[str, Any]
@@ -126,6 +152,7 @@ class GreekIclExampleBank:
         gap_len_mode: Literal["dots_adaptive", "dots_strict", "gold_oracle"] = "dots_adaptive",
         use_tlg_categories: bool = True,
         demo_num_candidates: int = 5,
+        require_gold_reasoning: bool = True,
     ) -> None:
         self._retriever = retriever
         self._has_dense_embedder = bool(
@@ -138,6 +165,9 @@ class GreekIclExampleBank:
 
         for case in sorted(cases, key=lambda c: c.case_id):
             if not case.x or not case.y:
+                continue
+            # Esclude i casi train privi di analisi grammaticale/sintattica per evitare demo con CoT generica
+            if require_gold_reasoning and not (case.gold_reasoning or "").strip():
                 continue
             n_chars, char_tol = _resolve_case_gap_bounds(case, gap_len_mode)
             try:
@@ -234,8 +264,17 @@ class GreekIclExampleBank:
                         )
                     )
 
-            cot_no_rag = synthesize_clean_gold_reasoning(case, include_attestations=False)
-            cot_with_rag = synthesize_clean_gold_reasoning(case, include_attestations=True)
+            cot_no_rag = synthesize_clean_gold_reasoning(
+                case,
+                include_attestations=False,
+                strict_grounding=True,
+            )
+            cot_with_rag = synthesize_clean_gold_reasoning(
+                case,
+                include_attestations=True,
+                retrieved_passages=retrieved_passages,
+                strict_grounding=True,
+            )
 
             base_demo = {
                 "context_with_gap": meta["context_with_gap"],
@@ -273,6 +312,7 @@ class GreekIclExampleBank:
                     "center_chars": int(meta["center_chars"]),
                     "is_multi_word": bool(case.is_multi_word),
                     "categories": set(eff_cats),
+                    "richness_score": _compute_annotation_richness(case),
                     "norm_x": _norm_cmp(meta["context_with_gap"]),
                     "demo_no_rag": demo_no_rag,
                     "demo_with_rag": demo_with_rag,
@@ -365,10 +405,11 @@ class GreekIclExampleBank:
             cos_norm = 0.5 * (cos_sim + 1.0)
 
             total_score = (
-                0.30 * gap_match
-                + 0.25 * len_sim
-                + 0.15 * cat_jaccard
-                + 0.30 * cos_norm
+                0.27 * gap_match
+                + 0.225 * len_sim
+                + 0.135 * cat_jaccard
+                + 0.27 * cos_norm
+                + 0.10 * ex.richness_score
             )
             scored.append((round(total_score, 9), ex))
 

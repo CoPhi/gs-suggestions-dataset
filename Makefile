@@ -786,7 +786,8 @@ RAG_TEST_AUDIT_MD ?= eval/results/rag_test_dataset_audit.md
 RAG_TEST_GAP_LEN_MODE ?= dots_adaptive
 RAG_TEST_MODELS ?= CNR-ILC/gs-GreBerta,CNR-ILC/gs-aristoBERTo,CNR-ILC/gs-Logion,CNR-ILC/gs-ithaca-tlg
 RAG_TEST_LLM_MODELS ?= Qwen/Qwen2.5-72B-Instruct,meta-llama/Llama-3.3-70B-Instruct
-RAG_TEST_COMPILED_MAP ?= Qwen/Qwen2.5-72B-Instruct=models/rag/checkpoints/compiled_rag_qwen2_5_72b_instruct.json
+# Default vuoto: usa le Signature fisse con ICL dinamico k-NN (opt-in esplicito per checkpoint .json)
+RAG_TEST_COMPILED_MAP ?=
 RAG_TEST_LLM_WORKERS ?= 4
 RAG_TEST_SKIP_COMPILED ?= true
 RAG_TEST_OUTPUT_MD ?= eval/results/rag_test_evaluation.md
