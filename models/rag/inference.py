@@ -55,6 +55,11 @@ from models.rag.conversation_logging import (
     ConversationTraceRecorder,
     is_conversation_logging_enabled,
 )
+from models.rag.icl import (
+    _ALLOWED_DEMO_FIELDS,
+    load_manual_demos_from_json,
+    normalize_manual_demos,
+)
 from models.rag.llm_logging import (
     log_llm_fallback_event,
     log_llm_skipped_event,
@@ -1190,6 +1195,7 @@ def fill_mask_rag(
     )
     trace_recorder: ConversationTraceRecorder | None = None
     usage_collector = _InvocationUsageCollector()
+    effective_demos: list[dict[str, Any]] | None = None
     effective_backend = backend
     effective_model = str(getattr(lm, "model", None) or checkpoint)
     trace_status = "ok"
@@ -1232,6 +1238,25 @@ def fill_mask_rag(
                 build_kwargs["max_tokens"] = max_tokens
             active_lm = build_dspy_lm(**build_kwargs)
 
+        if demos is not None:
+            # Se tutti i demo hanno già i campi completi di GreekInfillingSignature, evita
+            # ri-normalizzazioni non necessarie e si limita alla sanitizzazione delle chiavi.
+            already_formatted = all(
+                isinstance(d, dict)
+                and "context_with_gap" in d
+                and "gap_constraints" in d
+                and "candidates" in d
+                and "supplement" not in d
+                for d in demos
+            )
+            if already_formatted:
+                effective_demos = [
+                    {k: v for k, v in d.items() if k in _ALLOWED_DEMO_FIELDS}
+                    for d in demos
+                ]
+            else:
+                effective_demos = normalize_manual_demos(demos)
+
         effective_model = str(getattr(active_lm, "model", None) or checkpoint)
         if is_conversation_logging_enabled():
             # Il recorder viene istanziato solo per le esecuzioni DSPy con LLM
@@ -1258,6 +1283,7 @@ def fill_mask_rag(
                     "rejected_candidates": list(rejected_candidates or []),
                     "text_categories": normalized_categories,
                     "text_category": text_category_prompt,
+                    "demos_count": len(effective_demos or []),
                 },
             )
 
@@ -1280,8 +1306,8 @@ def fill_mask_rag(
             "rejected_candidates": rejected_candidates,
             "text_category": normalized_categories,
         }
-        if demos is not None:
-            infill_kwargs["demos"] = demos
+        if effective_demos is not None:
+            infill_kwargs["demos"] = effective_demos
 
         lm_model_name = str(getattr(active_lm, "model", "") or "")
         try:
@@ -1729,6 +1755,7 @@ def fill_mask_rag(
             "trace_id": trace_recorder.trace_id if trace_recorder is not None else None,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "usage": usage_collector.summary(),
+            "demos_count": len(effective_demos or []),
             "lexicon_calibrated": should_calibrate_lexicon,
             "uncalibrated_candidates": [
                 [norm_key, round(float(base_score), 6), bool(is_valid_len)]
@@ -1817,7 +1844,15 @@ def main() -> None:
         default=None,
         help="Una o più categorie TLG <cla> del testo lacunoso (es. phil. epic. rhet.)",
     )
+    parser.add_argument(
+        "--demos-json",
+        type=str,
+        default=None,
+        help="Percorso a file JSON o stringa JSON inline con esempi few-shot manuali (demos) da iniettare a inference time",
+    )
     args = parser.parse_args()
+
+    manual_demos = load_manual_demos_from_json(args.demos_json) if args.demos_json else None
 
     preds, details = fill_mask_rag(
         text=args.text,
@@ -1831,7 +1866,11 @@ def main() -> None:
         text_categories=args.category,
         reasoning_effort=args.reasoning_effort,
         max_tokens=args.max_tokens,
+        demos=manual_demos,
     )
+
+    if manual_demos:
+        print(f"\n=== Few-Shot Manuali Iniettati ({len(manual_demos)}) ===")
 
     if details.get("text_categories"):
         print("\n=== Categoria TLG (<cla>) ===")

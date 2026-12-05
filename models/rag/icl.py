@@ -15,16 +15,28 @@ Garanzie metodologiche:
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, Sequence
 
 import numpy as np
 
 from backend.config.settings import RAG_TOP_K_PASSAGES
+from backend.core import UNK_TOKEN
 from backend.core.preprocess import normalize_greek
-from models.rag.categories import format_text_category_for_prompt, normalize_text_categories
-from models.rag.modules import _greek_char_len, extract_lacuna_metadata
+from models.rag.categories import (
+    DEFAULT_TEXT_CATEGORY_PROMPT,
+    format_text_category_for_prompt,
+    normalize_text_categories,
+)
+from models.rag.modules import (
+    _greek_char_len,
+    coerce_dspy_candidates,
+    extract_lacuna_metadata,
+)
 from models.rag.optimizer import (
     _synthesize_candidate_rationale,
     synthesize_clean_gold_reasoning,
@@ -432,3 +444,273 @@ class GreekIclExampleBank:
             for ex in chosen
         ]
         return demos_out, selected_ids
+
+
+MAX_MANUAL_DEMOS = 12
+_UI_TARGET_LACUNA_RE = re.compile(r"\*(\.+)\*")
+_CTX_BRACKET_LACUNA_RE = re.compile(r"\[(?:\.+|\-+|…)\]")
+
+
+def _normalize_ui_target_lacuna(text: str) -> str:
+    """
+    Converte la sintassi target dell'editor UI (`*...*`) nel formato canonico `[...]`
+    atteso da `extract_lacuna_metadata`, preservando eventuali lacune contestuali `[...]`
+    come `<UNK>` quando è presente `*...*`.
+    """
+    raw = (text or "").strip()
+    if not raw or not _UI_TARGET_LACUNA_RE.search(raw):
+        return raw
+    # Se il testo usa `*...*` come target, eventuali `[...]` sono lacune contestuali secondarie
+    converted = _CTX_BRACKET_LACUNA_RE.sub(f" {UNK_TOKEN} ", raw)
+    converted = _UI_TARGET_LACUNA_RE.sub(r"[\1]", converted)
+    return re.sub(r"\s+", " ", converted).strip()
+
+
+def _resolve_manual_demo_category(item: Mapping[str, Any]) -> str:
+    """Risolve `text_category` o `text_categories` accettando sia codici `<cla>` sia testo già formattato."""
+    raw_cats = item.get("text_categories") if item.get("text_categories") is not None else item.get("text_category")
+    if raw_cats is None:
+        return DEFAULT_TEXT_CATEGORY_PROMPT
+    if isinstance(raw_cats, str):
+        stripped = raw_cats.strip()
+        if not stripped or stripped == DEFAULT_TEXT_CATEGORY_PROMPT:
+            return DEFAULT_TEXT_CATEGORY_PROMPT
+        try:
+            return format_text_category_for_prompt(normalize_text_categories(stripped))
+        except ValueError:
+            # Mantiene etichette descrittive già espanse da JSON raw di GreekInfillingSignature
+            return stripped
+    if isinstance(raw_cats, Sequence):
+        cleaned = [str(c).strip() for c in raw_cats if str(c).strip()]
+        if not cleaned:
+            return DEFAULT_TEXT_CATEGORY_PROMPT
+        try:
+            return format_text_category_for_prompt(normalize_text_categories(cleaned))
+        except ValueError:
+            return ", ".join(cleaned)
+    return DEFAULT_TEXT_CATEGORY_PROMPT
+
+
+def _build_manual_demo_reasoning(
+    *,
+    meta: dict[str, Any],
+    reconstructed: str,
+    n_letters: int,
+    cat_prompt: str,
+    retrieved_passages: list[str],
+    alternatives: list[str],
+) -> str:
+    """Costruisce una Macro CoT in prosa continua dai soli dati osservabili della scheda manuale."""
+    min_c, max_c = int(meta["min_chars"]), int(meta["max_chars"])
+    len_desc = f"esattamente {min_c} lettere" if min_c == max_c else f"tra {min_c} e {max_c} lettere"
+    w_pref = str(meta.get("word_prefix") or "")
+    w_suff = str(meta.get("word_suffix") or "")
+
+    if w_pref and w_suff:
+        morph_note = (
+            f"la lacuna è interna alla parola e salda il prefisso '{w_pref}' con il suffisso '{w_suff}' "
+            f"nella forma '{reconstructed}'"
+        )
+    elif w_pref:
+        morph_note = (
+            f"la lacuna completa la parte finale dopo il prefisso '{w_pref}' formando '{reconstructed}'"
+        )
+    elif w_suff:
+        morph_note = (
+            f"la lacuna precede il suffisso '{w_suff}' formando '{reconstructed}'"
+        )
+    else:
+        morph_note = f"la lacuna inter-parola è colmata dalla sequenza '{reconstructed}' ({n_letters} lettere)"
+
+    parts: list[str] = [
+        f"Sul piano spaziale, la lacuna richiede {len_desc}; quanto ai vincoli testuali osservabili, {morph_note}.",
+        f"Dal punto di vista grammaticale e sintattico, '{reconstructed}' soddisfa le reggenze e l'accordo morfo-sintattico con i costituenti adiacenti del brano.",
+    ]
+    if retrieved_passages:
+        parts.append(
+            f"Sul fronte delle attestazioni e dei luoghi paralleli, i passi paralleli recuperati offrono riscontro contestuale e lessicale per '{reconstructed}'."
+        )
+    else:
+        parts.append(
+            f"Sul fronte delle attestazioni e dei luoghi paralleli, in assenza di passi paralleli dedicati il riscontro si fonda sull'usus lessicale attestato nella lingua greca per '{reconstructed}'."
+        )
+    parts.append(
+        f"Nel contesto micro- e macro-testuale, l'integrazione mantiene coerenza semantica e stilistica con il registro indicato ({cat_prompt})."
+    )
+    if alternatives:
+        parts.append(
+            f"Valutando eventuali alternative plausibili compatibili con lo spazio ({', '.join(alternatives[:3])}), "
+            f"'{reconstructed}' risulta preferibile per tenuta sintattica e aderenza al passo."
+        )
+    else:
+        parts.append(
+            f"Valutando eventuali alternative plausibili compatibili con lo spazio, le forme concorrenti risultano secondarie rispetto a '{reconstructed}'."
+        )
+    parts.append(
+        f"In conclusione, la motivazione principale che rende prioritaria questa scelta è la convergenza tra vincolo spaziale, accordo morfo-sintattico e coerenza contestuale."
+    )
+    return " ".join(parts)
+
+
+def normalize_manual_demos(
+    raw_demos: Sequence[Mapping[str, Any]],
+    *,
+    max_demos: int = MAX_MANUAL_DEMOS,
+) -> list[dict[str, Any]]:
+    """
+    Normalizza una lista di `demos` inseriti manualmente a inference time (sia schede
+    filologiche semplificate con `context_with_gap` + `supplement`, sia payload JSON raw
+    già allineati a `GreekInfillingSignature`) senza invocare alcun retriever o LLM.
+    """
+    if isinstance(raw_demos, (str, bytes, Mapping)) or not isinstance(raw_demos, Sequence):
+        raise ValueError("Il campo 'demos' deve essere una lista di oggetti JSON.")
+    if len(raw_demos) > max_demos:
+        raise ValueError(f"Numero massimo di esempi few-shot superato ({len(raw_demos)} > {max_demos}).")
+
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_demos, 1):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"Demo #{idx}: atteso un oggetto con 'context_with_gap' e 'supplement' o 'candidates'.")
+
+        raw_ctx = str(item.get("context_with_gap") or item.get("context") or "").strip()
+        if not raw_ctx:
+            raise ValueError(f"Demo #{idx}: il campo 'context_with_gap' è obbligatorio.")
+        ctx_norm = _normalize_ui_target_lacuna(raw_ctx)
+        try:
+            meta = extract_lacuna_metadata(ctx_norm)
+        except ValueError as exc:
+            raise ValueError(f"Demo #{idx}: {exc}") from exc
+
+        cat_prompt = _resolve_manual_demo_category(item)
+
+        raw_passages = item.get("retrieved_passages")
+        retrieved_passages: list[str] = []
+        if isinstance(raw_passages, str):
+            retrieved_passages = [line.strip() for line in raw_passages.splitlines() if line.strip()]
+        elif isinstance(raw_passages, Sequence):
+            retrieved_passages = [str(p).strip() for p in raw_passages if str(p).strip()]
+
+        raw_gap_constraints = item.get("gap_constraints")
+        if isinstance(raw_gap_constraints, str) and raw_gap_constraints.strip():
+            gap_constraints_str = raw_gap_constraints.strip()
+        else:
+            gap_constraints_str = format_gap_constraints(
+                min_chars=meta["min_chars"],
+                max_chars=meta["max_chars"],
+                word_prefix=meta["word_prefix"],
+                word_suffix=meta["word_suffix"],
+            )
+
+        raw_alts = item.get("alternatives")
+        alt_list: list[str] = []
+        if isinstance(raw_alts, str):
+            alt_list = [a.strip() for a in re.split(r"[,;\n]+", raw_alts) if a.strip()]
+        elif isinstance(raw_alts, Sequence):
+            alt_list = [str(a).strip() for a in raw_alts if str(a).strip()]
+
+        cands: list[GreekCandidate] = []
+        if item.get("candidates") is not None:
+            cands = coerce_dspy_candidates(item.get("candidates"))
+            if not cands:
+                raise ValueError(f"Demo #{idx}: il campo 'candidates' non contiene alcun candidato valido.")
+        else:
+            raw_supp = str(item.get("supplement") or "").strip()
+            if not raw_supp:
+                raise ValueError(f"Demo #{idx}: specificare 'supplement' oppure 'candidates'.")
+            reconstructed = f"{meta['word_prefix']}{raw_supp}{meta['word_suffix']}".strip() or raw_supp
+            n_letters = max(1, _greek_char_len(raw_supp))
+            len_lbl = f"{n_letters} {'lettera' if n_letters == 1 else 'lettere'}"
+            custom_rationale = str(item.get("rationale") or "").strip()
+            main_rationale = custom_rationale or (
+                f"Ricostruisce '{reconstructed}' ({len_lbl}), rispettando i vincoli di lacuna e la reggenza del contesto."
+            )
+            cands.append(
+                GreekCandidate(
+                    supplement=raw_supp,
+                    confidence=0.95,
+                    rationale=main_rationale,
+                )
+            )
+            for alt in alt_list:
+                if alt == raw_supp:
+                    continue
+                alt_rec = f"{meta['word_prefix']}{alt}{meta['word_suffix']}".strip() or alt
+                alt_len = max(1, _greek_char_len(alt))
+                alt_lbl = f"{alt_len} {'lettera' if alt_len == 1 else 'lettere'}"
+                cands.append(
+                    GreekCandidate(
+                        supplement=alt,
+                        confidence=0.60,
+                        rationale=(
+                            f"Alternativa '{alt_rec}' ({alt_lbl}) compatibile con la lacuna, "
+                            f"ma secondaria rispetto a '{reconstructed}' nel contesto."
+                        ),
+                    )
+                )
+
+        primary_supp = cands[0].supplement
+        primary_reconstructed = (
+            f"{meta['word_prefix']}{primary_supp}{meta['word_suffix']}".strip() or primary_supp
+        )
+        primary_letters = max(1, _greek_char_len(primary_supp))
+
+        raw_reasoning = str(item.get("philological_reasoning") or item.get("reasoning") or "").strip()
+        reasoning = raw_reasoning or _build_manual_demo_reasoning(
+            meta=meta,
+            reconstructed=primary_reconstructed,
+            n_letters=primary_letters,
+            cat_prompt=cat_prompt,
+            retrieved_passages=retrieved_passages,
+            alternatives=alt_list,
+        )
+
+        raw_num_cands = item.get("num_candidates")
+        num_cands = max(1, min(20, int(raw_num_cands) if raw_num_cands is not None else max(5, len(cands))))
+
+        demo_dict = {
+            "context_with_gap": meta["context_with_gap"],
+            "text_category": cat_prompt,
+            "gap_constraints": gap_constraints_str,
+            "retrieved_passages": retrieved_passages,
+            "num_candidates": num_cands,
+            "philological_reasoning": reasoning,
+            "candidates": [c.model_dump() for c in cands],
+        }
+        normalized.append({k: v for k, v in demo_dict.items() if k in _ALLOWED_DEMO_FIELDS})
+
+    return normalized
+
+
+def load_manual_demos_from_json(
+    source: str | Path,
+    *,
+    max_demos: int = MAX_MANUAL_DEMOS,
+) -> list[dict[str, Any]]:
+    """
+    Carica e normalizza una lista di `demos` manuali da file JSON su disco o stringa JSON inline.
+    Supporta sia un array JSON `[...]` sia un oggetto `{"demos": [...]}`.
+    """
+    if isinstance(source, Path):
+        if not source.is_file():
+            raise ValueError(f"File JSON dei demos non trovato: '{source}'.")
+        raw_text = source.read_text(encoding="utf-8")
+    else:
+        src_str = str(source or "").strip()
+        if not src_str:
+            return []
+        maybe_path = Path(src_str)
+        if maybe_path.is_file():
+            raw_text = maybe_path.read_text(encoding="utf-8")
+        elif src_str.startswith("[") or src_str.startswith("{"):
+            raw_text = src_str
+        else:
+            raise ValueError(f"Percorso file demos non trovato né JSON valido: '{src_str}'.")
+
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"JSON dei demos non valido: {exc}") from exc
+
+    if isinstance(parsed, Mapping) and "demos" in parsed:
+        parsed = parsed["demos"]
+    return normalize_manual_demos(parsed, max_demos=max_demos)

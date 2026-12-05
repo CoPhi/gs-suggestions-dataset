@@ -788,6 +788,7 @@ RAG_TEST_MODELS ?= CNR-ILC/gs-GreBerta,CNR-ILC/gs-aristoBERTo,CNR-ILC/gs-Logion,
 RAG_TEST_LLM_MODELS ?= Qwen/Qwen2.5-72B-Instruct,meta-llama/Llama-3.3-70B-Instruct
 # Default vuoto: usa le Signature fisse con ICL dinamico k-NN (opt-in esplicito per checkpoint .json)
 RAG_TEST_COMPILED_MAP ?=
+RAG_DEMOS_JSON ?=
 RAG_TEST_LLM_WORKERS ?= 4
 RAG_TEST_SKIP_COMPILED ?= true
 RAG_TEST_OUTPUT_MD ?= eval/results/rag_test_evaluation.md
@@ -1106,7 +1107,8 @@ rag-predict:
 		--backend "$(RAG_BACKEND)" \
 		--top-k-passages $(RAG_TOP_K_PASSAGES) \
 		$(if $(strip $(RAG_CATEGORIES)),--category $(RAG_CATEGORIES),) \
-		$(if $(strip $(RAG_COMPILED_PATH)),--compiled-path "$(RAG_COMPILED_PATH)",)
+		$(if $(strip $(RAG_COMPILED_PATH)),--compiled-path "$(RAG_COMPILED_PATH)",) \
+		$(if $(strip $(RAG_DEMOS_JSON)),--demos-json "$(RAG_DEMOS_JSON)",)
 
 rag-logs:
 	@echo "=== Log Conversazioni DSPy <-> LLM [$(RAG_LOG_FILE)] ==="
