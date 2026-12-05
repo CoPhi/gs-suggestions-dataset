@@ -5,6 +5,7 @@ Test unitari e di integrazione per il sistema di Text-Infilling DSPy RAG (`model
 from __future__ import annotations
 
 import math
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1772,6 +1773,246 @@ def test_evaluate_rag_compiled_vs_baseline_with_dummylm(tmp_path: Path):
     md = format_rag_compiled_comparison_markdown(report, model_name="Qwen/Qwen2.5-72B-Instruct")
     assert "Baseline Top-1" in md
     assert "+100.00 pp" in md
+
+
+def test_normalize_and_load_manual_demos_simplified_and_raw_formats(tmp_path: Path):
+    from models.rag.icl import load_manual_demos_from_json, normalize_manual_demos
+
+    # 1. Formato semplificato con sintassi UI `*...*` e lacuna contestuale `[...]`
+    simplified = [
+        {
+            "context_with_gap": "εἰ μόνοϲ [...] ὁ πλημ*..*λῶν λαλεῖν ὀκνήϲειε",
+            "supplement": "με",
+            "text_category": "phil.",
+            "alternatives": ["κα", "το"],
+        }
+    ]
+    norm = normalize_manual_demos(simplified)
+    assert len(norm) == 1
+    d = norm[0]
+    assert "[..]" in d["context_with_gap"]
+    assert "<UNK>" in d["context_with_gap"]
+    assert "Filosofia" in d["text_category"]
+    assert "esattamente 2 lettere" in d["gap_constraints"]
+    assert d["retrieved_passages"] == []
+    assert d["candidates"][0]["supplement"] == "με"
+    assert "πλημμελῶν" in d["candidates"][0]["rationale"]
+    assert d["candidates"][1]["supplement"] == "κα"
+    assert "Sul piano spaziale" in d["philological_reasoning"]
+
+    # 2. Formato raw completo e caricamento da file JSON + oggetto `{"demos": [...]}`
+    raw_file = tmp_path / "demos.json"
+    raw_payload = {
+        "demos": [
+            {
+                "context_with_gap": "τοῦτο [..] ἀληθές",
+                "text_category": "Filosofia (phil.)",
+                "gap_constraints": "esattamente 2 lettere greche",
+                "retrieved_passages": ["[Corpus: tlg | Plat.] τοῦτο γε ἀληθές."],
+                "num_candidates": 5,
+                "philological_reasoning": "Ragionamento manuale completo.",
+                "candidates": [{"supplement": "γε", "confidence": 0.9, "rationale": "Particella."}],
+                "extra_ignored_field": "non deve restare",
+            }
+        ]
+    }
+    raw_file.write_text(json.dumps(raw_payload, ensure_ascii=False), encoding="utf-8")
+    loaded = load_manual_demos_from_json(raw_file)
+    assert len(loaded) == 1
+    assert "extra_ignored_field" not in loaded[0]
+    assert loaded[0]["philological_reasoning"] == "Ragionamento manuale completo."
+    assert loaded[0]["retrieved_passages"] == ["[Corpus: tlg | Plat.] τοῦτο γε ἀληθές."]
+
+    # 3. Validazione errori
+    with pytest.raises(ValueError, match="lacuna"):
+        normalize_manual_demos([{"context_with_gap": "testo senza lacuna", "supplement": "με"}])
+    with pytest.raises(ValueError, match="supplement"):
+        normalize_manual_demos([{"context_with_gap": "τοῦτο [..] ἀληθές"}])
+
+
+def test_fill_mask_rag_and_cli_inject_manual_demos_without_retrieval(tmp_path: Path, monkeypatch):
+    from models.rag.inference import main as inference_cli_main
+
+    dummy_lm = DummyLM(
+        [
+            {
+                "philological_reasoning": "Iniezione manuale verificata senza retrieval dei demo.",
+                "candidates": [{"supplement": "γὰρ", "confidence": 0.95, "rationale": "Particella esplicativa."}],
+            }
+        ]
+    )
+    preds, details = fill_mask_rag(
+        text="τοῦτο [...] ἀληθές ἐστιν",
+        lm=dummy_lm,
+        retriever=None,
+        use_default_retriever=False,
+        top_k_passages=0,
+        K=5,
+        normalize_probs=True,
+        return_details=True,
+        demos=[
+            {
+                "context_with_gap": "εἰ μόνοϲ ὁ πλημ*..*λῶν λαλεῖν ὀκνήϲειε",
+                "supplement": "με",
+            }
+        ],
+    )
+    assert preds and preds[0][0] == "γαρ"
+    assert details["demos_count"] == 1
+    assert details["retrieved_passages"] == []
+    # Verifica che il demo sia effettivamente finito nei messaggi inviati al LM
+    last_prompt = str(dummy_lm.history[-1])
+    assert "πλημ[..]λῶν" in last_prompt
+
+    # Verifica CLI --demos-json
+    demos_file = tmp_path / "cli_demos.json"
+    demos_file.write_text(
+        json.dumps([{"context_with_gap": "καὶ [..] λόγον", "supplement": "τὸ"}]),
+        encoding="utf-8",
+    )
+    captured: dict[str, Any] = {}
+
+    def _fake_fill_mask_rag(**kwargs):
+        captured.update(kwargs)
+        return [("γαρ", 0.9)], {
+            "text_categories": [],
+            "text_category": "Non specificata",
+            "gap_constraints": "3 lettere",
+            "retrieved_passages": [],
+            "philological_reasoning": "ok",
+            "candidate_attestations": {},
+            "usage": {},
+        }
+
+    monkeypatch.setattr("models.rag.inference.fill_mask_rag", _fake_fill_mask_rag)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["inference.py", "--text", "τοῦτο [...] ἀληθές", "--demos-json", str(demos_file)],
+    )
+    inference_cli_main()
+    assert len(captured["demos"]) == 1
+    assert captured["demos"][0]["candidates"][0]["supplement"] == "τὸ"
+
+
+def test_fastapi_post_predictions_and_batch_with_manual_demos():
+    from fastapi.testclient import TestClient
+
+    from backend.api.main import app
+    from backend.api.routes.predictions import get_service
+
+    rag_id = ObjectId()
+    bert_id = ObjectId()
+    mock_collection = MagicMock()
+
+    async def _find_one(query: dict[str, Any]):
+        oid = query.get("_id")
+        if oid == rag_id:
+            return {
+                "_id": rag_id,
+                "CHECKPOINT": "Qwen/Qwen2.5-72B-Instruct",
+                "BACKEND": "auto",
+                "TOP_K_PASSAGES": 5,
+                "TYPE": ModelType.RAG,
+            }
+        if oid == bert_id:
+            return {
+                "_id": bert_id,
+                "CHECKPOINT": "CNR-ILC/gs-GreBerta",
+                "TYPE": ModelType.BERT,
+            }
+        return None
+
+    mock_collection.find_one = AsyncMock(side_effect=_find_one)
+    sugg_service = SuggestionsService(db_collection=mock_collection, gridfs=MagicMock())
+    app.dependency_overrides[get_service] = lambda: sugg_service
+
+    captured_calls: list[dict[str, Any]] = []
+
+    def _fake_fill_mask_rag(**kwargs):
+        captured_calls.append(kwargs)
+        return [("γαρ", 0.92)], {
+            "philological_reasoning": "CoT con demo manuale.",
+            "retrieved_passages": [],
+            "all_retrieved_passages": [],
+            "candidate_attestations": {},
+            "candidate_rationales": {"γαρ": "Particella esplicativa."},
+            "tlg_attestations": {"γαρ": {"tlg_attested": True, "reconstructed_word": "γαρ"}},
+        }
+
+    try:
+        with patch("models.rag.inference.fill_mask_rag", side_effect=_fake_fill_mask_rag), patch.object(
+            sugg_service,
+            "_predict_bert",
+            new=AsyncMock(
+                return_value=[
+                    {
+                        "sentence": "τοῦτο γαρ ἀληθές",
+                        "token_str": "γαρ",
+                        "score": 0.88,
+                        "tlg_attested": True,
+                        "reconstructed_word": "γαρ",
+                    }
+                ]
+            ),
+        ):
+            client = TestClient(app)
+
+            # 1. POST /predictions con scheda semplificata
+            resp_single = client.post(
+                "/predictions",
+                json={
+                    "model_id": str(rag_id),
+                    "context": "τοῦτο [...] ἀληθές",
+                    "num_predictions": 5,
+                    "demos": [
+                        {
+                            "context_with_gap": "εἰ μόνοϲ ὁ πλημ*..*λῶν λαλεῖν ὀκνήϲειε",
+                            "supplement": "με",
+                        }
+                    ],
+                },
+            )
+            assert resp_single.status_code == 200
+            assert resp_single.json()["predictions"][0]["token_str"] == "γαρ"
+            assert len(captured_calls) == 1
+            assert len(captured_calls[0]["demos"]) == 1
+            assert captured_calls[0]["demos"][0]["candidates"][0]["supplement"] == "με"
+
+            # 2. POST /predictions/batch su RAG + BERT: i demos raggiungono solo RAG, BERT non fallisce
+            captured_calls.clear()
+            resp_batch = client.post(
+                "/predictions/batch",
+                json={
+                    "model_ids": [str(rag_id), str(bert_id)],
+                    "context": "τοῦτο [...] ἀληθές",
+                    "num_predictions": 5,
+                    "demos": [
+                        {
+                            "context_with_gap": "καὶ [..] λόγον",
+                            "supplement": "τὸ",
+                        }
+                    ],
+                },
+            )
+            assert resp_batch.status_code == 200
+            assert len(resp_batch.json()["results"]) == 2
+            assert len(captured_calls) == 1
+            assert captured_calls[0]["demos"][0]["candidates"][0]["supplement"] == "τὸ"
+
+            # 3. Demo invalido (manca supplement) -> HTTP 400
+            resp_bad = client.post(
+                "/predictions",
+                json={
+                    "model_id": str(rag_id),
+                    "context": "τοῦτο [...] ἀληθές",
+                    "num_predictions": 5,
+                    "demos": [{"context_with_gap": "καὶ [..] λόγον"}],
+                },
+            )
+            assert resp_bad.status_code == 400
+    finally:
+        app.dependency_overrides.clear()
+
 
 
 

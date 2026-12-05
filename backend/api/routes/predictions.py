@@ -3,10 +3,12 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from typing import Annotated, List, Optional
 
 from backend.api.models import (
+    BatchPredictionRequest,
     BatchPredictionsResponse,
     FeedbackCreateRequest,
     FeedbackResponse,
     PredictionCount,
+    PredictionRequest,
     PredictionsResponse,
     TextCategoriesResponse,
 )
@@ -228,6 +230,69 @@ async def get_batch_predictions(
         human_feedback=human_feedback,
         rejected_candidates=rejected_candidates,
         use_rag=bool(use_rag),
+        **batch_kwargs,
+    )
+    return JSONResponse(status_code=200, content={"results": results})
+
+
+@router.post(
+    "/predictions",
+    response_model=PredictionsResponse,
+    summary="Genera predizioni accettando esempi few-shot manuali (`demos`) nel body JSON",
+)
+async def post_predictions(
+    payload: PredictionRequest,
+    service: SuggestionsService = Depends(get_service),
+):
+    extra_kwargs: dict = {}
+    if payload.human_feedback is not None:
+        extra_kwargs["human_feedback"] = payload.human_feedback
+    if payload.rejected_candidates is not None:
+        extra_kwargs["rejected_candidates"] = payload.rejected_candidates
+    if payload.use_rag is not None:
+        extra_kwargs["use_rag"] = payload.use_rag
+    if payload.session_id is not None and payload.session_id.strip():
+        extra_kwargs["session_id"] = payload.session_id.strip()
+    if payload.text_categories is not None:
+        extra_kwargs["text_categories"] = payload.text_categories
+    if payload.demos:
+        extra_kwargs["demos"] = [d.model_dump(exclude_none=True) for d in payload.demos]
+
+    predictions = await service.get_predictions(
+        model_id=payload.model_id,
+        context=payload.context,
+        num_tokens=payload.num_tokens,
+        num_predictions=payload.num_predictions,
+        **extra_kwargs,
+    )
+    return JSONResponse(status_code=200, content={"predictions": predictions})
+
+
+@router.post(
+    "/predictions/batch",
+    response_model=BatchPredictionsResponse,
+    summary="Esegue in parallelo l'inferenza su più modelli accettando esempi few-shot manuali (`demos`)",
+)
+async def post_batch_predictions(
+    payload: BatchPredictionRequest,
+    service: SuggestionsService = Depends(get_service),
+):
+    batch_kwargs: dict = {}
+    if payload.session_id is not None and payload.session_id.strip():
+        batch_kwargs["session_id"] = payload.session_id.strip()
+    if payload.text_categories is not None:
+        batch_kwargs["text_categories"] = payload.text_categories
+    if payload.demos:
+        batch_kwargs["demos"] = [d.model_dump(exclude_none=True) for d in payload.demos]
+
+    results = await service.get_batch_predictions(
+        model_ids=payload.model_ids,
+        context=payload.context,
+        num_tokens=payload.num_tokens,
+        num_predictions=payload.num_predictions,
+        human_feedback=payload.human_feedback,
+        rejected_candidates=payload.rejected_candidates,
+        use_rag=bool(payload.use_rag),
         **batch_kwargs,
     )
     return JSONResponse(status_code=200, content={"results": results})
