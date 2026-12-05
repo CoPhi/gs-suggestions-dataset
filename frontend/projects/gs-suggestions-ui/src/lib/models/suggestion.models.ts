@@ -1,8 +1,23 @@
+export interface ManualFewShotDemoInterface {
+  context_with_gap: string;
+  supplement?: string;
+  alternatives?: string[];
+  philological_reasoning?: string;
+  rationale?: string;
+  retrieved_passages?: string[];
+  text_category?: string;
+  text_categories?: string[];
+  gap_constraints?: string;
+  num_candidates?: number;
+  candidates?: Record<string, any>[];
+}
+
 export interface HitlRefinementOptions {
   human_feedback?: string;
   rejected_candidates?: string[];
   use_rag?: boolean;
   session_id?: string;
+  demos?: ManualFewShotDemoInterface[];
 }
 
 export interface AlternativeCandidateInterface {
@@ -199,6 +214,7 @@ export interface PromptGenerateEvent {
   num_tokens: number;
   num_predictions: number;
   use_rag?: boolean;
+  demos?: ManualFewShotDemoInterface[];
 }
 
 export interface PromptValidationErrorEvent {

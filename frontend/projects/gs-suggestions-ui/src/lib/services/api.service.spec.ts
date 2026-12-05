@@ -50,6 +50,35 @@ describe('ApiService', () => {
     plainReq.flush({ predictions: [] });
   });
 
+  it('should use POST /predictions and POST /predictions/batch when manual demos are provided', () => {
+    const demos = [{ context_with_gap: 'εἰ μόνοϲ ὁ πλημ[..]λῶν', supplement: 'με' }];
+
+    service.generateSuggestion('m1', 'τειχεσι[....]', 1, 5, { session_id: 'sess-fs', demos }).subscribe();
+    const postSingle = httpMock.expectOne('http://127.0.0.1:8000/predictions');
+    expect(postSingle.request.method).toBe('POST');
+    expect(postSingle.request.body).toEqual({
+      model_id: 'm1',
+      context: 'τειχεσι[....]',
+      num_tokens: 1,
+      num_predictions: 5,
+      demos,
+      session_id: 'sess-fs',
+    });
+    postSingle.flush({ predictions: [] });
+
+    service.generateBatchSuggestions(['m1', 'm2'], 'τειχεσι[....]', 1, 5, { demos }).subscribe();
+    const postBatch = httpMock.expectOne('http://127.0.0.1:8000/predictions/batch');
+    expect(postBatch.request.method).toBe('POST');
+    expect(postBatch.request.body).toEqual({
+      model_ids: ['m1', 'm2'],
+      context: 'τειχεσι[....]',
+      num_tokens: 1,
+      num_predictions: 5,
+      demos,
+    });
+    postBatch.flush({ results: [] });
+  });
+
   it('should use provideGreekSuggestionsUi apiUrl and strip trailing slashes', () => {
     TestBed.resetTestingModule();
     TestBed.configureTestingModule({

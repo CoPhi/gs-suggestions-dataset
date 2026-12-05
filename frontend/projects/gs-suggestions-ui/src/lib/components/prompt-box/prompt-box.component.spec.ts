@@ -736,4 +736,87 @@ describe('PromptBoxComponent', () => {
     expect(component.isCompactResting()).toBeFalse();
     expect(compiled.querySelector('.prompt-hints')).toBeTruthy();
   });
+
+  it('should configure manual few-shot demos via card and JSON and emit them on generate/refine', () => {
+    const generateSpy = spyOn(component.onGenerate, 'emit');
+    const refineSpy = spyOn(component.onRefineSubmit, 'emit');
+
+    // Seleziona modello LLM RAG -> mostra il pulsante Few-Shot
+    component.selectModel(mockRagModel._id);
+    fixture.detectChanges();
+
+    const compiled = fixture.nativeElement as HTMLElement;
+    const fewShotBtn = compiled.querySelector('.prompt-fewshot-btn') as HTMLButtonElement;
+    expect(fewShotBtn).toBeTruthy();
+
+    fewShotBtn.click();
+    fixture.detectChanges();
+    expect(component.isFewShotModalOpen()).toBeTrue();
+
+    // Aggiunta tramite scheda filologica semplificata
+    component.draftDemoForm.patchValue({
+      context_with_gap: 'εἰ μόνοϲ ὁ πλημ*..*λῶν λαλεῖν',
+      supplement: 'με',
+      philological_reasoning: 'Accordo nominativo maschile.',
+      text_category: 'phil.',
+    });
+    const addBtn = compiled.querySelector('.add-fewshot-card-btn') as HTMLButtonElement;
+    addBtn.click();
+    fixture.detectChanges();
+
+    expect(component.manualDemos().length).toBe(1);
+    expect(component.manualDemos()[0]).toEqual({
+      context_with_gap: 'εἰ μόνοϲ ὁ πλημ[..]λῶν λαλεῖν',
+      supplement: 'με',
+      philological_reasoning: 'Accordo nominativo maschile.',
+      text_category: 'phil.',
+    });
+    expect(compiled.querySelector('.fewshot-count-badge')?.textContent?.trim()).toBe('1');
+
+    // Passaggio a JSON, errore su JSON invalido e poi import valido
+    component.switchFewShotTab('json');
+    fixture.detectChanges();
+    component.updateFewShotJsonDraft('{invalid json');
+    component.applyFewShotJson();
+    fixture.detectChanges();
+    expect(component.fewShotError()).toBeTruthy();
+
+    component.updateFewShotJsonDraft(
+      JSON.stringify([{ context_with_gap: 'τοῦτο [..] ἀληθές', supplement: 'γε' }])
+    );
+    component.applyFewShotJson();
+    fixture.detectChanges();
+    expect(component.fewShotError()).toBeNull();
+    expect(component.manualDemos().length).toBe(1);
+    expect(component.manualDemos()[0].supplement).toBe('γε');
+
+    component.closeFewShotModal();
+    fixture.detectChanges();
+
+    // Invio generazione: deve includere demos senza azzerarli
+    component.setPromptText('καὶ *...* λόγον');
+    fixture.detectChanges();
+    component.generateSuggestions();
+    expect(generateSpy).toHaveBeenCalledTimes(1);
+    expect(generateSpy.calls.mostRecent().args[0].demos).toEqual([
+      { context_with_gap: 'τοῦτο [..] ἀληθές', supplement: 'γε' },
+    ]);
+    expect(component.manualDemos().length).toBe(1);
+
+    // Invio raffinamento: propaga comunque i demos configurati
+    fixture.componentRef.setInput('isRefinementMode', true);
+    fixture.detectChanges();
+    component.form.controls['text'].setValue('preferisci dativo');
+    component.generateSuggestions();
+    expect(refineSpy).toHaveBeenCalledTimes(1);
+    expect(refineSpy.calls.mostRecent().args[0].demos).toEqual([
+      { context_with_gap: 'τοῦτο [..] ἀληθές', supplement: 'γε' },
+    ]);
+
+    // Rimozione e svuotamento
+    component.removeManualDemo(0);
+    expect(component.manualDemos().length).toBe(0);
+    component.clearManualDemos();
+    expect(component.manualDemos().length).toBe(0);
+  });
 });

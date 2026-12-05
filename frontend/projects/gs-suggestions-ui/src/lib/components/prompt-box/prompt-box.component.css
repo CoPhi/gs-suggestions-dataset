@@ -260,8 +260,19 @@
     z-index: 1050;
 }
 
-.prompt-manual-modal {
+.prompt-manual-modal,
+.prompt-fewshot-modal {
     z-index: 1055;
+}
+
+.prompt-fewshot-btn {
+    font-size: 0.78rem;
+    padding: 0.22rem 0.65rem;
+    line-height: 1.2;
+}
+
+.fewshot-count-badge {
+    font-size: 0.7rem;
 }
 
 .manual-code-example code {
