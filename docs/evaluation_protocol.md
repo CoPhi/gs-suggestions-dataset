@@ -23,39 +23,39 @@ To isolate the causal contribution of external retrieval ($\Delta\text{RAG}$) fr
 
 ### 2.1 Source Benchmark (`rag-test-dataset.csv`)
 
-The evaluation dataset comprises expert-annotated philological records from five Herculaneum papyri (`PHerc. 1032`, `PHerc. 1004`, `PHerc. 1020`, `PHerc. 1018`, `PHerc. 1021`), annotated with:
+The evaluation dataset comprises expert-annotated philological records from nine Herculaneum papyri (`PHerc. 1032`, `PHerc. 1004`, `PHerc. 1020`, `PHerc. 1018`, `PHerc. 1021`, `PHerc. 164`, `PHerc. 1390`, `PHerc. 1506`, `PHerc. 1014`), annotated with:
 - Lacuna context (`Frammento Testuale`), expected character length (`*...*` dots and `Spazio in Lacuna`), canonical character supplement (`Supplemento Caretteri`), reconstructed word (`Supplemento Parole`), and plausible editorial alternatives (`Integrazioni plausibili alternative`).
-- Papyrological difficulty tier (`Difficoltà` $\in \{1, 2, 3\}$), primary justification tags (`Motivazione Principale per la scelta`: `spazio`, `grammatica`, `sintassi`, `paleografia`, `attestazioni`, `contesto`), grammatical/syntactic rationale, parallel passages (`Attestazione e Luoghi Paralleli`), and macro-context notes.
+- Papyrological difficulty tier (`Difficoltà` $\in \{1, 2, 3\}$), primary justification tags (`Motivazione Principale per la scelta`: `spazio`, `grammatica`, `sintassi`, `paleografia`, `attestazioni`, `contesto`), paleographic notes (`Fenomeni Paleografici`), grammatical/syntactic rationale, parallel passages (`Attestazione e Luoghi Paralleli`), and macro-context notes.
 
 ### 2.2 Automated Hygiene & Quarantine Funnel
 
 Deterministic ingestion in [`models/rag/rag_test_dataset.py`](../models/rag/rag_test_dataset.py) (`load_rag_test_dataset`) applies a transparent curation funnel without silently altering canonical gold labels:
 
-1. **Empty Row Filtering**: `1,000` raw CSV rows $\rightarrow$ `461` empty rows excluded $\rightarrow$ `539` populated records.
-2. **Mechanical Normalization (`75` records sanitized)**:
+1. **Empty Row Filtering**: `1,000` raw CSV rows $\rightarrow$ `80` empty rows excluded $\rightarrow$ `920` populated records.
+2. **Mechanical Normalization (`91` records sanitized)**:
    - Conversion of legacy `*...*` / bare `..` / inline `*<text>*` gap markers to standardized `[...]` Leiden masks, plus secondary-gap `<UNK>` disambiguation for multi-lacuna contexts.
    - Removal of stray editorial brackets (`[`, `]`) outside the target gap and disambiguation of slash-separated multi-gold annotations (`/`).
    - **Intra-token Latin Homoglyph Sanitization** (`_fix_latin_homoglyphs_in_greek_text`): repairs keyboard homoglyphs (e.g., ASCII `c, o, M, i` inside Greek tokens such as `Mέντωρ` $\rightarrow$ `Μέντωρ`, `λέγουcιν` $\rightarrow$ `λέγουσιν`, `*.......*oδε` $\rightarrow$ `*.......*οδε`) across `Frammento Testuale`, `Supplemento Caretteri`, and `Supplemento Parole` while strictly preserving control tokens (`<UNK>`, `UNK`). This eliminates tokenization corruption in BERT/Ithaca/BM25 and recovers false-positive quarantines (e.g., `gs-0398`).
-3. **Consistency Quarantine (`33` records excluded)**:
-   - Missing canonical gold / open alternatives only (`5` cases) and genuine editorial inconsistencies between `Supplemento Caretteri`, `Supplemento Parole`, and flanking word affixes (`28` cases, e.g., prefix/suffix boundary duplications or character-count mismatches such as `gs-0391`). Quarantined items are logged in [`eval/results/rag_test_dataset_audit.md`](../eval/results/rag_test_dataset_audit.md) for human philological review rather than patched programmatically.
-4. **Final Valid Pool**: **`506` valid cases** (`Diff. 1: 210`, `Diff. 2: 194`, `Diff. 3: 102`; `99` multi-word lacunae; `82` with annotated plausible alternatives).
+3. **Consistency Quarantine (`74` records excluded)**:
+   - Missing canonical gold / open alternatives / missing difficulty (`6` cases) and genuine editorial inconsistencies between `Supplemento Caretteri`, `Supplemento Parole`, and flanking word affixes (`68` cases, e.g., prefix/suffix boundary duplications or character-count mismatches such as `gs-0391`). Quarantined items are logged in [`eval/results/rag_test_dataset_audit.md`](../eval/results/rag_test_dataset_audit.md) for human philological review rather than patched programmatically.
+4. **Final Valid Pool**: **`846` valid cases** (`Diff. 1: 287`, `Diff. 2: 309`, `Diff. 3: 250`; `247` multi-word lacunae; `118` with annotated plausible alternatives; `304` with `Fenomeni Paleografici` notes).
 
-### 2.3 Union-Find Group-Disjoint Split (`20%` ICL/Dev vs. `80%` Held-Out Test)
+### 2.3 Cross-Papyrus Union-Find Group-Disjoint Split (`20%` ICL/Dev vs. `N=500` Stratified Held-Out Test)
 
-Multiple lacunae frequently originate from the **same papyrus column** (`(papyrus, location)`) or overlapping sliding context windows. Standard row-level random/stratified splitting causes severe **intra-column data leakage** (in our audit, row-level splitting exposed `74.4%` of test items to a shared column and `47.0%` to `>=25`-character contiguous Greek text overlaps with training examples, leaking the exact missing text).
+Multiple lacunae frequently originate from the **same papyrus column** (`(papyrus, location)`), overlapping sliding context windows, or parallel copies across rolls (e.g., `PHerc. 1021` and `PHerc. 164` for Philodemus' *Historia Academicorum*). Standard row-level random/stratified splitting causes severe **intra-column and cross-roll data leakage** (in our prior audit, row-level splitting exposed `74.4%` of test items to a shared column and `47.0%` to `>=25`-character contiguous Greek text overlaps with training examples, leaking the exact missing text).
 
-To guarantee zero leakage, `build_case_context_clusters` and `split_rag_test_dataset(..., group_disjoint=True)` in [`models/rag/rag_test_dataset.py`](../models/rag/rag_test_dataset.py) partition cases at the **column/context cluster level**:
+To guarantee zero leakage, `build_case_context_clusters` and `split_rag_test_dataset(..., group_disjoint=True, test_size=500)` in [`models/rag/rag_test_dataset.py`](../models/rag/rag_test_dataset.py) partition cases at the **column/context cluster level across all papyri**:
 
-1. **Connected-Component Clustering**: A Union-Find graph merges two valid cases if they share a non-empty `(papyrus, location)` OR belong to the same papyrus and share any contiguous normalized Greek substring of $\ge 25$ base characters (`has_greek_substring_overlap`). This yields **`58` disjoint clusters** across the `506` cases.
-2. **Stratified Cluster Allocation** (`seed=42`, target `train_ratio=0.20`): Multi-cluster papyri (`PHerc. 1004`, `1018`, `1020`, `1032`) contribute proportional clusters to the ICL/Dev Bank while preserving $\ge 1$ cluster per papyrus in Test, optimizing difficulty balance and rare `motivation_tags` coverage. Single-cluster papyri (`PHerc. 1021`, `4` cases) are assigned strictly to Test as an **unseen-scroll out-of-distribution (OOD)** probe.
+1. **Cross-Papyrus Connected-Component Clustering**: A Union-Find graph merges two valid cases if they share a non-empty `(papyrus, location)` OR share any contiguous normalized Greek substring of $\ge 25$ base characters (`has_greek_substring_overlap`), even across different papyri (`PHerc. 1021` $\leftrightarrow$ `PHerc. 164`). This yields **`102` disjoint clusters** across the `846` valid cases.
+2. **Stratified Cluster Allocation & `N=500` Test Subsampling** (`seed=42`, `train_ratio=0.20`, `test_size=500`, `test_stratification="proportional"`): Multi-cluster papyri (`PHerc. 1004`, `1014`, `1018`, `1020`, `1021`, `1032`, `1390`, `1506`) contribute proportional clusters (`23` clusters, `176` cases) to the ICL/Dev Bank while preserving $\ge 1$ cluster per papyrus in Test, optimizing difficulty balance and rare `motivation_tags` coverage. Single-cluster papyri (`PHerc. 164`, together with its cross-linked `PHerc. 1021` cluster) are assigned strictly to Test as an **unseen-scroll out-of-distribution (OOD)** probe, and `500` evaluation cases are sampled via Hamilton proportional stratification by `(Difficoltà, Papiro)` from the `670`-case held-out test pool (`79` clusters).
 
 | Split | Clusters | Cases (%) | Diff. 1 | Diff. 2 | Diff. 3 | Multi-Word | Shared Columns | $\ge 25$-char Substring Overlap |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **ICL / Dev Bank (`train`)** | 12 | **105** (20.8%) | 45 | 40 | 20 | 21 | — | — |
-| **Held-Out Test (`test`)** | 46 | **401** (79.2%) | 165 | 154 | 82 | 78 | **0** | **0** |
-| **Total Valid Pool** | **58** | **506** (100.0%) | **210** | **194** | **102** | **99** | **0** | **0** |
+| **ICL / Dev Bank (`train`)** | 23 | **176** (20.8% of 846) | 56 | 59 | 61 | 60 | — | — |
+| **Stratified Held-Out Test (`test`, `N=500`)** | 79 (pool) | **500** (from 670 pool) | 173 | 186 | 141 | 139 | **0** | **0** |
+| **Total Valid Pool** | **102** | **846** (100.0%) | **287** | **309** | **250** | **247** | **0** | **0** |
 
-*Test distribution by papyrus*: `PHerc. 1032` (`156`), `PHerc. 1004` (`145`), `PHerc. 1020` (`77`), `PHerc. 1018` (`19`), `PHerc. 1021` (`4`, unseen-scroll OOD). The deterministic manifest with source CSV SHA-256 checksum is locked at [`eval/results/rag_test_split_20_80.json`](../eval/results/rag_test_split_20_80.json).
+*Test distribution by papyrus (`N=500`)*: `PHerc. 1032` (`116`), `PHerc. 1021` (`115`), `PHerc. 1004` (`105`), `PHerc. 1020` (`59`), `PHerc. 1506` (`43`), `PHerc. 1390` (`23`), `PHerc. 1014` (`21`), `PHerc. 1018` (`14`), `PHerc. 164` (`4`, unseen-scroll OOD). The deterministic manifest with source CSV SHA-256 checksum is locked at [`eval/results/rag_test_split_500.json`](../eval/results/rag_test_split_500.json).
 
 ---
 
@@ -68,7 +68,7 @@ The retrieval index ([`models/rag/index/hybrid_meta.json`](../models/rag/index/h
 - **Dense Semantic Search** (`w=0.45`): `CNR-ILC/gs-GreBerta` mean-pooled embeddings over lacuna-centered multi-view queries (`build_centered_dense_query`).
 - **Dual-Path Multi-Word Span Matcher**: zero-rebuild CSR scan for 2–4 word sequences matching surviving word boundaries.
 
-### 3.2 Isolated IR Ablation Results on the 401-Case Test Split (Zero LLM Calls)
+### 3.2 Isolated IR Ablation Results (Prior 401-Case Split Baseline; Zero LLM Calls)
 
 Executed via `make rag-eval-retrieval` ([`eval/results/rag_test_retrieval_evaluation.md`](../eval/results/rag_test_retrieval_evaluation.md)):
 - **Corpus Ceiling** (gold attested anywhere in the `20,000`-passage index): **`298 / 401` (`74.31%`)**.
@@ -86,7 +86,7 @@ Executed via `make rag-eval-retrieval` ([`eval/results/rag_test_retrieval_evalua
 
 ## 4. Model Cohort (9 Models Across 4 Architectural Families)
 
-Every model is evaluated under identical test-set conditions (`N = 401`) on both `No-RAG` ($k=0$) and `With-RAG` ($k=5$):
+Every model is evaluated under identical test-set conditions (`N = 500`) on both `No-RAG` ($k=0$) and `With-RAG` ($k=5$):
 
 | Family | Model Identifier | Paradigm & Context Window | Inference Backend | Role in Study |
 | :--- | :--- | :--- | :--- | :--- |
@@ -108,13 +108,13 @@ Every model is evaluated under identical test-set conditions (`N = 401`) on both
 
 ```mermaid
 flowchart LR
-    CSV["rag-test-dataset.csv (1,000 rows)"] --> HYG["Audit & Homoglyph Hygiene (506 valid / 33 quarantined)"]
-    HYG --> CLUS["Union-Find Clusters (58 column/context groups)"]
-    CLUS -->|"20% (12 clusters)"| ICL["ICL / Dev Bank (105 cases)"]
-    CLUS -->|"80% (46 clusters)"| TEST["Held-Out Test Set (401 cases)"]
-    ICL --> KNN["GreekIclExampleBank (m=4 label-free k-NN)"]
-    TEST --> NORAG["Pure Parametric No-RAG (k=0, no TLG lexicon)"]
-    TEST --> WITHRAG["With-RAG (k=5 hybrid RRF + TLG calibration)"]
+    CSV["rag-test-dataset.csv (1,000 rows)"] --> HYG["Audit & Homoglyph Hygiene (846 valid / 74 quarantined)"]
+    HYG --> CLUS["Cross-Papyrus Union-Find Clusters (102 groups)"]
+    CLUS -->|"20% (23 clusters)"| ICL["ICL / Dev Bank (176 cases)"]
+    CLUS -->|"80% (79 clusters, 670 pool)"| SUB["Stratified N=500 Test Sample"]
+    ICL --> KNN["GreekIclExampleBank (m=4 label-free k-NN, 151 demos)"]
+    SUB --> NORAG["Pure Parametric No-RAG (k=0, no TLG lexicon)"]
+    SUB --> WITHRAG["With-RAG (k=5 hybrid RRF + TLG calibration)"]
     KNN -->|"retrieved_passages=[]"| NORAG
     KNN -->|"retrieved_passages=k5"| WITHRAG
     NORAG -->|"Offline 0-call rescore"| LEX["+TLG Lexicon (no_rag_lexicon)"]
@@ -134,7 +134,7 @@ In `fill_mask_rag` ([`models/rag/inference.py`](../models/rag/inference.py)), `e
 For generative LLMs, comparing `No-RAG (0-shot)` against `With-RAG (ICL)` confounds $\Delta\text{RAG}$ with $\Delta\text{ICL}$. [`models/rag/icl.py`](../models/rag/icl.py) resolves this via `GreekIclExampleBank` ($m=4$ demos per query, injected thread-safely per call without mutating shared predictor state):
 
 1. **Label-Free Exemplar Scoring & Quality Filter** (uses **only** runtime-observable query features and static train-side richness; never accesses gold `difficulty` or `is_multi_word` of $q$):
-   - Train exemplars lacking grammatical/syntactic reasoning (`gold_reasoning == ""`) are filtered out (`require_gold_reasoning=True`, yielding `101/105` high-signal train exemplars).
+   - Train exemplars lacking grammatical/syntactic reasoning (`gold_reasoning == ""`) are filtered out (`require_gold_reasoning=True`, yielding `151/176` high-signal train exemplars).
    - $$S(q, e) = 0.27\,\mathbb{I}[g(q)=g(e)] + 0.225\,\max\!\left(0, 1 - \frac{|\ell_q - \ell_e|}{8}\right) + 0.135\,\text{Jaccard}(C_q, C_e) + 0.27\,\frac{1 + \cos(\mathbf{v}_q, \mathbf{v}_e)}{2} + 0.10\,R(e)$$
    where $g(\cdot) \in \{\text{word}, \text{suffix}, \text{default}\}$ is the morphological gap policy, $\ell$ is the centered character length, $C$ is the `<cla>` category set, $\mathbf{v}$ is the L2-normalized embedding of the 32-word lacuna-anchored context window (`build_centered_dense_query`), and $R(e) \in [0, 1]$ measures static annotation richness (`alternatives`, extended `gold_reasoning`, `motivation_tags`, `space_note`).
    - **Anisotropy Correction (`dense_centered`)**: When a dense retriever (`GreekBertEmbedder`, `CNR-ILC/gs-GreBerta`) is active and the train bank contains $N \ge 8$ exemplars, embeddings are centered against the train-only centroid $\boldsymbol{\mu}_{\text{train}} = \frac{1}{|E|}\sum_{e \in E}\mathbf{u}_e$ and L2-renormalized ($\mathbf{v} = (\mathbf{u} - \boldsymbol{\mu}_{\text{train}}) / \|\mathbf{u} - \boldsymbol{\mu}_{\text{train}}\|_2$, 100% *label-free*, zero test leakage) to eliminate MLM anisotropy and hubness; a deterministic 256-dim character 3-gram encoder (`char_3gram`) serves as fallback when dense retrieval is unavailable. Provenance is tracked in `run_signature["icl_encoder"]` (selectable via `--icl-encoder`).
@@ -178,7 +178,7 @@ For every paired comparison (`No-RAG vs. With-RAG`, `No-RAG vs. +TLG Lexicon`, `
 
 ### 6.4 Paper-Ready LaTeX Table Schemas
 
-**Table 1: Main Cross-Family Benchmark (`No-RAG` vs. `With-RAG`, $N=401$, `dots_adaptive`)**
+**Table 1: Main Cross-Family Benchmark (`No-RAG` vs. `With-RAG`, $N=500$, `dots_adaptive`)**
 
 ```latex
 \begin{table*}[t]
@@ -201,20 +201,20 @@ Frontier UB & GPT Astra 6.2 (ICL) & -- & -- & -- & -- & -- & -- \\
 Frontier UB & Gemini 4 Neon (ICL) & -- & -- & -- & -- & -- & -- \\
 \bottomrule
 \end{tabular}
-\caption{Impact of Hybrid RAG ($k=5$) on the 401-case group-disjoint Herculaneum papyri test set.}
+\caption{Impact of Hybrid RAG ($k=5$) on the 500-case stratified group-disjoint Herculaneum papyri test set.}
 \end{table*}
 ```
 
 ### 6.5 Reproducible Execution Runbook (`Makefile`)
 
-1. **Zero-Cost Preparation & Retrieval Ablation** *(already executed and verified)*:
+1. **Zero-Cost Preparation & Retrieval Ablation**:
    ```bash
-   make rag-split-dataset      # Generates eval/results/rag_test_split_20_80.json + audit report
-   make rag-eval-retrieval     # Evaluates BM25 vs Dense vs Hybrid RRF on N=401 test split
+   make rag-split-dataset      # Generates eval/results/rag_test_split_500.json + audit report
+   make rag-eval-retrieval     # Evaluates BM25 vs Dense vs Hybrid RRF on N=500 test split
    ```
 2. **Local Models Evaluation (Zero API Cost, Local GPU)**:
    ```bash
-   make rag-eval-dataset           # BERT (x3) + Ithaca on N=401 test split (dots_adaptive)
+   make rag-eval-dataset           # BERT (x3) + Ithaca on N=500 test split (dots_adaptive)
    make rag-eval-dataset-oracle    # Sensitivity analysis under gold_oracle on local models
    ```
 3. **Open-Weights 70B LLMs + 2×2 ICL Ablation** *(requires `HF_TOKEN` Inference Providers quota)*:

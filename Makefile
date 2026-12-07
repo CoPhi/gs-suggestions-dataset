@@ -765,11 +765,13 @@ RAG_OUTPUT_MD ?= eval/results/rag_test_abs_evaluation.md
 RAG_OUTPUT_CSV ?= eval/results/rag_test_abs_predictions.csv
 RAG_OUTPUT_JSON ?= eval/results/rag_test_abs_evaluation.json
 RAG_TEST_CSV ?= rag-test-dataset.csv
-RAG_TEST_SUBSET_SIZE ?= 250
+RAG_TEST_SUBSET_SIZE ?= 500
 RAG_TEST_SEED ?= 42
-RAG_TEST_SUBSET_MANIFEST ?= eval/results/rag_test_subset_250.json
-RAG_SPLIT_MANIFEST ?= eval/results/rag_test_split_20_80.json
+RAG_TEST_SUBSET_MANIFEST ?= eval/results/rag_test_subset_500.json
+RAG_SPLIT_MANIFEST ?= eval/results/rag_test_split_500.json
 RAG_TRAIN_RATIO ?= 0.20
+RAG_TEST_SIZE ?= 500
+RAG_TEST_STRATIFICATION ?= proportional
 RAG_VAL_RATIO ?= 0.25
 RAG_ICL_DEMOS ?= 4
 RAG_LLM_ABLATE_ZEROSHOT ?= true
@@ -808,7 +810,7 @@ RAG_TEST_FRONTIER_LIMIT ?=
 RAG_TEST_FRONTIER_OUTPUT_MD ?= eval/results/rag_test_frontier_evaluation.md
 RAG_TEST_FRONTIER_OUTPUT_JSON ?= eval/results/rag_test_frontier_evaluation.json
 RAG_TEST_FRONTIER_OUTPUT_CSV ?= eval/results/rag_test_frontier_evaluation.csv
-RAG_TEST_CHECKPOINT_DIR ?= eval/results/rag_test_checkpoints
+RAG_TEST_CHECKPOINT_DIR ?= eval/results/rag_test_checkpoints_500
 # 2 slot nella shared_bert_cache per tenere in memoria sia l'embedder denso (gs-GreBerta) sia il modello MLM valutato
 RAG_EVAL_MAX_BERT_MODELS ?= 2
 RAG_TEST_RETRIEVAL_OUTPUT_MD ?= eval/results/rag_test_retrieval_evaluation.md
@@ -839,7 +841,7 @@ rag:
 	@echo "   make rag-eval [RAG_LM=$(RAG_LM) EVAL_DATASET=$(EVAL_DATASET) POLICY=$(POLICY) RAG_COMPILED_PATH=... RAG_COMPARE_COMPILED=true]"
 	@echo "   make rag-eval-abs [RAG_LM=$(RAG_LM) RAG_CSV_PATH=$(RAG_CSV_PATH) RAG_TOP_K_PASSAGES=$(RAG_TOP_K_PASSAGES)]"
 	@echo "   make rag-audit-dataset [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_TEST_SUBSET_SIZE=$(RAG_TEST_SUBSET_SIZE)]"
-	@echo "   make rag-split-dataset [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST) RAG_TRAIN_RATIO=$(RAG_TRAIN_RATIO)]"
+	@echo "   make rag-split-dataset [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST) RAG_TRAIN_RATIO=$(RAG_TRAIN_RATIO) RAG_TEST_SIZE=$(RAG_TEST_SIZE) RAG_TEST_STRATIFICATION=$(RAG_TEST_STRATIFICATION)]"
 	@echo "   make rag-eval-retrieval [RAG_TEST_CSV=$(RAG_TEST_CSV) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST)]"
 	@echo "   make rag-eval-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST) RAG_TEST_GAP_LEN_MODE=$(RAG_TEST_GAP_LEN_MODE)]"
 	@echo "   make rag-eval-dataset-oracle [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST)]"
@@ -942,16 +944,18 @@ rag-audit-dataset:
 		--audit-md "$(RAG_TEST_AUDIT_MD)"
 
 rag-split-dataset:
-	@echo "=== Generazione Split Group-Disjoint ($(RAG_TRAIN_RATIO)) su [$(RAG_TEST_CSV)] -> [$(RAG_SPLIT_MANIFEST)] ==="
+	@echo "=== Generazione Split Group-Disjoint ($(RAG_TRAIN_RATIO), test_size=$(RAG_TEST_SIZE), $(RAG_TEST_STRATIFICATION)) su [$(RAG_TEST_CSV)] -> [$(RAG_SPLIT_MANIFEST)] ==="
 	uv run --no-sync python -c "\
 from pathlib import Path; \
 from models.rag.rag_test_dataset import (load_rag_test_dataset, split_rag_test_dataset, save_split_manifest, format_rag_test_audit_markdown); \
 valid, audit = load_rag_test_dataset('$(RAG_TEST_CSV)'); \
-tr, te, s = split_rag_test_dataset(valid, train_ratio=$(RAG_TRAIN_RATIO), seed=$(RAG_TEST_SEED), group_disjoint=True); \
+raw_ts = '$(RAG_TEST_SIZE)'.strip(); \
+test_sz = int(raw_ts) if raw_ts and int(raw_ts) > 0 else None; \
+tr, te, s = split_rag_test_dataset(valid, train_ratio=$(RAG_TRAIN_RATIO), test_size=test_sz, seed=$(RAG_TEST_SEED), group_disjoint=True, test_stratification='$(RAG_TEST_STRATIFICATION)'); \
 save_split_manifest('$(RAG_SPLIT_MANIFEST)', tr, te, s, audit_report=audit, csv_path='$(RAG_TEST_CSV)'); \
 md = format_rag_test_audit_markdown(audit, split_summary=s); \
 p = Path('$(RAG_TEST_AUDIT_MD)'); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(md, encoding='utf-8'); \
-print(f'Split salvato: valid={len(valid)}, train={len(tr)}, test={len(te)}, shared_locs={s[\"shared_locations_count\"]}, substr_leak={s[\"context_substring_leak_count\"]}')"
+print(f'Split salvato: valid={len(valid)}, train={len(tr)}, test={len(te)}, shared_locs={s[\"shared_locations_count\"]}, substr_leak={s[\"context_substring_leak_count\"]}, diff={s[\"test\"][\"counts_by_difficulty\"]}')"
 
 rag-eval-retrieval:
 	@echo "=== Valutazione IR e Ablation Retriever (BM25 vs Dense vs Hybrid RRF) su [$(RAG_TEST_CSV)] ==="

@@ -149,7 +149,7 @@ def test_split_rag_test_dataset_stratification_and_manifest_roundtrip(tmp_path: 
     csv_path = Path("rag-test-dataset.csv")
     assert csv_path.is_file()
     cases, audit = load_rag_test_dataset(csv_path)
-    assert len(cases) == 506
+    assert len(cases) == 846
 
     train_a, test_a, summary_a = split_rag_test_dataset(cases, train_ratio=0.20, seed=42)
     train_b, test_b, _ = split_rag_test_dataset(cases, train_ratio=0.20, seed=42)
@@ -165,25 +165,41 @@ def test_split_rag_test_dataset_stratification_and_manifest_roundtrip(tmp_path: 
     train_ids = {c.case_id for c in train_a}
     test_ids = {c.case_id for c in test_a}
     assert train_ids.isdisjoint(test_ids)
-    assert len(train_ids | test_ids) == 506
+    assert len(train_ids | test_ids) == 846
 
     # Tutte le difficoltà e tutti i 6 tag devono comparire in entrambi gli split;
-    # tutti i papiri multi-cluster compaiono in train mentre tutti e 5 i papiri (incluso PHerc. 1021) compaiono in test.
+    # gli 8 papiri multi-cluster compaiono in train mentre tutti e 9 i papiri (incluso PHerc. 164) compaiono in test.
     for bucket_key in ("counts_by_difficulty", "counts_by_motivation"):
         assert set(summary_a["train"][bucket_key].keys()) == set(summary_a["test"][bucket_key].keys())
     assert set(summary_a["train"]["counts_by_papyrus"].keys()) == {
         "PHerc. 1004",
-        "PHerc. 1018",
-        "PHerc. 1020",
-        "PHerc. 1032",
-    }
-    assert set(summary_a["test"]["counts_by_papyrus"].keys()) == {
-        "PHerc. 1004",
+        "PHerc. 1014",
         "PHerc. 1018",
         "PHerc. 1020",
         "PHerc. 1021",
         "PHerc. 1032",
+        "PHerc. 1390",
+        "PHerc. 1506",
     }
+    assert set(summary_a["test"]["counts_by_papyrus"].keys()) == {
+        "PHerc. 1004",
+        "PHerc. 1014",
+        "PHerc. 1018",
+        "PHerc. 1020",
+        "PHerc. 1021",
+        "PHerc. 1032",
+        "PHerc. 1390",
+        "PHerc. 1506",
+        "PHerc. 164",
+    }
+
+    # Split stratificato da 500 casi di test dal complemento del train
+    tr_500, te_500, sum_500 = split_rag_test_dataset(cases, train_ratio=0.20, test_size=500, seed=42)
+    assert len(tr_500) == len(train_a)
+    assert len(te_500) == 500
+    assert sum_500["shared_locations_count"] == 0
+    assert sum_500["context_substring_leak_count"] == 0
+    assert len(sum_500["test"]["counts_by_papyrus"]) == 9
 
     # Split espliciti train_size / test_size e split interno train/val
     tr_fixed, te_fixed, _ = split_rag_test_dataset(cases, train_size=40, test_size=120, seed=7)

@@ -224,19 +224,19 @@ def test_real_rag_test_dataset_audit_and_subset_250(tmp_path: Path):
         pytest.skip("rag-test-dataset.csv non presente nel workspace")
 
     cases, audit = load_rag_test_dataset(real_csv)
-    assert audit["skipped_empty_count"] == 461
-    assert audit["valid_count"] == 506
-    assert audit["quarantined_count"] == 33
+    assert audit["skipped_empty_count"] == 80
+    assert audit["valid_count"] == 846
+    assert audit["quarantined_count"] == 74
     quarantined_ids = {q["case_id"] for q in audit["quarantined"]}
     # Verifica che i principali refusi reali siano quarantenati e nessun falso positivo su casi validi noti
-    for expected_q in ("gs-0081", "gs-0164", "gs-0188", "gs-0293", "gs-0329", "gs-0042", "gs-0025", "gs-0288"):
+    for expected_q in ("gs-0081", "gs-0164", "gs-0188", "gs-0293", "gs-0329", "gs-0025", "gs-0288"):
         assert expected_q in quarantined_ids
-    for expected_valid in ("gs-0027", "gs-0078", "gs-0100", "gs-0196", "gs-0229", "gs-0243", "gs-0270", "gs-0313", "gs-0348"):
+    for expected_valid in ("gs-0027", "gs-0042", "gs-0078", "gs-0100", "gs-0196", "gs-0229", "gs-0243", "gs-0270", "gs-0313", "gs-0348"):
         assert expected_valid not in quarantined_ids
 
     by_id = {c.case_id: c for c in cases}
     assert len(by_id) == len(cases)
-    assert "gs-0175" in by_id and "gs-0175#2" in by_id
+    assert "gs-0175" in by_id
     assert "οὐ[...]" in by_id["gs-0078"].x and "<UNK>" in by_id["gs-0078"].x
     assert by_id["gs-0031"].char_tolerance_hint == 1
     assert by_id["gs-0002"].char_tolerance_hint == 0
@@ -244,6 +244,10 @@ def test_real_rag_test_dataset_audit_and_subset_250(tmp_path: Path):
     subset, sub_sum = sample_balanced_subset(cases, target_size=250, seed=42)
     assert len(subset) == 250
     assert sub_sum["counts_by_difficulty"]["3"] == min(250 // 3, sum(1 for c in cases if c.difficulty == 3))
+
+    subset_500, sub_sum_500 = sample_balanced_subset(cases, target_size=500, seed=42)
+    assert len(subset_500) == 500
+    assert sub_sum_500["counts_by_difficulty"] == {"1": 167, "2": 167, "3": 166}
 
     manifest_path = tmp_path / "subset_250.json"
     save_subset_manifest(manifest_path, subset, sub_sum, audit_report=audit)

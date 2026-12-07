@@ -24,7 +24,9 @@ from models.rag.evaluation import (
 from models.rag.icl import GreekIclExampleBank, _extract_centered_query_window
 from models.rag.inference import fill_mask_rag
 from models.rag.rag_test_dataset import (
+    PAPYRUS_TO_TLG_CATEGORIES,
     RagTestCase,
+    _audit_split_leakage,
     _fix_latin_homoglyphs_in_greek_text,
     build_case_context_clusters,
     load_rag_test_dataset,
@@ -94,9 +96,16 @@ def test_fix_latin_homoglyphs_preserves_unk_and_recovers_gs0398():
     cases, audit = load_rag_test_dataset("rag-test-dataset.csv")
     valid_ids = {c.case_id for c in cases}
     quarantined_ids = {q["case_id"] for q in audit["quarantined"]}
-    assert len(cases) == 506
+    assert len(cases) == 846
     assert "gs-0398" in valid_ids
     assert "gs-0391" in quarantined_ids
+    # Verifica caricamento colonna corretta `Fenomeni Paleografici` e mappatura <cla> dei 9 papiri
+    assert sum(1 for c in cases if c.paleography_note) > 300
+    by_pap = {c.papyrus: c.text_categories for c in cases}
+    assert by_pap["PHerc. 164"] == PAPYRUS_TO_TLG_CATEGORIES["PHerc. 164"]
+    assert by_pap["PHerc. 1506"] == PAPYRUS_TO_TLG_CATEGORIES["PHerc. 1506"]
+    assert by_pap["PHerc. 1014"] == PAPYRUS_TO_TLG_CATEGORIES["PHerc. 1014"]
+    assert by_pap["PHerc. 1390"] == PAPYRUS_TO_TLG_CATEGORIES["PHerc. 1390"]
 
 
 def test_group_disjoint_clustering_prevents_column_and_substring_leakage():
@@ -442,7 +451,7 @@ def test_icl_bank_strict_grounding_quality_filter_and_richness_ranking():
 def test_icl_bank_on_real_train_split_filters_missing_reasoning_and_external_citations():
     import json
 
-    split_path = Path("eval/results/rag_test_split_20_80.json")
+    split_path = Path("eval/results/rag_test_split_500.json")
     csv_path = Path("rag-test-dataset.csv")
     if not split_path.is_file() or not csv_path.is_file():
         pytest.skip("Dataset o manifest split non presenti nel workspace")
@@ -453,7 +462,7 @@ def test_icl_bank_on_real_train_split_filters_missing_reasoning_and_external_cit
     train_cases = [c for c in cases if c.case_id in train_ids]
 
     bank = GreekIclExampleBank(train_cases, retriever=None)
-    assert len(bank) == 101
+    assert len(bank) == 151
 
     demos_no, ids_no = bank.select_demos(
         query_text="οὐδὲν [.....] εἶναι δοκεῖ",
@@ -765,3 +774,186 @@ def test_recompute_only_matches_icl_encoder_run_signature(tmp_path: Path):
     assert first_rec["run_signature"]["icl_encoder"] == report_live["icl_encoder"]
     md = format_rag_test_evaluation_markdown(report_recompute)
     assert report_live["icl_encoder"] in md
+
+
+def test_cross_papyrus_clustering_and_leakage_audit():
+    shared = "τότε δὲ καὶ μᾶλλόν τι διὰ τὴν Πλάτωνος τελευτὴν"
+    c_1021_a = _make_case("p1", "PHerc. 1021", "Cr. 2 col. V", f"{shared} ἐπι[....]ντος", ["σπεύσα"])
+    c_1021_b = _make_case("p2", "PHerc. 1021", "Col. 10", "ἄλλο τελείως ἀνεξάρτητο [..] κείμενο", ["γε"])
+    c_1021_c = _make_case("p3", "PHerc. 1021", "Col. 11", "τρίτο ἀνεξάρτητο [....] χωρίο", ["λόγο"])
+    c_164 = _make_case("p4", "PHerc. 164", "frg. 4", f"[.......]αι {shared} ἐπισπεύσαντος", ["τότε"])
+
+    clusters = build_case_context_clusters([c_1021_a, c_1021_b, c_1021_c, c_164], min_shared_chars=25)
+    assert len(clusters) == 3
+    merged = [cl for cl in clusters if len(cl) == 2]
+    assert len(merged) == 1
+    assert {c.case_id for c in merged[0]} == {"p1", "p4"}
+
+    # Verifica che _audit_split_leakage rilevi l'overlap anche su papiri diversi
+    shared_locs, leak_sub = _audit_split_leakage([c_1021_a], [c_164], min_shared_chars=25)
+    assert shared_locs == 0
+    assert leak_sub == 1
+
+    # In split_rag_test_dataset il cluster misto contenente l'unico cluster di PHerc. 164 resta in test
+    tr, te, summary = split_rag_test_dataset([c_1021_a, c_1021_b, c_1021_c, c_164], train_ratio=0.35, seed=42)
+    assert summary["context_substring_leak_count"] == 0
+    te_ids = {c.case_id for c in te}
+    assert {"p1", "p4"}.issubset(te_ids)
+    assert len(tr) >= 1
+
+
+def test_split_test_size_proportional_and_balanced_difficulty():
+    csv_path = Path("rag-test-dataset.csv")
+    cases, _ = load_rag_test_dataset(csv_path)
+
+    tr_p, te_p, s_p = split_rag_test_dataset(
+        cases,
+        train_ratio=0.20,
+        test_size=500,
+        seed=42,
+        group_disjoint=True,
+        test_stratification="proportional",
+    )
+    assert len(te_p) == 500
+    assert s_p["context_substring_leak_count"] == 0
+    assert s_p["shared_locations_count"] == 0
+    assert s_p["test_stratification"] == "proportional"
+    assert len(s_p["test"]["counts_by_papyrus"]) == 9
+
+    tr_b, te_b, s_b = split_rag_test_dataset(
+        cases,
+        train_ratio=0.20,
+        test_size=500,
+        seed=42,
+        group_disjoint=True,
+        test_stratification="balanced_difficulty",
+    )
+    assert len(tr_b) == len(tr_p)
+    assert len(te_b) == 500
+    assert s_b["context_substring_leak_count"] == 0
+    assert s_b["test"]["counts_by_difficulty"] == {"1": 167, "2": 167, "3": 166}
+    assert len(s_b["test"]["counts_by_papyrus"]) == 9
+
+
+def test_split_manifest_csv_sha256_mismatch_raises(tmp_path: Path):
+    csv_path = tmp_path / "mini_sha.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "ID,Difficoltà,Provenienza,Frammento Testuale,Supplemento Caretteri,Supplemento Parole,Integrazioni plausibili alternative,Spazio in Lacuna,Fenomeni Paleografici,Grammatica e Sintassi,Attestazione e Luoghi Paralleli,Confronto con il contesto micro e macro della fonte,Motivazione Principale per la scelta",
+                'tr-1,1,PHerc. 1020 Col. 1,"Πλάτων περὶ *....* λέγει",ψυχη,ψυχῆ,,,,"quattro lettere",TLG,contesto,"spazio"',
+                'te-1,1,PHerc. 1032 Col. 3,"καὶ *...* λόγον",τον,τὸν,,,,"tre lettere",TLG,contesto,"sintassi"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cases, audit = load_rag_test_dataset(csv_path)
+    split_manifest = tmp_path / "split.json"
+    save_split_manifest(
+        split_manifest,
+        train_cases=[cases[0]],
+        test_cases=[cases[1]],
+        split_summary={"seed": 42, "train": {"size": 1}, "test": {"size": 1}},
+        audit_report=audit,
+        csv_path=csv_path,
+    )
+    # Modifica il CSV sorgente dopo il salvataggio del manifest
+    csv_path.write_text(
+        csv_path.read_text(encoding="utf-8")
+        + '\n' + 'te-2,2,PHerc. 1004 Col. 4,"οὐδὲν *....* εἶναι",δηλο,δῆλο,,,,"quattro lettere",TLG,contesto,"contesto"',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="csv_sha256"):
+        evaluate_models_on_rag_test_dataset(
+            csv_path=csv_path,
+            models=["mock/test-llm"],
+            split_manifest_path=split_manifest,
+            audit_md_path=None,
+            recompute_only=True,
+        )
+
+
+def test_legacy_checkpoint_invalidated_by_run_signature(tmp_path: Path):
+    import json
+
+    csv_path = tmp_path / "mini_ckpt.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "ID,Difficoltà,Provenienza,Frammento Testuale,Supplemento Caretteri,Supplemento Parole,Integrazioni plausibili alternative,Spazio in Lacuna,Fenomeni Paleografici,Grammatica e Sintassi,Attestazione e Luoghi Paralleli,Confronto con il contesto micro e macro della fonte,Motivazione Principale per la scelta",
+                'tr-1,1,PHerc. 1020 Col. 1,"Πλάτων περὶ *....* λέγει",ψυχη,ψυχῆ,,,,"quattro lettere",TLG,contesto,"spazio"',
+                'te-1,1,PHerc. 1032 Col. 3,"καὶ *...* λόγον",τον,τὸν,,,,"tre lettere",TLG,contesto,"sintassi"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cases, audit = load_rag_test_dataset(csv_path)
+    split_manifest = tmp_path / "split.json"
+    save_split_manifest(
+        split_manifest,
+        train_cases=[cases[0]],
+        test_cases=[cases[1]],
+        split_summary={"seed": 42, "train": {"size": 1}, "test": {"size": 1}},
+        audit_report=audit,
+        csv_path=csv_path,
+    )
+
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    # Inserisce un vecchio record privo di `no_rag_protocol` e `manifest_sha256`
+    stale_rec = {
+        "case_id": "te-1",
+        "mode": "no_rag",
+        "checkpoint": "mock/test-llm",
+        "preds": ["vecchio"],
+        "scores": [0.9],
+        "gold_targets": ["τον"],
+        "alternatives": [],
+        "error": None,
+        "run_signature": {
+            "checkpoint": "mock/test-llm",
+            "mode": "no_rag",
+            "gap_len_mode": "dots_adaptive",
+            "use_tlg_categories": True,
+            "top_k_passages": 0,
+            "compiled_path": None,
+        },
+    }
+    (ckpt_dir / "mock_test-llm__no_rag.jsonl").write_text(
+        json.dumps(stale_rec) + "\n",
+        encoding="utf-8",
+    )
+
+    dummy_lm = DummyLM(
+        [
+            {
+                "philological_reasoning": "Nuova esecuzione parametrica.",
+                "candidates": [{"supplement": "τον", "confidence": 0.95, "rationale": "Articolo."}],
+            },
+            {
+                "philological_reasoning": "Nuova esecuzione con RAG.",
+                "candidates": [{"supplement": "τον", "confidence": 0.95, "rationale": "Articolo."}],
+            },
+        ]
+    )
+
+    report = evaluate_models_on_rag_test_dataset(
+        csv_path=csv_path,
+        models=["mock/test-llm"],
+        lm_overrides={"mock/test-llm": dummy_lm},
+        backend="cloud_api",
+        retriever=None,
+        top_k_passages=0,
+        split_manifest_path=split_manifest,
+        eval_split="test",
+        audit_md_path=None,
+        checkpoint_dir=ckpt_dir,
+        icl_demos=0,
+    )
+    assert report["models"]["mock/test-llm"]["modes"]["no_rag"]["overall"]["top1"] == 100.0
+    lines = (ckpt_dir / "mock_test-llm__no_rag.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    fresh_rec = json.loads(lines[1])
+    assert fresh_rec["preds"][0] == "τον"
+    assert fresh_rec["run_signature"]["no_rag_protocol"] == "pure_parametric_v2"
+    assert fresh_rec["run_signature"].get("manifest_sha256")
