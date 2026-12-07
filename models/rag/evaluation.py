@@ -41,7 +41,14 @@ from models.bert.evaluation.metrics import (
     evaluate_topK_text,
 )
 from models.bert.inference.vocab import check_tlg_attestation, get_normalized_vocab
-from models.rag.icl import GreekIclExampleBank
+from models.rag.icl import (
+    ICL_ENCODER_MODES,
+    MIN_EXEMPLARS_FOR_CENTERING,
+    GreekIclExampleBank,
+    IclEncoderMode,
+    _resolve_retriever_embedder,
+    resolve_icl_encoder_descriptor,
+)
 from models.rag.inference import (
     RAG_SOFTMAX_TEMPERATURE,
     calibrate_candidate_attestation_score,
@@ -1759,8 +1766,10 @@ def _run_case_for_mode(
     selected_demos: list[dict[str, Any]] | None = None
     selected_demo_ids: list[str] = []
     if icl_bank is not None and icl_demos > 0:
+        q_ctx = case.x
         try:
             meta = extract_lacuna_metadata(case.x, n_chars=n_chars, char_tolerance=char_tol)
+            q_ctx = str(meta.get("context_with_gap") or case.x)
             w_pref_q = str(meta.get("word_prefix") or "")
             w_suff_q = str(meta.get("word_suffix") or "")
             min_c_q = int(meta["min_chars"])
@@ -1771,7 +1780,7 @@ def _run_case_for_mode(
             max_c_q = max(min_c_q, n_chars + char_tol)
 
         selected_demos, selected_demo_ids = icl_bank.select_demos(
-            query_text=case.x,
+            query_text=q_ctx,
             min_chars=min_c_q,
             max_chars=max_c_q,
             word_prefix=w_pref_q,
@@ -1992,6 +2001,43 @@ def _aggregate_mode_stratifications(
     }
 
 
+def _resolve_eval_icl_encoder(
+    *,
+    icl_bank: GreekIclExampleBank | None,
+    icl_encoder: IclEncoderMode,
+    retriever: GreekHybridRetriever | None,
+    train_cases: Sequence[RagTestCase] | None,
+    top_k_passages: int,
+    embedder_checkpoint: str = RAG_DEFAULT_EMBEDDER,
+) -> str:
+    """
+    Risolve in modo deterministico il descrittore dell'encoder ICL per `run_signature`,
+    mantenendo la stessa firma anche in modalità `--recompute-only` senza `icl_bank`.
+    """
+    if icl_bank is not None:
+        return icl_bank.encoder_descriptor
+    if icl_encoder == "char_3gram":
+        return "char_3gram"
+    if retriever is not None:
+        emb_fn, resolved_ckpt = _resolve_retriever_embedder(retriever)
+        has_dense = emb_fn is not None
+        ckpt = resolved_ckpt or getattr(retriever, "embedder_checkpoint", None) or embedder_checkpoint
+    else:
+        has_dense = int(top_k_passages) > 0
+        ckpt = embedder_checkpoint
+    n_eligible = sum(
+        1 for c in (train_cases or ()) if c.x and c.y and (c.gold_reasoning or "").strip()
+    )
+    _, descriptor = resolve_icl_encoder_descriptor(
+        encoder_mode=icl_encoder,
+        has_dense_embedder=has_dense,
+        num_exemplars=n_eligible,
+        min_exemplars_for_centering=MIN_EXEMPLARS_FOR_CENTERING,
+        embedder_checkpoint=ckpt,
+    )
+    return descriptor
+
+
 def evaluate_model_on_rag_test_cases(
     cases: Sequence[RagTestCase],
     checkpoint: str = RAG_DEFAULT_LM,
@@ -2017,6 +2063,7 @@ def evaluate_model_on_rag_test_cases(
     budget_tracker: _RunBudgetTracker | None = None,
     icl_bank: GreekIclExampleBank | None = None,
     icl_demos: int = 0,
+    icl_encoder_descriptor: str | None = None,
     ablate_zero_shot: bool = False,
     include_lexicon_ablation: bool = False,
 ) -> dict[str, Any]:
@@ -2071,8 +2118,15 @@ def evaluate_model_on_rag_test_cases(
             "top_k_passages": top_k_passages if is_rag_mode else 0,
             "compiled_path": str(comp_path) if comp_path else None,
         }
+        eff_icl_encoder_desc = (
+            (icl_encoder_descriptor or (icl_bank.encoder_descriptor if icl_bank is not None else None))
+            if mode_icl_demos > 0
+            else None
+        )
         if mode_icl_demos > 0:
             run_sig["icl_demos"] = mode_icl_demos
+            if eff_icl_encoder_desc:
+                run_sig["icl_encoder"] = eff_icl_encoder_desc
         # Aggiunge i parametri cloud solo se esplicitati per preservare la firma dei checkpoint esistenti
         if reasoning_effort is not None:
             run_sig["reasoning_effort"] = reasoning_effort
@@ -2526,9 +2580,15 @@ def evaluate_model_on_rag_test_cases(
             }
         )
 
+    model_icl_encoder = (
+        (icl_encoder_descriptor or (icl_bank.encoder_descriptor if icl_bank is not None else None))
+        if eff_icl_demos > 0
+        else None
+    )
     return {
         "model": checkpoint,
         "icl_demos": eff_icl_demos,
+        "icl_encoder": model_icl_encoder,
         "modes": mode_summaries,
         "delta": delta_by_strat,
         "delta_compiled": delta_compiled,
@@ -2577,6 +2637,7 @@ def evaluate_models_on_rag_test_dataset(
     limit: int | None = None,
     max_cost_usd: float | None = None,
     icl_demos: int | None = None,
+    icl_encoder: IclEncoderMode = "auto",
     ablate_zero_shot: bool = False,
     include_lexicon_ablation: bool | None = None,
 ) -> dict[str, Any]:
@@ -2677,23 +2738,32 @@ def evaluate_models_on_rag_test_dataset(
         if m.strip()
     )
     icl_bank: GreekIclExampleBank | None = None
-    if (
-        eff_icl_demos > 0
-        and train_cases
-        and has_remote_llm
-        and not recompute_only
-    ):
-        icl_bank = GreekIclExampleBank(
-            cases=train_cases,
-            retriever=active_retriever,
-            top_k_passages=top_k_passages,
-            gap_len_mode=gap_len_mode,
-            use_tlg_categories=use_tlg_categories,
-        )
-        print(
-            f"[ICL Bank] Inizializzato Example Bank k-NN deterministico "
-            f"con {len(icl_bank)} esempi dallo split disgiunto (k_demos={eff_icl_demos})."
-        )
+    eff_icl_encoder: str | None = None
+    if eff_icl_demos > 0 and train_cases and has_remote_llm:
+        if not recompute_only:
+            icl_bank = GreekIclExampleBank(
+                cases=train_cases,
+                retriever=active_retriever,
+                top_k_passages=top_k_passages,
+                gap_len_mode=gap_len_mode,
+                use_tlg_categories=use_tlg_categories,
+                encoder_mode=icl_encoder,
+            )
+            eff_icl_encoder = icl_bank.encoder_descriptor
+            print(
+                f"[ICL Bank] Inizializzato Example Bank k-NN deterministico "
+                f"con {len(icl_bank)} esempi dallo split disgiunto "
+                f"(k_demos={eff_icl_demos}, encoder={eff_icl_encoder})."
+            )
+        else:
+            eff_icl_encoder = _resolve_eval_icl_encoder(
+                icl_bank=None,
+                icl_encoder=icl_encoder,
+                retriever=active_retriever,
+                train_cases=train_cases,
+                top_k_passages=top_k_passages,
+                embedder_checkpoint=RAG_DEFAULT_EMBEDDER,
+            )
 
     parsed_compiled = _parse_compiled_map(compiled_map)
     budget_tracker = _RunBudgetTracker(max_cost_usd)
@@ -2730,6 +2800,7 @@ def evaluate_models_on_rag_test_dataset(
             budget_tracker=budget_tracker,
             icl_bank=icl_bank,
             icl_demos=eff_icl_demos,
+            icl_encoder_descriptor=eff_icl_encoder,
             ablate_zero_shot=ablate_zero_shot,
             include_lexicon_ablation=eff_lexicon_ablation,
         )
@@ -2759,6 +2830,7 @@ def evaluate_models_on_rag_test_dataset(
         "gap_len_mode": gap_len_mode,
         "use_tlg_categories": use_tlg_categories,
         "icl_demos": eff_icl_demos,
+        "icl_encoder": eff_icl_encoder,
         "ablate_zero_shot": bool(ablate_zero_shot),
         "include_lexicon_ablation": eff_lexicon_ablation,
         "allow_local_fallback": allow_local_fallback,
@@ -2793,12 +2865,18 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
         else ""
     )
 
+    icl_lbl = (
+        f" | **ICL**: `k={report.get('icl_demos')}` (`{report.get('icl_encoder') or 'char_3gram'}`)"
+        if report.get("icl_demos")
+        else ""
+    )
+
     lines = [
         f"# Valutazione Impatto RAG su `{report.get('dataset', 'rag-test-dataset.csv')}`",
         "",
         f"- **Casi valutati**: `{sub_sum.get('actual_size', 0)}` (difficoltà: `{sub_sum.get('counts_by_difficulty', {})}`){split_lbl}",
         f"- **Corpus RAG indicizzato**: `{report.get('corpus_size', 0)}` passaggi (`top_k={top_k}`)",
-        f"- **Vincolo lunghezza**: `{report.get('gap_len_mode', 'dots_adaptive')}` | **Categorie TLG**: `{report.get('use_tlg_categories', True)}`",
+        f"- **Vincolo lunghezza**: `{report.get('gap_len_mode', 'dots_adaptive')}` | **Categorie TLG**: `{report.get('use_tlg_categories', True)}`{icl_lbl}",
         "",
         "## 1. Confronto Comparativo Multi-Modello (No-RAG vs With-RAG / Compiled)",
         "",
@@ -3452,6 +3530,12 @@ def main() -> None:
         help="Numero di esempi k-NN da iniettare simmetricamente in No-RAG/With-RAG per gli LLM (default: 4 con --split-manifest test, 0 altrimenti)",
     )
     parser.add_argument(
+        "--icl-encoder",
+        choices=list(ICL_ENCODER_MODES),
+        default="auto",
+        help="Encoder k-NN per la selezione ICL: auto (usa dense_centered con retriever denso, fallback char_3gram), dense_centered, dense_raw, char_3gram",
+    )
+    parser.add_argument(
         "--ablate-zero-shot",
         action="store_true",
         help="Esegue anche le modalità Zero-Shot (no_rag_zeroshot, with_rag_zeroshot) sugli LLM per la matrice 2x2 {0-shot, ICL} x {No-RAG, With-RAG}",
@@ -3501,6 +3585,7 @@ def main() -> None:
             limit=args.limit,
             max_cost_usd=args.max_cost_usd,
             icl_demos=args.icl_demos,
+            icl_encoder=args.icl_encoder,
             ablate_zero_shot=args.ablate_zero_shot,
             include_lexicon_ablation=False if args.no_lexicon_ablation else None,
         )

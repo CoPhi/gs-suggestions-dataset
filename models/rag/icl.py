@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -46,10 +47,20 @@ from models.rag.rag_test_dataset import (
     _norm_cmp,
     has_greek_substring_overlap,
 )
-from models.rag.retriever import GreekHybridRetriever, normalize_for_retrieval
+from models.rag.retriever import (
+    _TARGET_GAP_RE,
+    GreekHybridRetriever,
+    build_centered_dense_query,
+    normalize_for_retrieval,
+)
 from models.rag.signatures import GreekCandidate, GreekInfillingSignature, format_gap_constraints
 
 _ALLOWED_DEMO_FIELDS: frozenset[str] = frozenset(GreekInfillingSignature.fields.keys())
+
+IclEncoderMode = Literal["auto", "dense_centered", "dense_raw", "char_3gram"]
+ICL_ENCODER_MODES: tuple[str, ...] = ("auto", "dense_centered", "dense_raw", "char_3gram")
+# Soglia minima di esempi train per evitare una stima degenere del centroide 768-D su mini-bank di test
+MIN_EXEMPLARS_FOR_CENTERING: int = 8
 
 
 def _char_3gram_vector(text: str, dim: int = 256) -> np.ndarray:
@@ -78,24 +89,97 @@ def _extract_centered_query_window(
     max_words: int = 32,
 ) -> str:
     """Estrae una finestra testuale normalizzata centrata attorno alla lacuna target per il matching k-NN."""
-    norm = normalize_for_retrieval(context_with_gap or "")
+    raw = context_with_gap or ""
+    # Ancora direttamente sul marcatore di lacuna [...] per evitare che prefissi brevi (es. 1 lettera)
+    # aggancino token omonimi a inizio frammento tagliando fuori la lacuna target.
+    if _TARGET_GAP_RE.search(raw):
+        centered = build_centered_dense_query(
+            raw,
+            word_prefix=word_prefix,
+            word_suffix=word_suffix,
+            max_words=max_words,
+        )
+        if centered:
+            return centered
+
+    norm = normalize_for_retrieval(raw)
     words = [w for w in norm.split() if w and w != "unk"]
     if not words:
         return norm
     if len(words) <= max_words:
         return " ".join(words)
-    # Se presenti affissi, centra la ricerca attorno al token più vicino agli affissi
-    pref_norm = normalize_for_retrieval(word_prefix) if word_prefix else ""
-    suff_norm = normalize_for_retrieval(word_suffix) if word_suffix else ""
     anchor_idx = len(words) // 2
-    for idx, w in enumerate(words):
-        if (pref_norm and w.startswith(pref_norm)) or (suff_norm and w.endswith(suff_norm)):
-            anchor_idx = idx
-            break
     half = max(4, max_words // 2)
     start = max(0, anchor_idx - half)
     end = min(len(words), start + max_words)
     return " ".join(words[start:end])
+
+
+def _resolve_retriever_embedder(
+    retriever: Any,
+    explicit_embedder: Callable[[list[str]], Any] | None = None,
+) -> tuple[Callable[[list[str]], Any] | None, str | None]:
+    """
+    Risolve l'embedder denso disponibile in ordine di priorità, supportando sia `embedder`
+    esplicito/mock sia `dspy_embedder` esposto da `GreekHybridRetriever`.
+    """
+    if callable(explicit_embedder):
+        ckpt = (
+            getattr(getattr(explicit_embedder, "model", None), "checkpoint", None)
+            or getattr(explicit_embedder, "checkpoint", None)
+            or getattr(retriever, "embedder_checkpoint", None)
+        )
+        return explicit_embedder, (str(ckpt).strip() if ckpt else None)
+
+    if retriever is None:
+        return None, None
+
+    for candidate in (
+        getattr(retriever, "embedder", None),
+        getattr(retriever, "dspy_embedder", None),
+        getattr(getattr(retriever, "dspy_embeddings", None), "embedder", None),
+    ):
+        if callable(candidate):
+            ckpt = (
+                getattr(getattr(candidate, "model", None), "checkpoint", None)
+                or getattr(candidate, "checkpoint", None)
+                or getattr(retriever, "embedder_checkpoint", None)
+            )
+            return candidate, (str(ckpt).strip() if ckpt else None)
+
+    return None, None
+
+
+def resolve_icl_encoder_descriptor(
+    *,
+    encoder_mode: IclEncoderMode = "auto",
+    has_dense_embedder: bool = False,
+    num_exemplars: int = 0,
+    min_exemplars_for_centering: int = MIN_EXEMPLARS_FOR_CENTERING,
+    embedder_checkpoint: str | None = None,
+) -> tuple[str, str]:
+    """Restituisce `(encoder_backend, encoder_descriptor)` deterministico per log e `run_signature`."""
+    if encoder_mode == "char_3gram" or not has_dense_embedder:
+        return "char_3gram", "char_3gram"
+    is_centered = (
+        encoder_mode in ("auto", "dense_centered")
+        and int(num_exemplars) >= max(1, int(min_exemplars_for_centering))
+    )
+    backend = "dense_centered" if is_centered else "dense_raw"
+    ckpt = (embedder_checkpoint or "").strip() or "custom"
+    return backend, f"{backend}:{ckpt}"
+
+
+def _center_and_normalize_matrix(mat: np.ndarray, centroid: np.ndarray | None) -> np.ndarray:
+    """Sottrae il centroide train e ri-normalizza L2 preservando il vettore originale in caso degenere."""
+    if centroid is None:
+        return mat
+    shifted = (mat - centroid.reshape(1, -1)).astype(np.float32)
+    norms = np.linalg.norm(shifted, axis=1, keepdims=True)
+    # Se tutte le componenti coincidono col centroide (testi identici), evita divisioni per zero / NaN
+    safe_norms = np.where(norms >= 1e-8, norms, 1.0)
+    normalized = shifted / safe_norms
+    return np.where(norms >= 1e-8, normalized, mat).astype(np.float32)
 
 
 def _resolve_case_gap_bounds(
@@ -165,11 +249,30 @@ class GreekIclExampleBank:
         use_tlg_categories: bool = True,
         demo_num_candidates: int = 5,
         require_gold_reasoning: bool = True,
+        embedder: Callable[[list[str]], Any] | None = None,
+        encoder_mode: IclEncoderMode = "auto",
+        min_exemplars_for_centering: int = MIN_EXEMPLARS_FOR_CENTERING,
     ) -> None:
+        if encoder_mode not in ICL_ENCODER_MODES:
+            raise ValueError(
+                f"encoder_mode non valido: {encoder_mode!r} (attesi: {ICL_ENCODER_MODES})"
+            )
         self._retriever = retriever
-        self._has_dense_embedder = bool(
-            retriever is not None and callable(getattr(retriever, "embedder", None))
-        )
+        self._encoder_mode: IclEncoderMode = encoder_mode
+        self._min_exemplars_for_centering = max(1, int(min_exemplars_for_centering))
+        if encoder_mode == "char_3gram":
+            self._embedder_fn, self._embedder_checkpoint = None, None
+        else:
+            self._embedder_fn, self._embedder_checkpoint = _resolve_retriever_embedder(
+                retriever,
+                explicit_embedder=embedder,
+            )
+        self._has_dense_embedder = self._embedder_fn is not None
+        # Condivide `_dense_lock` col retriever per serializzare l'accesso a gs-GreBerta su GPU
+        self._embed_lock = getattr(retriever, "_dense_lock", None) or threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._query_emb_cache: dict[str, np.ndarray] = {}
+        self._centroid: np.ndarray | None = None
         self._exemplars: list[_PreparedIclExemplar] = []
 
         pending_texts: list[str] = []
@@ -332,27 +435,90 @@ class GreekIclExampleBank:
             )
 
         if pending_items:
-            embs = self._encode_texts(pending_texts)
+            raw_embs, used_dense = self._encode_raw_texts(pending_texts)
+            if not used_dense and self._has_dense_embedder:
+                # Se il fallback scatta in __init__, disabilita il denso anche per le query per coerenza di spazio
+                self._has_dense_embedder = False
+                self._embedder_fn = None
+            if (
+                used_dense
+                and self._encoder_mode in ("auto", "dense_centered")
+                and len(pending_items) >= self._min_exemplars_for_centering
+            ):
+                # Centroide stimato esclusivamente sullo split train disgiunto (100% label-free)
+                self._centroid = np.mean(raw_embs, axis=0).astype(np.float32)
+                embs = _center_and_normalize_matrix(raw_embs, self._centroid)
+            else:
+                self._centroid = None
+                embs = raw_embs
             for item, emb in zip(pending_items, embs):
                 self._exemplars.append(_PreparedIclExemplar(embedding=emb, **item))
+
+        self._encoder_backend, self._encoder_descriptor = resolve_icl_encoder_descriptor(
+            encoder_mode=self._encoder_mode,
+            has_dense_embedder=self._has_dense_embedder,
+            num_exemplars=len(self._exemplars),
+            min_exemplars_for_centering=self._min_exemplars_for_centering,
+            embedder_checkpoint=self._embedder_checkpoint,
+        )
+
+    @property
+    def uses_dense_embedder(self) -> bool:
+        return self._has_dense_embedder
+
+    @property
+    def is_centered(self) -> bool:
+        return self._centroid is not None
+
+    @property
+    def encoder_backend(self) -> str:
+        return self._encoder_backend
+
+    @property
+    def encoder_descriptor(self) -> str:
+        return self._encoder_descriptor
 
     def __len__(self) -> int:
         return len(self._exemplars)
 
-    def _encode_texts(self, texts: Sequence[str]) -> np.ndarray:
-        if self._has_dense_embedder and self._retriever is not None:
+    def _encode_raw_texts(self, texts: Sequence[str]) -> tuple[np.ndarray, bool]:
+        if not texts:
+            return np.zeros((0, 256), dtype=np.float32), False
+        if self._has_dense_embedder and self._embedder_fn is not None:
             try:
-                raw = np.asarray(self._retriever.embedder(list(texts)), dtype=np.float32)
-                if raw.ndim == 2 and raw.shape[0] == len(texts):
+                with self._embed_lock:
+                    raw = np.asarray(self._embedder_fn(list(texts)), dtype=np.float32)
+                if raw.ndim == 1 and len(texts) == 1:
+                    raw = raw.reshape(1, -1)
+                if raw.ndim == 2 and raw.shape[0] == len(texts) and raw.shape[1] > 0:
                     norms = np.linalg.norm(raw, axis=1, keepdims=True)
                     norms = np.where(norms > 0, norms, 1.0)
-                    return raw / norms
+                    return (raw / norms).astype(np.float32), True
             except Exception:
                 pass
-        return np.stack([_char_3gram_vector(t) for t in texts], axis=0)
+        return np.stack([_char_3gram_vector(t) for t in texts], axis=0).astype(np.float32), False
+
+    def _encode_texts(self, texts: Sequence[str]) -> np.ndarray:
+        raw_embs, used_dense = self._encode_raw_texts(texts)
+        if used_dense and self._centroid is not None and raw_embs.shape[1] == self._centroid.shape[0]:
+            return _center_and_normalize_matrix(raw_embs, self._centroid)
+        return raw_embs
 
     def _encode_single(self, text: str) -> np.ndarray:
-        return self._encode_texts([text])[0]
+        with self._cache_lock:
+            cached = self._query_emb_cache.get(text)
+        if cached is not None:
+            return cached
+
+        raw_vec, used_dense = self._encode_raw_texts([text])
+        if used_dense and self._centroid is not None and raw_vec.shape[1] == self._centroid.shape[0]:
+            vec = _center_and_normalize_matrix(raw_vec, self._centroid)[0]
+        else:
+            vec = raw_vec[0]
+
+        with self._cache_lock:
+            self._query_emb_cache.setdefault(text, vec)
+            return self._query_emb_cache[text]
 
     def select_demos(
         self,

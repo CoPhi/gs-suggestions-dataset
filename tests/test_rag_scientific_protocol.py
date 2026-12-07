@@ -21,7 +21,7 @@ from models.rag.evaluation import (
     format_rag_test_evaluation_markdown,
     recompute_lexicon_ablation_records,
 )
-from models.rag.icl import GreekIclExampleBank
+from models.rag.icl import GreekIclExampleBank, _extract_centered_query_window
 from models.rag.inference import fill_mask_rag
 from models.rag.rag_test_dataset import (
     RagTestCase,
@@ -478,3 +478,290 @@ def test_icl_bank_on_real_train_split_filters_missing_reasoning_and_external_cit
         assert "Plut. Adv. Col." not in cot
         assert "Philod., De rhet." not in cot
         assert "Euthd." not in cot
+
+
+def test_icl_bank_resolves_hybrid_retriever_dspy_embedder_lock_and_cache():
+    corpus = [
+        "[Corpus: tlg | Plat.] Πλάτων περὶ ψυχῆς καὶ ἀληθείας λέγει.",
+        "[Corpus: DCLP | PHerc. 1020] τοῦτο γὰρ ἀναγκαῖον εἶναι δοκεῖ.",
+    ]
+    call_batches: list[list[str]] = []
+    lock_states: list[bool] = []
+    retriever: GreekHybridRetriever | None = None
+
+    def _counting_embedder(texts: list[str]) -> np.ndarray:
+        call_batches.append(list(texts))
+        if retriever is not None:
+            lock_states.append(retriever._dense_lock.locked())
+        return _mini_embedder(texts)
+
+    retriever = GreekHybridRetriever(corpus=corpus, embedder=_counting_embedder, k=1)
+    train_cases = [
+        _make_case("tr-1", "PHerc. 1032", "Col. 1", "Πλάτων περὶ [.....] λέγει", ["ψυχῆς"], gap_type="word"),
+        _make_case("tr-2", "PHerc. 1032", "Col. 2", "τοῦτο γὰρ [.....] δοκεῖ", ["εἶναι"], gap_type="word"),
+    ]
+    bank = GreekIclExampleBank(train_cases, retriever=retriever, top_k_passages=1)
+    assert bank.uses_dense_embedder is True
+    assert bank.is_centered is False  # N=2 < MIN_EXEMPLARS_FOR_CENTERING (8)
+    assert bank.encoder_backend == "dense_raw"
+    assert bank.encoder_descriptor.startswith("dense_raw:")
+    assert all(lock_states)
+
+    calls_before_query = len(call_batches)
+    _, ids_no = bank.select_demos(
+        query_text="Πλάτων περὶ [.....] ἔφη",
+        min_chars=5,
+        max_chars=5,
+        text_categories=["phil."],
+        k_demos=2,
+        with_rag=False,
+    )
+    assert len(call_batches) == calls_before_query + 1
+    assert lock_states[-1] is True
+
+    _, ids_yes = bank.select_demos(
+        query_text="Πλάτων περὶ [.....] ἔφη",
+        min_chars=5,
+        max_chars=5,
+        text_categories=["phil."],
+        k_demos=2,
+        with_rag=True,
+    )
+    assert ids_no == ids_yes
+    # Cache hit sulla seconda chiamata per la stessa query (No-RAG vs With-RAG)
+    assert len(call_batches) == calls_before_query + 1
+
+
+def test_icl_bank_dense_centering_eliminates_anisotropy_and_hubness():
+    # Costruisce 10 casi train strutturalmente identici per isolare il contributo semantico coseno
+    def _anisotropic_embedder(texts: list[str]) -> np.ndarray:
+        vecs: list[np.ndarray] = []
+        for t in texts:
+            v = np.zeros(8, dtype=np.float32)
+            # Forte componente comune anisotropa (simula encoder MLM non contrastivo)
+            if "αβγδε" in t and "παντα" in t:
+                # Query con forte componente comune + segnale semantico su dim 1
+                v[0] = 0.96
+                v[1] = 0.22
+                v[2] = 0.05
+            elif "αβγδε" in t:
+                # Vero vicino semantico su dim 1, ma leggermente meno allineato all'asse comune e_0
+                v[0] = 0.80
+                v[1] = 0.50
+                v[2] = 0.05
+            elif "κοινο" in t:
+                # Hub fortemente allineato alla direzione comune anisotropa e_0
+                v[0] = 0.99
+                v[1] = 0.10
+            else:
+                # Distribuisce il background sulle dimensioni ortogonali 3..7 (come topic distinti)
+                v[0] = 0.96
+                v[3 + (sum(ord(c) for c in t) % 5)] = 0.28
+            v /= np.linalg.norm(v)
+            vecs.append(v)
+        return np.stack(vecs, axis=0)
+
+    train_cases = [
+        _make_case("tr-01-match", "PHerc. 1004", "Col. 1", "τοῦτο αβγδε [.....] λέγει", ["ψυχῆς"], gap_type="word"),
+        _make_case("tr-02-hub", "PHerc. 1004", "Col. 2", "τοῦτο κοινο [.....] λέγει", ["λόγον"], gap_type="word"),
+        _make_case("tr-03-other", "PHerc. 1004", "Col. 3", "τοῦτο ζωηθι [.....] λέγει", ["τέλος"], gap_type="word"),
+        # Due testi identici per verificare il guard anti-NaN quando v == centroide o norma nulla
+        _make_case("tr-04-dup1", "PHerc. 1004", "Col. 4", "τοῦτο λοιπο [.....] λέγει", ["δῆλον"], gap_type="word"),
+        _make_case("tr-05-dup2", "PHerc. 1004", "Col. 5", "τοῦτο λοιπο [.....] λέγει", ["δῆλον"], gap_type="word"),
+        _make_case("tr-06", "PHerc. 1004", "Col. 6", "τοῦτο πεντε [.....] λέγει", ["ὄντων"], gap_type="word"),
+        _make_case("tr-07", "PHerc. 1004", "Col. 7", "τοῦτο ετερον [.....] λέγει", ["εἶναι"], gap_type="word"),
+        _make_case("tr-08", "PHerc. 1004", "Col. 8", "τοῦτο αλλον [.....] λέγει", ["αὐτὸν"], gap_type="word"),
+        _make_case("tr-09", "PHerc. 1004", "Col. 9", "τοῦτο νεον [.....] λέγει", ["πρὸς"], gap_type="word"),
+        _make_case("tr-10", "PHerc. 1004", "Col. 10", "τοῦτο παλαι [.....] λέγει", ["ἔχει"], gap_type="word"),
+    ]
+
+    bank_raw = GreekIclExampleBank(
+        train_cases,
+        retriever=None,
+        embedder=_anisotropic_embedder,
+        encoder_mode="dense_raw",
+    )
+    bank_cent = GreekIclExampleBank(
+        train_cases,
+        retriever=None,
+        embedder=_anisotropic_embedder,
+        encoder_mode="dense_centered",
+    )
+    bank_c3g = GreekIclExampleBank(
+        train_cases,
+        retriever=None,
+        embedder=_anisotropic_embedder,
+        encoder_mode="char_3gram",
+    )
+
+    assert bank_raw.is_centered is False
+    assert bank_raw.encoder_backend == "dense_raw"
+    assert bank_cent.is_centered is True
+    assert bank_cent.encoder_backend == "dense_centered"
+    assert bank_c3g.uses_dense_embedder is False
+    assert bank_c3g.encoder_descriptor == "char_3gram"
+
+    _, ids_raw = bank_raw.select_demos(
+        query_text="πάντα αβγδε [.....] φησίν",
+        min_chars=5,
+        max_chars=5,
+        text_categories=["phil."],
+        k_demos=1,
+        with_rag=False,
+    )
+    _, ids_cent = bank_cent.select_demos(
+        query_text="πάντα αβγδε [.....] φησίν",
+        min_chars=5,
+        max_chars=5,
+        text_categories=["phil."],
+        k_demos=1,
+        with_rag=False,
+    )
+    # In raw l'anisotropia verso e_0 premia tr-02-hub; con mean centering vince il vicino semantico tr-01-match
+    assert ids_raw == ["tr-02-hub"]
+    assert ids_cent == ["tr-01-match"]
+
+    # Verifica assenza di NaN sugli embedding centrati anche con esempi duplicati o tutti identici
+    for ex in bank_cent._exemplars:
+        assert np.all(np.isfinite(ex.embedding))
+
+    q_vec_raw = bank_raw._encode_single("παντα αβγδε φησιν")
+    q_vec_cent = bank_cent._encode_single("παντα αβγδε φησιν")
+    sims_raw = np.array([float(np.dot(q_vec_raw, ex.embedding)) for ex in bank_raw._exemplars])
+    sims_cent = np.array([float(np.dot(q_vec_cent, ex.embedding)) for ex in bank_cent._exemplars])
+    assert sims_cent.std() > sims_raw.std()
+
+    # Caso limite: tutti i casi train con embedding identico (norma post-centering == 0 -> fallback sicuro)
+    dup_cases = [
+        _make_case(f"dup-{i}", "PHerc. 1004", f"Col. {i}", "τοῦτο λοιπο [.....] λέγει", ["δῆλον"], gap_type="word")
+        for i in range(8)
+    ]
+    bank_all_dup = GreekIclExampleBank(
+        dup_cases,
+        retriever=None,
+        embedder=_anisotropic_embedder,
+        encoder_mode="dense_centered",
+    )
+    assert bank_all_dup.is_centered is True
+    for ex in bank_all_dup._exemplars:
+        assert np.all(np.isfinite(ex.embedding))
+        assert np.linalg.norm(ex.embedding) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_icl_centered_window_anchors_on_lacuna_with_short_prefix():
+    # Regressione sul caso reale gs-0028 (> 32 parole, prefisso corto "ϲ" omografo iniziale di "σκεψιν")
+    long_frag = (
+        "ὅτε ἤρξω σκέψιν αὐτοῦ διερωτᾶν οἴεται δὲ καὶ τόδ ὅμοιον ὂν τούτῳ ὅλως οὐ συνεὶς "
+        "ἀποδεικνύειν ἐπιχειρεῖ αὐτὸς ὅτι πολλὰ δὴ τοιαῦτα παρὰ τοῖς παλαιοῖς λέγεται "
+        "καὶ μάλιστα περὶ φύσεως ἀναγκαῖον οὖν ἐστιν ἡμῖν ϲ[..]νγενέϲθαι καλῶς"
+    )
+    win = _extract_centered_query_window(
+        long_frag,
+        word_prefix="ϲ",
+        word_suffix="νγενέϲθαι",
+        max_words=32,
+    )
+    assert "νγενεσθαι" in win
+    assert "καλωσ" in win
+    # Non deve aver ancorato su "σκεψιν" all'inizio tagliando fuori la lacuna in fondo
+    assert "σκεψιν" not in win
+
+    # Anche per lacuna word oltre le 32 parole deve preservare il contesto adiacente alla lacuna
+    long_word_frag = " ".join(f"λογος{i}" for i in range(40)) + " περι [.....] αληθειασ τελος"
+    win_word = _extract_centered_query_window(long_word_frag, max_words=32)
+    assert "περι" in win_word
+    assert "αληθειασ" in win_word
+    assert "λογος0" not in win_word
+
+
+def test_recompute_only_matches_icl_encoder_run_signature(tmp_path: Path):
+    import json
+
+    csv_path = tmp_path / "mini_recompute.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "ID,Difficoltà,Provenienza,Frammento Testuale,Supplemento Caretteri,Supplemento Parole,Integrazioni plausibili alternative,Spazio in Lacuna,Fenomeno Paleografici,Grammatica e Sintassi,Attestazione e Luoghi Paralleli,Confronto con il contesto micro e macro della fonte,Motivazione Principale per la scelta",
+                'tr-1,1,PHerc. 1020 Col. 1,"Πλάτων περὶ *....* λέγει",ψυχη,ψυχῆ,,,,"quattro lettere",TLG,contesto,"spazio, grammatica"',
+                'tr-2,2,PHerc. 1020 Col. 2,"τοῦτο *...* ἀληθές",γαρ,γὰρ,,,,"tre lettere",TLG,contesto,"grammatica"',
+                'te-1,1,PHerc. 1032 Col. 3,"καὶ *...* λόγον",τον,τὸν,,,,"tre lettere",TLG,contesto,"sintassi"',
+                'te-2,2,PHerc. 1004 Col. 4,"οὐδὲν *....* εἶναι",δηλο,δῆλο,,,,"quattro lettere",TLG,contesto,"contesto"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cases, audit = load_rag_test_dataset(csv_path)
+    split_manifest = tmp_path / "split.json"
+    tr_cases = [c for c in cases if c.case_id.startswith("tr-")]
+    te_cases = [c for c in cases if c.case_id.startswith("te-")]
+    save_split_manifest(
+        split_manifest,
+        train_cases=tr_cases,
+        test_cases=te_cases,
+        split_summary={
+            "seed": 42,
+            "train": {"size": 2, "counts_by_difficulty": {"1": 1, "2": 1}, "counts_by_papyrus": {"PHerc. 1020": 2}},
+            "test": {"size": 2, "counts_by_difficulty": {"1": 1, "2": 1}, "counts_by_papyrus": {"PHerc. 1032": 1, "PHerc. 1004": 1}},
+        },
+        audit_report=audit,
+        csv_path=csv_path,
+    )
+
+    corpus = [
+        "[Corpus: tlg | Plat.] Πλάτων περὶ ψυχῆς καὶ τὸν λόγον λέγει.",
+        "[Corpus: DCLP | PHerc. 1004] οὐδὲν δῆλο εἶναι δοκεῖ.",
+    ]
+    retriever = GreekHybridRetriever(corpus=corpus, embedder=_mini_embedder, k=1)
+    ckpt_dir = tmp_path / "ckpts"
+    dummy_lm = DummyLM(
+        [
+            {
+                "philological_reasoning": "Spazio e sintassi coerenti coi passi paralleli.",
+                "candidates": [{"supplement": "τον", "confidence": 0.9, "rationale": "Articolo."}],
+            }
+            for _ in range(8)
+        ]
+    )
+
+    report_live = evaluate_models_on_rag_test_dataset(
+        csv_path=csv_path,
+        models=["mock/test-llm"],
+        lm_overrides={"mock/test-llm": dummy_lm},
+        backend="cloud_api",
+        retriever=retriever,
+        top_k_passages=1,
+        split_manifest_path=split_manifest,
+        eval_split="test",
+        audit_md_path=tmp_path / "audit.md",
+        checkpoint_dir=ckpt_dir,
+        icl_demos=2,
+        icl_encoder="auto",
+    )
+    # Seconda chiamata in recompute_only senza retriever (come make rag-recompute-dataset-frontier)
+    report_recompute = evaluate_models_on_rag_test_dataset(
+        csv_path=csv_path,
+        models=["mock/test-llm"],
+        backend="cloud_api",
+        retriever=None,
+        top_k_passages=1,
+        split_manifest_path=split_manifest,
+        eval_split="test",
+        audit_md_path=tmp_path / "audit2.md",
+        checkpoint_dir=ckpt_dir,
+        icl_demos=2,
+        icl_encoder="auto",
+        recompute_only=True,
+    )
+
+    assert report_live["icl_encoder"] == report_recompute["icl_encoder"]
+    assert report_live["icl_encoder"].startswith("dense_raw:")
+    for mode_key in ("no_rag", "with_rag"):
+        ov = report_recompute["models"]["mock/test-llm"]["modes"][mode_key]["overall"]
+        assert ov["num_completed"] == len(te_cases)
+        assert ov["num_errors"] == 0
+
+    # Verifica presenza del descrittore nei checkpoint JSONL e nel report Markdown
+    first_rec = json.loads((ckpt_dir / "mock_test-llm__no_rag.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert first_rec["run_signature"]["icl_encoder"] == report_live["icl_encoder"]
+    md = format_rag_test_evaluation_markdown(report_recompute)
+    assert report_live["icl_encoder"] in md
