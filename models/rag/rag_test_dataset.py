@@ -24,7 +24,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 import pandas as pd
 
@@ -74,6 +74,10 @@ PAPYRUS_TO_TLG_CATEGORIES: dict[str, list[str]] = {
     "PHerc. 1004": ["phil.", "rhet."],
     "PHerc. 1018": ["phil.", "biogr."],
     "PHerc. 1021": ["phil.", "biogr."],
+    "PHerc. 164": ["phil.", "biogr."],
+    "PHerc. 1506": ["phil.", "rhet."],
+    "PHerc. 1390": ["phil."],
+    "PHerc. 1014": ["phil.", "mus."],
 }
 
 _STAR_ANY_RE = re.compile(r"\*([^*]+)\*")
@@ -533,7 +537,11 @@ def load_rag_test_dataset(
         alt_str = "" if pd.isna(raw_alt) else str(raw_alt).strip()
 
         space_note = "" if pd.isna(row.get("Spazio in Lacuna")) else str(row.get("Spazio in Lacuna")).strip()
-        paleo_note = "" if pd.isna(row.get("Fenomeno Paleografici")) else str(row.get("Fenomeno Paleografici")).strip()
+        # Supporta sia l'intestazione corretta `Fenomeni Paleografici` sia il vecchio refuso `Fenomeno Paleografici`
+        raw_paleo = row.get("Fenomeni Paleografici")
+        if pd.isna(raw_paleo):
+            raw_paleo = row.get("Fenomeno Paleografici")
+        paleo_note = "" if pd.isna(raw_paleo) else str(raw_paleo).strip()
         gold_reasoning = "" if pd.isna(row.get("Grammatica e Sintassi")) else str(row.get("Grammatica e Sintassi")).strip()
         gold_parallels = "" if pd.isna(row.get("Attestazione e Luoghi Paralleli")) else str(row.get("Attestazione e Luoghi Paralleli")).strip()
         macro_note = "" if pd.isna(row.get("Confronto con il contesto micro e macro della fonte")) else str(row.get("Confronto con il contesto micro e macro della fonte")).strip()
@@ -1039,21 +1047,15 @@ def build_case_context_clusters(
         for j in idxs[1:]:
             _union(idxs[0], j)
 
-    # 2. Raggruppamento per sovrapposizione di sottostringhe greche entro lo stesso papiro
+    # 2. Raggruppamento per sovrapposizione di sottostringhe greche anche cross-papiro
+    # (rotoli diversi possono conservare copie parallele della stessa opera, es. PHerc. 1021 e PHerc. 164)
     norms = [_norm_cmp(c.x) for c in ordered]
-    by_pap: dict[str, list[int]] = defaultdict(list)
-    for idx, c in enumerate(ordered):
-        by_pap[c.papyrus].append(idx)
-
-    for idxs in by_pap.values():
-        for pos_a in range(len(idxs)):
-            ia = idxs[pos_a]
-            for pos_b in range(pos_a + 1, len(idxs)):
-                ib = idxs[pos_b]
-                if _find(ia) == _find(ib):
-                    continue
-                if has_greek_substring_overlap(norms[ia], norms[ib], min_chars=min_shared_chars):
-                    _union(ia, ib)
+    for ia in range(n):
+        for ib in range(ia + 1, n):
+            if _find(ia) == _find(ib):
+                continue
+            if has_greek_substring_overlap(norms[ia], norms[ib], min_chars=min_shared_chars):
+                _union(ia, ib)
 
     groups: dict[int, list[RagTestCase]] = defaultdict(list)
     for idx, c in enumerate(ordered):
@@ -1144,20 +1146,18 @@ def _audit_split_leakage(
     test_cases: Sequence[RagTestCase],
     min_shared_chars: int = 25,
 ) -> tuple[int, int]:
-    """Verifica l'eventuale condivisione di `(papyrus, location)` o sottostringhe greche fra train e test."""
+    """Verifica l'eventuale condivisione di `(papyrus, location)` o sottostringhe greche (anche cross-papiro) fra train e test."""
     train_locs = {(c.papyrus, c.location) for c in train_cases if (c.location or "").strip()}
     shared_locs = sum(
         1 for c in test_cases if (c.location or "").strip() and (c.papyrus, c.location) in train_locs
     )
-    train_by_pap: dict[str, list[str]] = defaultdict(list)
-    for c in train_cases:
-        train_by_pap[c.papyrus].append(_norm_cmp(c.x))
+    train_norms = [_norm_cmp(c.x) for c in train_cases]
     leak_sub = 0
     for te in test_cases:
         te_norm = _norm_cmp(te.x)
         if any(
             has_greek_substring_overlap(te_norm, tr_norm, min_chars=min_shared_chars)
-            for tr_norm in train_by_pap.get(te.papyrus, ())
+            for tr_norm in train_norms
         ):
             leak_sub += 1
     return shared_locs, leak_sub
@@ -1171,14 +1171,17 @@ def split_rag_test_dataset(
     seed: int = 42,
     group_disjoint: bool = True,
     min_shared_chars: int = 25,
+    test_stratification: Literal["proportional", "balanced_difficulty"] = "proportional",
 ) -> tuple[list[RagTestCase], list[RagTestCase], dict[str, Any]]:
     """
     Divide deterministicamente `cases` in `(train_cases, test_cases, split_summary)`:
     - Con `group_disjoint=True` (default), raggruppa prima i casi per colonna/finestra
       testuale (`build_case_context_clusters`) così che nessuna colonna o sottostringa greca
-      (`>= min_shared_chars`) sia condivisa fra `train` (ICL/Dev) e `test` (zero data leakage).
+      (`>= min_shared_chars`, anche cross-papiro) sia condivisa fra `train` (ICL/Dev) e `test`.
     - Con `group_disjoint=False` (o se esiste un solo cluster), effettua lo split stratificato
       a livello di singola riga `(difficoltà, papiro)` massimizzando la copertura dei tag.
+    - Quando `test_size` è impostato, campiona dal pool `test` secondo `test_stratification`
+      (`'proportional'` per `(difficoltà, papiro)` oppure `'balanced_difficulty'` 1/3 per difficoltà).
     """
     ordered_cases = sorted(cases, key=lambda c: (c.difficulty or 99, c.papyrus, c.case_id))
     total = len(ordered_cases)
@@ -1200,9 +1203,23 @@ def split_rag_test_dataset(
     test_clusters_count = 0
 
     if use_group:
-        by_pap_clusters: dict[str, list[list[RagTestCase]]] = defaultdict(list)
+        # I papiri che compaiono in un solo cluster (es. PHerc. 164) restano interamente nel test set
+        # come sonda OOD insieme a eventuali cluster misti che li contengono (zero leakage cross-papiro).
+        pap_cluster_counts: Counter[str] = Counter()
         for cl in clusters:
-            by_pap_clusters[cl[0].papyrus].append(cl)
+            for p in {c.papyrus for c in cl}:
+                pap_cluster_counts[p] += 1
+        single_cluster_papyri = {p for p, cnt in pap_cluster_counts.items() if cnt < 2}
+
+        by_pap_clusters: dict[str, list[list[RagTestCase]]] = defaultdict(list)
+        forced_test_clusters: list[list[RagTestCase]] = []
+        for cl in clusters:
+            cl_papyri = {c.papyrus for c in cl}
+            if cl_papyri & single_cluster_papyri:
+                forced_test_clusters.append(cl)
+                continue
+            dom_pap = sorted(Counter(c.papyrus for c in cl).items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            by_pap_clusters[dom_pap].append(cl)
 
         eligible_papyri = [p for p, cl_list in sorted(by_pap_clusters.items()) if len(cl_list) >= 2]
         eligible_total = sum(len(c) for p in eligible_papyri for c in by_pap_clusters[p])
@@ -1217,9 +1234,9 @@ def split_rag_test_dataset(
         train_diff_counts: Counter[int] = Counter()
 
         train_clusters: list[list[RagTestCase]] = []
-        test_clusters: list[list[RagTestCase]] = []
+        test_clusters: list[list[RagTestCase]] = list(forced_test_clusters)
 
-        # 1. I papiri con un solo cluster (es. PHerc. 1021) restano interamente nel test set
+        # 1. I papiri con un solo cluster residuo restano interamente nel test set
         for pap, cl_list in sorted(by_pap_clusters.items()):
             if len(cl_list) < 2:
                 test_clusters.extend(cl_list)
@@ -1258,9 +1275,13 @@ def split_rag_test_dataset(
         # Se richiesto `train_size` esplicito e la quota greedy è leggermente inferiore, aggiungi altri
         # cluster interi preservando almeno 1 cluster nel test per ogni papiro, poi rifila esattamente a `n_train`.
         if train_size is not None and len(train_selected) < n_train:
+            forced_sigs = {tuple(c.case_id for c in cl) for cl in forced_test_clusters}
             test_by_pap: dict[str, list[list[RagTestCase]]] = defaultdict(list)
             for cl in test_clusters:
-                test_by_pap[cl[0].papyrus].append(cl)
+                if tuple(c.case_id for c in cl) in forced_sigs:
+                    continue
+                dom_pap = sorted(Counter(c.papyrus for c in cl).items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+                test_by_pap[dom_pap].append(cl)
             extra_candidates: list[list[RagTestCase]] = []
             for pap, cl_list in sorted(test_by_pap.items()):
                 if len(cl_list) >= 2:
@@ -1313,15 +1334,22 @@ def split_rag_test_dataset(
             test_pool.extend(c for c in group if c.case_id not in chosen_ids)
 
     if test_size is not None and 0 < int(test_size) < len(test_pool):
-        test_strata: dict[tuple[int, str], list[RagTestCase]] = defaultdict(list)
-        for c in test_pool:
-            test_strata[(int(c.difficulty or 99), str(c.papyrus or "PHerc."))].append(c)
-        test_quotas = _allocate_strata_quotas(test_strata, int(test_size), ensure_test_remainder=False)
-        test_selected: list[RagTestCase] = []
-        for key in sorted(test_strata.keys()):
-            grp = list(test_strata[key])
-            rng.shuffle(grp)
-            test_selected.extend(grp[: test_quotas[key]])
+        if test_stratification == "balanced_difficulty":
+            test_selected, _ = sample_balanced_subset(
+                test_pool,
+                target_size=int(test_size),
+                seed=seed,
+            )
+        else:
+            test_strata: dict[tuple[int, str], list[RagTestCase]] = defaultdict(list)
+            for c in test_pool:
+                test_strata[(int(c.difficulty or 99), str(c.papyrus or "PHerc."))].append(c)
+            test_quotas = _allocate_strata_quotas(test_strata, int(test_size), ensure_test_remainder=False)
+            test_selected = []
+            for key in sorted(test_strata.keys()):
+                grp = list(test_strata[key])
+                rng.shuffle(grp)
+                test_selected.extend(grp[: test_quotas[key]])
     else:
         test_selected = list(test_pool)
 
@@ -1348,6 +1376,7 @@ def split_rag_test_dataset(
         "requested_train_ratio": float(train_ratio),
         "requested_train_size": train_size,
         "requested_test_size": test_size,
+        "test_stratification": test_stratification,
         "train": _build_split_bucket_summary(train_sorted),
         "test": _build_split_bucket_summary(test_sorted),
     }
@@ -1469,6 +1498,11 @@ def format_rag_test_audit_markdown(
     if split_summary:
         tr_sum = split_summary.get("train") or {}
         te_sum = split_summary.get("test") or {}
+        test_cap_lbl = (
+            f" (campionamento `{split_summary.get('test_stratification', 'proportional')}`, target `{split_summary.get('requested_test_size')}`)"
+            if split_summary.get("requested_test_size")
+            else ""
+        )
         lines.extend(
             [
                 "## 2. Split Stratificato Group-Disjoint (ICL/Dev vs Test)",
@@ -1476,7 +1510,7 @@ def format_rag_test_audit_markdown(
                 f"- **Modalità Group-Disjoint**: `{split_summary.get('group_disjoint', False)}` (`{split_summary.get('num_clusters', 0)}` cluster totali: `{split_summary.get('train_clusters', 0)}` ICL/Dev, `{split_summary.get('test_clusters', 0)}` Test)",
                 f"- **Overlap colonne condivise**: `{split_summary.get('shared_locations_count', 0)}` | **Overlap sottostringhe (>= {split_summary.get('min_shared_chars', 25)} car.)**: `{split_summary.get('context_substring_leak_count', 0)}`",
                 f"- **Split ICL/Dev (`train`)**: `{tr_sum.get('size', 0)}` casi ({split_summary.get('train_ratio', 0.0) * 100:.1f}%) — Difficoltà: `{tr_sum.get('counts_by_difficulty', {})}` — Multi-parola: `{tr_sum.get('multi_word_count', 0)}`",
-                f"- **Split Valutazione (`test`)**: `{te_sum.get('size', 0)}` casi — Difficoltà: `{te_sum.get('counts_by_difficulty', {})}` — Papiri: `{te_sum.get('counts_by_papyrus', {})}` — Multi-parola: `{te_sum.get('multi_word_count', 0)}`",
+                f"- **Split Valutazione (`test`)**{test_cap_lbl}: `{te_sum.get('size', 0)}` casi — Difficoltà: `{te_sum.get('counts_by_difficulty', {})}` — Papiri: `{te_sum.get('counts_by_papyrus', {})}` — Multi-parola: `{te_sum.get('multi_word_count', 0)}`",
                 "",
             ]
         )

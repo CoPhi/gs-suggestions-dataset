@@ -13,6 +13,7 @@ Permette inoltre il confronto diretto tra Zero-Shot LLM (senza RAG) e RAG (compi
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -65,6 +66,7 @@ from models.rag.optimizer import (
 )
 from models.rag.rag_test_dataset import (
     RagTestCase,
+    _compute_file_sha256,
     format_rag_test_audit_markdown,
     load_rag_test_dataset,
     load_split_manifest,
@@ -992,6 +994,12 @@ def _parse_compiled_map(raw_map: str | dict[str, str] | None) -> dict[str, str]:
 
 def _checkpoint_file_path(checkpoint_dir: str | Path, model_name: str, mode_name: str) -> Path:
     return Path(checkpoint_dir) / f"{_slugify_model_name(model_name)}__{mode_name}.jsonl"
+
+
+def _compute_case_ids_sha256(cases: Sequence[RagTestCase]) -> str:
+    """Restituisce un'impronta compatta e deterministica dell'insieme di case_id (es. banca ICL)."""
+    joined = "\n".join(sorted(c.case_id for c in cases))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
 
 
 def _load_checkpoint_records(
@@ -2066,6 +2074,8 @@ def evaluate_model_on_rag_test_cases(
     icl_encoder_descriptor: str | None = None,
     ablate_zero_shot: bool = False,
     include_lexicon_ablation: bool = False,
+    manifest_sha256: str | None = None,
+    icl_bank_sha256: str | None = None,
 ) -> dict[str, Any]:
     """
     Valuta un singolo modello su `RagTestCase` confrontando `no_rag` vs `with_rag`
@@ -2118,6 +2128,11 @@ def evaluate_model_on_rag_test_cases(
             "top_k_passages": top_k_passages if is_rag_mode else 0,
             "compiled_path": str(comp_path) if comp_path else None,
         }
+        # Marca esplicitamente il protocollo puramente parametrico per evitare il riuso di vecchi checkpoint
+        if not is_rag_mode:
+            run_sig["no_rag_protocol"] = "pure_parametric_v2"
+        if manifest_sha256:
+            run_sig["manifest_sha256"] = manifest_sha256
         eff_icl_encoder_desc = (
             (icl_encoder_descriptor or (icl_bank.encoder_descriptor if icl_bank is not None else None))
             if mode_icl_demos > 0
@@ -2127,6 +2142,8 @@ def evaluate_model_on_rag_test_cases(
             run_sig["icl_demos"] = mode_icl_demos
             if eff_icl_encoder_desc:
                 run_sig["icl_encoder"] = eff_icl_encoder_desc
+            if icl_bank_sha256:
+                run_sig["icl_bank_sha256"] = icl_bank_sha256
         # Aggiunge i parametri cloud solo se esplicitati per preservare la firma dei checkpoint esistenti
         if reasoning_effort is not None:
             run_sig["reasoning_effort"] = reasoning_effort
@@ -2614,9 +2631,9 @@ def evaluate_models_on_rag_test_dataset(
     backend: Literal["auto", "hf_api", "local", "openai_compatible", "cloud_api"] = RAG_DEFAULT_BACKEND,
     retriever: GreekHybridRetriever | None = None,
     top_k_passages: int = RAG_TOP_K_PASSAGES,
-    subset_size: int = 250,
+    subset_size: int = 500,
     subset_seed: int = 42,
-    subset_manifest_path: str | Path | None = "eval/results/rag_test_subset_250.json",
+    subset_manifest_path: str | Path | None = "eval/results/rag_test_subset_500.json",
     split_manifest_path: str | Path | None = None,
     eval_split: Literal["test", "train"] = "test",
     include_no_rag: bool = True,
@@ -2652,11 +2669,19 @@ def evaluate_models_on_rag_test_dataset(
         include_quarantined=include_quarantined,
     )
 
+    current_csv_sha = _compute_file_sha256(Path(csv_path))
     split_meta: dict[str, Any] = {}
     train_cases: list[RagTestCase] = []
     if split_manifest_path:
         s_path = Path(split_manifest_path)
         train_cases, test_cases, split_meta = load_split_manifest(s_path)
+        manifest_csv_sha = str(split_meta.get("csv_sha256") or "").strip()
+        if manifest_csv_sha and current_csv_sha and manifest_csv_sha != current_csv_sha:
+            raise ValueError(
+                f"Il manifest di split '{s_path}' ha csv_sha256='{manifest_csv_sha[:12]}...', "
+                f"diverso dal CSV corrente '{csv_path}' ('{current_csv_sha[:12]}...'). "
+                "Rigenera lo split con `make rag-split-dataset`."
+            )
         eval_cases = test_cases if eval_split == "test" else train_cases
         split_summary_root = split_meta.get("split_summary", {})
         bucket_sum = split_summary_root.get(eval_split, {})
@@ -2765,6 +2790,17 @@ def evaluate_models_on_rag_test_dataset(
                 embedder_checkpoint=RAG_DEFAULT_EMBEDDER,
             )
 
+    manifest_sha256 = (
+        _compute_file_sha256(manifest_path)[:16]
+        if (manifest_path is not None and manifest_path.is_file())
+        else (current_csv_sha[:16] if current_csv_sha else None)
+    )
+    icl_bank_sha256 = (
+        _compute_case_ids_sha256(train_cases)
+        if (eff_icl_demos > 0 and train_cases)
+        else None
+    )
+
     parsed_compiled = _parse_compiled_map(compiled_map)
     budget_tracker = _RunBudgetTracker(max_cost_usd)
     model_results: dict[str, dict[str, Any]] = {}
@@ -2803,6 +2839,8 @@ def evaluate_models_on_rag_test_dataset(
             icl_encoder_descriptor=eff_icl_encoder,
             ablate_zero_shot=ablate_zero_shot,
             include_lexicon_ablation=eff_lexicon_ablation,
+            manifest_sha256=manifest_sha256,
+            icl_bank_sha256=icl_bank_sha256,
         )
         model_results[ckpt_clean] = model_res
 
@@ -3398,7 +3436,7 @@ def main() -> None:
     parser.add_argument(
         "--subset-size",
         type=int,
-        default=250,
+        default=500,
         help="Dimensione del subset bilanciato per difficoltà da valutare su --rag-test-csv (0 = tutto)",
     )
     parser.add_argument(
@@ -3410,7 +3448,7 @@ def main() -> None:
     parser.add_argument(
         "--subset-manifest",
         type=str,
-        default="eval/results/rag_test_subset_250.json",
+        default="eval/results/rag_test_subset_500.json",
         help="Percorso al manifest JSON fisso del subset campionato",
     )
     parser.add_argument(

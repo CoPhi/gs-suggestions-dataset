@@ -2364,7 +2364,7 @@ def main() -> None:
     parser.add_argument(
         "--split-manifest",
         type=str,
-        default="eval/results/rag_test_split_20_80.json",
+        default="eval/results/rag_test_split_500.json",
         help="Percorso al manifest JSON dello split train/test disgiunto (creato se assente)",
     )
     parser.add_argument(

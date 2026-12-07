@@ -31,6 +31,7 @@ from models.rag.evaluation import compute_mcnemar_exact
 from models.rag.modules import extract_lacuna_metadata
 from models.rag.rag_test_dataset import (
     RagTestCase,
+    _compute_file_sha256,
     load_rag_test_dataset,
     load_split_manifest,
     load_subset_manifest,
@@ -770,7 +771,7 @@ def main() -> None:
     parser.add_argument(
         "--subset-size",
         type=int,
-        default=250,
+        default=500,
         help="Dimensione del subset stratificato da valutare",
     )
     parser.add_argument(
@@ -782,7 +783,7 @@ def main() -> None:
     parser.add_argument(
         "--subset-manifest",
         type=str,
-        default="eval/results/rag_test_subset_250.json",
+        default="eval/results/rag_test_subset_500.json",
         help="Percorso al manifest JSON fisso del subset",
     )
     parser.add_argument(
@@ -813,9 +814,17 @@ def main() -> None:
     args = parser.parse_args()
 
     all_valid, audit_report = load_rag_test_dataset(csv_path=args.rag_test_csv)
+    current_csv_sha = _compute_file_sha256(Path(args.rag_test_csv))
     if args.split_manifest:
         manifest_path = Path(args.split_manifest)
         train_cases, test_cases, split_meta = load_split_manifest(manifest_path)
+        manifest_csv_sha = str(split_meta.get("csv_sha256") or "").strip()
+        if manifest_csv_sha and current_csv_sha and manifest_csv_sha != current_csv_sha:
+            raise ValueError(
+                f"Il manifest di split '{manifest_path}' ha csv_sha256='{manifest_csv_sha[:12]}...', "
+                f"diverso dal CSV corrente '{args.rag_test_csv}' ('{current_csv_sha[:12]}...'). "
+                "Rigenera lo split con `make rag-split-dataset`."
+            )
         eval_cases = test_cases if args.eval_split == "test" else train_cases
         split_sum = (split_meta.get("split_summary") or {}).get(args.eval_split, {})
         subset_summary = {
