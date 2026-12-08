@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Aggiunti in [`inference.py`](./models/rag/inference.py) la cache thread-safe dello stato JSON compilato (`_load_compiled_program_state_cached`) e l'adattamento automatico dei `demos` per inferenza `No-RAG` (`_adapt_compiled_demos_for_no_rag`).
 
 ### Fixed
+- **Layout Anti-Overlap `fig7`/`fig8` ([`plot_rag_evaluation.py`](./scripts/plot_rag_evaluation.py))**: spostata sotto l'asse X la legenda di `fig7` e introdotto `_annotate_scatter_points` con controllo collisioni bounding-box, padding logaritmico e titolo adattivo in `fig8`.
 - **Compatibilità Structured Outputs Anthropic, Budget Token Cloud e Retry 529 ([`signatures.py`](./models/rag/signatures.py), [`lm.py`](./models/rag/lm.py), [`evaluation.py`](./models/rag/evaluation.py), [`test_frontier_dspy_rag.py`](./tests/test_frontier_dspy_rag.py))**:
   - Rimossi i vincoli JSON Schema `ge`/`le` (`minimum`/`maximum`) da `CorpusAttestation.doc_freq` e `GreekCandidate.confidence` in [`signatures.py`](./models/rag/signatures.py), sostituendoli con `@field_validator` compatibili con gli Structured Outputs di Anthropic senza perdita di clamping/normalizzazione.
   - Aumentato il default `default_cloud_max` da `8192` a `16384` in [`lm.py`](./models/rag/lm.py) per evitare troncamenti JSON nei modelli reasoning cloud ed esteso `_is_transient_llm_error` in [`evaluation.py`](./models/rag/evaluation.py) ai transient HTTP `529` / `overloaded` di Anthropic.

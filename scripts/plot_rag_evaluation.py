@@ -804,7 +804,7 @@ def plot_attribution_and_helped_hurt(
         ax1.barh(y_pos, hurt_vals, color="#e74c3c", height=0.52, label="RAG Hurt (1 → 0)")
         ax1.axvline(0, color="#2c3e50", linewidth=1.0)
         max_abs = max([abs(v) for v in helped_vals + hurt_vals] + [10])
-        ax1.set_xlim(-max_abs * 0.45, max_abs * 1.95)
+        ax1.set_xlim(-max_abs * 0.45, max_abs * 2.05)
         for idx, (h_v, note) in enumerate(zip(helped_vals, annotations)):
             ax1.text(h_v + max(1.0, max_abs * 0.04), idx, note, va="center", ha="left", fontsize=8.0)
 
@@ -813,7 +813,8 @@ def plot_attribution_and_helped_hurt(
         ax1.invert_yaxis()
         ax1.set_xlabel("Number of Discordant Cases (Top-1)")
         ax1.set_title("Paired Case Transitions: RAG Helped vs Hurt")
-        ax1.legend(frameon=False, loc="lower right")
+        # Sposta la legenda sotto l'asse X per evitare collisioni con l'annotazione dell'ultima barra.
+        ax1.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2)
 
     fig.suptitle("Retrieval-Generation Attribution & McNemar Significance", y=1.03, fontsize=12.5, fontweight="bold")
     fig.tight_layout()
@@ -884,6 +885,66 @@ def plot_cost_latency_tradeoff(
                 best_y = item[y_key]
         return front
 
+    def _annotate_scatter_points(
+        ax: Any,
+        pts: list[dict[str, Any]],
+        x_key: str,
+        y_key: str,
+        label_fn: Any,
+        log_x: bool = False,
+        fontsize: float = 8.0,
+    ) -> None:
+        # Ordina i punti e sceglie un offset candidato che eviti sovrapposizioni tra etichette vicine
+        # o fuoriuscite dal bordo destro su scala logaritmica (es. gs-Logion/gs-aristoBERTo e Qwen2.5-72B).
+        if log_x:
+            pos_vals = [float(p[x_key]) for p in pts if float(p[x_key]) > 0.0]
+            if pos_vals:
+                ax.set_xscale("log")
+                ax.set_xlim(min(pos_vals) * 0.72, max(pos_vals) * 2.15)
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        ax_bbox = ax.get_window_extent(renderer=renderer)
+        placed_boxes: list[Any] = []
+        candidates = [(6, 4), (6, -11), (6, 12), (-6, 4), (-6, -11)]
+        for p in sorted(pts, key=lambda item: (float(item[y_key]), float(item[x_key]))):
+            px, py = float(p[x_key]), float(p[y_key])
+            lbl = label_fn(p)
+            chosen_ann = None
+            chosen_box = None
+            for dx, dy in candidates:
+                ha = "left" if dx >= 0 else "right"
+                va = "bottom" if dy >= 0 else "top"
+                ann = ax.annotate(
+                    lbl,
+                    xy=(px, py),
+                    xytext=(dx, dy),
+                    textcoords="offset points",
+                    ha=ha,
+                    va=va,
+                    fontsize=fontsize,
+                )
+                box = ann.get_window_extent(renderer=renderer).expanded(1.04, 1.12)
+                inside = box.x0 >= ax_bbox.x0 and box.x1 <= ax_bbox.x1 and box.y0 >= ax_bbox.y0 and box.y1 <= ax_bbox.y1
+                overlaps = any(box.overlaps(prev) for prev in placed_boxes)
+                if inside and not overlaps:
+                    chosen_ann = ann
+                    chosen_box = box
+                    break
+                ann.remove()
+            if chosen_ann is None:
+                dx, dy = candidates[0]
+                chosen_ann = ax.annotate(
+                    lbl,
+                    xy=(px, py),
+                    xytext=(dx, dy),
+                    textcoords="offset points",
+                    ha="left",
+                    va="bottom",
+                    fontsize=fontsize,
+                )
+                chosen_box = chosen_ann.get_window_extent(renderer=renderer).expanded(1.04, 1.12)
+            placed_boxes.append(chosen_box)
+
     # Pannello A: Top-1 vs Latenza Media (ms)
     ax0 = axes[0]
     lat_points = [p for p in points if p["latency_ms"] > 0.0] or points
@@ -902,14 +963,6 @@ def plot_cost_latency_tradeoff(
             label=fam,
             zorder=3,
         )
-    for p in lat_points:
-        ax0.annotate(
-            p["short"],
-            xy=(p["latency_ms"], p["top1"]),
-            xytext=(5, 4),
-            textcoords="offset points",
-            fontsize=8.0,
-        )
     pareto_lat = _compute_pareto_front(lat_points, "latency_ms", "top1")
     if len(pareto_lat) >= 2:
         ax0.plot(
@@ -923,13 +976,13 @@ def plot_cost_latency_tradeoff(
             zorder=2,
         )
     pos_lats = [p["latency_ms"] for p in lat_points if p["latency_ms"] > 0.0]
-    if pos_lats and (max(pos_lats) / max(1e-6, min(pos_lats))) > 5.0:
-        ax0.set_xscale("log")
+    use_log_x = bool(pos_lats and (max(pos_lats) / max(1e-6, min(pos_lats))) > 5.0)
     ax0.set_title("Accuracy vs Mean Latency (With-RAG)")
     ax0.set_xlabel("Mean Latency per Case (ms)")
     ax0.set_ylabel("Top-1 Strict EM (%)")
     ax0.set_ylim(0, max(100.0, max((p["top1"] for p in lat_points), default=50.0) * 1.15))
     ax0.legend(frameon=False, fontsize=8.0, loc="lower right")
+    _annotate_scatter_points(ax0, lat_points, "latency_ms", "top1", lambda p: p["short"], log_x=use_log_x, fontsize=8.0)
 
     # Pannello B: Top-1 vs Costo per 100 Casi (USD), oppure Top-5 vs Latenza se tutti i costi sono 0
     ax1 = axes[1]
@@ -948,14 +1001,6 @@ def plot_cost_latency_tradeoff(
                 linewidth=0.8,
                 label=fam,
                 zorder=3,
-            )
-        for p in points:
-            ax1.annotate(
-                f"{p['short']} (${p['cost_per_100_usd']:.2f})",
-                xy=(p["cost_per_100_usd"], p["top1"]),
-                xytext=(5, 4),
-                textcoords="offset points",
-                fontsize=7.8,
             )
         pareto_cost = _compute_pareto_front(points, "cost_per_100_usd", "top1")
         if len(pareto_cost) >= 2:
@@ -976,6 +1021,15 @@ def plot_cost_latency_tradeoff(
         ax1.set_ylabel("Top-1 Strict EM (%)")
         ax1.set_ylim(0, max(100.0, max((p["top1"] for p in points), default=50.0) * 1.15))
         ax1.legend(frameon=False, fontsize=8.0, loc="lower right")
+        _annotate_scatter_points(
+            ax1,
+            points,
+            "cost_per_100_usd",
+            "top1",
+            lambda p: f"{p['short']} (${p['cost_per_100_usd']:.2f})",
+            log_x=False,
+            fontsize=7.8,
+        )
     else:
         for fam, (col, marker) in family_styles.items():
             sub = [p for p in lat_points if p["family"] == fam]
@@ -992,24 +1046,21 @@ def plot_cost_latency_tradeoff(
                 label=fam,
                 zorder=3,
             )
-        for p in lat_points:
-            ax1.annotate(
-                p["short"],
-                xy=(p["latency_ms"], p["top5"]),
-                xytext=(5, 4),
-                textcoords="offset points",
-                fontsize=8.0,
-            )
-        if pos_lats and (max(pos_lats) / max(1e-6, min(pos_lats))) > 5.0:
-            ax1.set_xscale("log")
         ax1.set_title("Top-5 Accuracy vs Mean Latency (With-RAG)")
         ax1.set_xlabel("Mean Latency per Case (ms)")
         ax1.set_ylabel("Top-5 Strict EM (%)")
         ax1.set_ylim(0, max(100.0, max((p["top5"] for p in lat_points), default=50.0) * 1.15))
         ax1.legend(frameon=False, fontsize=8.0, loc="lower right")
+        _annotate_scatter_points(ax1, lat_points, "latency_ms", "top5", lambda p: p["short"], log_x=use_log_x, fontsize=8.0)
 
+    has_frontier = any(p["family"] == "Frontier API (Upper Bound)" for p in points)
+    suptitle = (
+        "Accuracy–Efficiency Trade-Off: Local Models vs Frontier Upper Bound"
+        if has_frontier
+        else "Accuracy–Efficiency Trade-Off Across Model Families"
+    )
     fig.suptitle(
-        "Accuracy–Efficiency Trade-Off: Local Models vs Frontier Upper Bound",
+        suptitle,
         y=1.03,
         fontsize=12.5,
         fontweight="bold",
