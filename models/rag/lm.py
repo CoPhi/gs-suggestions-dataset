@@ -397,9 +397,9 @@ def resolve_cloud_lm_kwargs(
             extra_kwargs["reasoning_effort"] = eff_reasoning
         return eff_temp, eff_max_tokens, extra_kwargs, eff_reasoning
 
-    # Per modelli non-reasoning OpenAI e per Anthropic/Gemini/OpenRouter alziamo il budget di output
-    # rispetto a 1536 così da non troncare CoT + lista strutturata di candidati o eventuale thinking nativo
-    default_cloud_max = 8192 if eff_reasoning in ("low", "medium", "high") else 4096
+    # Per modelli non-reasoning OpenAI e per Anthropic/Gemini/OpenRouter alziamo il budget di output:
+    # con reasoning_effort attivo Anthropic include i thinking token dentro max_tokens, quindi serviamo 16384 come OpenAI
+    default_cloud_max = 16384 if eff_reasoning in ("low", "medium", "high") else 4096
     if max_tokens is not None:
         eff_max_tokens = int(max_tokens)
     elif env_max_tokens is not None:

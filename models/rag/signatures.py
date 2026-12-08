@@ -10,7 +10,7 @@ i vincoli di lunghezza in caratteri e gli eventuali prefissi e/o suffissi intra-
 from __future__ import annotations
 
 import dspy
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class CorpusAttestation(BaseModel):
@@ -36,15 +36,21 @@ class CorpusAttestation(BaseModel):
         default="",
         description="Estratto testuale del documento con la forma attestata messa in evidenza in grassetto (**...**)",
     )
+    # Vincolo >= 1 applicato via field_validator (senza `ge=1` in Field) per evitare `minimum` nello
+    # JSON Schema, non supportato da `output_config.format.schema` di Anthropic su tipi `integer`.
     doc_freq: int = Field(
         default=1,
-        ge=1,
-        description="Numero totale di documenti nel corpus che attestano la forma",
+        description="Numero totale di documenti nel corpus che attestano la forma (>= 1)",
     )
     source_type: str = Field(
         default="retrieved_passage",
         description="Origine dell'attestazione ('retrieved_passage' dai loci similes o 'corpus_index' dall'indice del corpus)",
     )
+
+    @field_validator("doc_freq")
+    @classmethod
+    def _clamp_doc_freq(cls, value: int) -> int:
+        return max(1, int(value))
 
 
 class GreekCandidate(BaseModel):
@@ -56,12 +62,16 @@ class GreekCandidate(BaseModel):
             "senza parentesi quadre, senza punteggiatura e senza ripetere prefisso o suffisso."
         )
     )
+    # Vincolo [0.0, 1.0] applicato via field_validator per compatibilità con structured output Anthropic
     confidence: float = Field(
         default=0.5,
-        ge=0.0,
-        le=1.0,
         description="Grado di confidenza filologica, grammaticale e contestuale tra 0.0 e 1.0.",
     )
+
+    @field_validator("confidence")
+    @classmethod
+    def _clamp_confidence(cls, value: float) -> float:
+        return max(0.0, min(1.0, float(value)))
     rationale: str = Field(
         default="",
         description=(

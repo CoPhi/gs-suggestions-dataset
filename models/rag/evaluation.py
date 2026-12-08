@@ -1661,6 +1661,8 @@ def _is_transient_llm_error(exc: BaseException) -> bool:
             "502",
             "503",
             "504",
+            "529",
+            "overloaded",
             "bad gateway",
             "service unavailable",
             "gateway timeout",

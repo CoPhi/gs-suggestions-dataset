@@ -157,7 +157,7 @@ def test_build_dspy_lm_openai_reasoning_guardrail_and_effort(monkeypatch: pytest
     ) >= 16000
     assert lm_gpt6.kwargs.get("reasoning_effort") == "medium"
 
-    # Modelli cloud non-reasoning usano 4096 (default) o 8192 (con reasoning_effort attivo)
+    # Modelli cloud non-reasoning usano 4096 (default) o 16384 (con reasoning_effort attivo)
     lm_claude_default = build_dspy_lm(checkpoint="anthropic/claude-opus-4-6", backend="cloud_api")
     lm_claude_think = build_dspy_lm(
         checkpoint="anthropic/claude-opus-4-6",
@@ -166,7 +166,7 @@ def test_build_dspy_lm_openai_reasoning_guardrail_and_effort(monkeypatch: pytest
     )
     assert lm_claude_default.kwargs["max_tokens"] == 4096
     assert lm_claude_default.kwargs["temperature"] == 0.2
-    assert lm_claude_think.kwargs["max_tokens"] == 8192
+    assert lm_claude_think.kwargs["max_tokens"] == 16384
     assert lm_claude_think.kwargs.get("temperature") is None
 
 
@@ -526,3 +526,17 @@ def test_plot_rag_evaluation_with_frontier_upper_bound_and_fig8(tmp_path: Path):
     assert "fig8_cost_latency_tradeoff.svg" in names
     for p in generated:
         assert p.is_file() and p.stat().st_size > 0
+
+
+def test_signatures_json_schema_has_no_anthropic_unsupported_min_max():
+    from models.rag.signatures import CorpusAttestation, GreekCandidate
+
+    schema_str = json.dumps(GreekCandidate.model_json_schema())
+    assert '"minimum"' not in schema_str
+    assert '"maximum"' not in schema_str
+
+    assert CorpusAttestation(doc_freq=0).doc_freq == 1
+    assert CorpusAttestation(doc_freq=5).doc_freq == 5
+    assert GreekCandidate(supplement="αν", confidence=1.5).confidence == 1.0
+    assert GreekCandidate(supplement="αν", confidence=-0.2).confidence == 0.0
+    assert GreekCandidate(supplement="αν", confidence=0.72).confidence == 0.72
