@@ -540,3 +540,85 @@ def test_signatures_json_schema_has_no_anthropic_unsupported_min_max():
     assert GreekCandidate(supplement="αν", confidence=1.5).confidence == 1.0
     assert GreekCandidate(supplement="αν", confidence=-0.2).confidence == 0.0
     assert GreekCandidate(supplement="αν", confidence=0.72).confidence == 0.72
+
+
+def test_evaluation_aborts_immediately_on_fatal_provider_error(tmp_path: Path):
+    csv_path = tmp_path / "mini_fatal_test.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "ID,Difficoltà,Provenienza,Frammento Testuale,Supplemento Caretteri,Supplemento Parole,Integrazioni plausibili alternative,Spazio in Lacuna,Fenomeni Paleografici,Grammatica e Sintassi,Attestazione e Luoghi Paralleli,Confronto con il contesto micro e macro della fonte,Motivazione Principale per la scelta",
+                'gs-1,1,PHerc. 1020 Col. 1,"Πλάτων περὶ *....* λέγει",ψυχη,ψυχῆ,,,,"sostantivo",TLG,contesto,"spazio"',
+                'gs-2,1,PHerc. 1020 Col. 2,"τοῦτο *...* ἀληθές",γαρ,γὰρ,,,,"particella",TLG,contesto,"grammatica"',
+                'gs-3,2,PHerc. 1032 Col. 3,"καὶ *...* λόγον",τον,τὸν,,,,"articolo",TLG,contesto,"sintassi"',
+                'gs-4,2,PHerc. 1032 Col. 4,"ἐν *...* βιβλίῳ",τω,τῷ,,,,"articolo",TLG,contesto,"spazio"',
+                'gs-5,2,PHerc. 1004 Col. 1,"εἰς *...* πόλιν",την,τὴν,,,,"articolo",TLG,contesto,"sintassi"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    retriever = _build_mini_retriever()
+
+    # 1. Sequential mode: LMAuthError aborts after call #1 and skips remaining cases + with_rag
+    seq_calls: list[str] = []
+
+    def _raise_auth(**kwargs):
+        seq_calls.append(kwargs["text"])
+        raise RuntimeError(
+            'LMAuthError: [anthropic/claude-opus-5-5] model: "claude-opus-5-5" is suspended for this organization until 2026-12-08T03:25:04Z.'
+        )
+
+    seq_ckpt = tmp_path / "ckpts_seq"
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=_raise_auth):
+        seq_report = evaluate_models_on_rag_test_dataset(
+            csv_path=csv_path,
+            models=["anthropic/claude-opus-5-5"],
+            backend="cloud_api",
+            retriever=retriever,
+            subset_size=5,
+            subset_manifest_path=tmp_path / "subset_seq.json",
+            audit_md_path=tmp_path / "audit_seq.md",
+            checkpoint_dir=seq_ckpt,
+            include_no_rag=True,
+            workers=1,
+        )
+
+    assert len(seq_calls) == 1
+    model_seq = seq_report["models"]["anthropic/claude-opus-5-5"]
+    assert model_seq["modes"]["no_rag"]["overall"]["num_completed"] == 0.0
+    assert model_seq["modes"]["no_rag"]["overall"]["num_errors"] == 5.0
+    assert model_seq["modes"]["with_rag"]["overall"]["num_completed"] == 0.0
+    assert model_seq["modes"]["with_rag"]["overall"]["num_errors"] == 5.0
+    assert len(model_seq["case_records"]) == 5
+    assert all("Skipped (provider_fatal:" in str(rec.get("error") or "") for rec in model_seq["case_records"])
+    assert list(seq_ckpt.glob("*.jsonl")) == []
+
+    # 2. Parallel mode (workers=2): LMBillingError stops after initial window without submitting cases 3..5 or with_rag
+    par_calls: list[str] = []
+
+    def _raise_billing(**kwargs):
+        par_calls.append(kwargs["text"])
+        raise RuntimeError("LMBillingError: [openai/gpt-6.2-astra] You have no credits remaining.")
+
+    par_ckpt = tmp_path / "ckpts_par"
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=_raise_billing):
+        par_report = evaluate_models_on_rag_test_dataset(
+            csv_path=csv_path,
+            models=["openai/gpt-6.2-astra"],
+            backend="cloud_api",
+            retriever=retriever,
+            subset_size=5,
+            subset_manifest_path=tmp_path / "subset_par.json",
+            audit_md_path=tmp_path / "audit_par.md",
+            checkpoint_dir=par_ckpt,
+            include_no_rag=True,
+            workers=2,
+        )
+
+    assert 1 <= len(par_calls) <= 2
+    model_par = par_report["models"]["openai/gpt-6.2-astra"]
+    assert model_par["modes"]["no_rag"]["overall"]["num_completed"] == 0.0
+    assert model_par["modes"]["no_rag"]["overall"]["num_errors"] == 5.0
+    assert model_par["modes"]["with_rag"]["overall"]["num_completed"] == 0.0
+    assert model_par["modes"]["with_rag"]["overall"]["num_errors"] == 5.0
+    assert list(par_ckpt.glob("*.jsonl")) == []

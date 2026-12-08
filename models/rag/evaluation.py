@@ -1675,6 +1675,29 @@ def _is_transient_llm_error(exc: BaseException) -> bool:
     )
 
 
+def _is_fatal_provider_error(error_msg: str) -> bool:
+    """
+    Riconosce errori permanenti o di account/credito del provider (es. LMAuthError,
+    LMBillingError, sospensione organizzazione, quota esaurita) che richiedono l'arresto
+    immediato della valutazione evitando chiamate ripetute sui casi residui.
+    """
+    msg = str(error_msg or "").lower()
+    return any(
+        marker in msg
+        for marker in (
+            "lmbillingerror",
+            "lmautherror",
+            "no credits remaining",
+            "insufficient_quota",
+            "credit balance is too low",
+            "is suspended for this organization",
+            "authenticationerror",
+            "invalid api key",
+            "invalid x-api-key",
+        )
+    )
+
+
 class _RunBudgetTracker:
     """
     Contatore thread-safe della spesa API cumulata nella run corrente.
@@ -2120,6 +2143,7 @@ def evaluate_model_on_rag_test_cases(
             modes.append(("with_rag_compiled", c_path, 0))
 
     records_by_mode: dict[str, list[dict[str, Any]]] = {}
+    fatal_provider_error: str | None = None
     for mode_name, comp_path, mode_icl_demos in modes:
         is_rag_mode = not mode_name.startswith("no_rag")
         run_sig: dict[str, Any] = {
@@ -2189,8 +2213,15 @@ def evaluate_model_on_rag_test_cases(
                 f"[{checkpoint} | {mode_name}] ricalcolo offline: {len(cached)}/{len(cases)} "
                 f"casi caricati da checkpoint ({len(pending_cases)} assenti)"
             )
+        elif fatal_provider_error is not None:
+            print(
+                f"[{checkpoint} | {mode_name}] Errore fatale provider già attivo "
+                f"({fatal_provider_error}): salto {len(pending_cases)} casi residui con resume."
+            )
         elif effective_workers <= 1 or len(pending_cases) <= 1:
             for case in pending_cases:
+                if fatal_provider_error is not None:
+                    break
                 if eff_budget_tracker is not None and eff_budget_tracker.is_exceeded():
                     spent, _ = eff_budget_tracker.snapshot()
                     print(
@@ -2225,6 +2256,13 @@ def evaluate_model_on_rag_test_cases(
                         _append_checkpoint_record(ckpt_path, rec)
                     if eff_budget_tracker is not None:
                         eff_budget_tracker.add_cost(rec.get("cost_usd", 0.0))
+                elif _is_fatal_provider_error(str(rec.get("error") or "")):
+                    fatal_provider_error = str(rec["error"]).splitlines()[0][:240]
+                    print(
+                        f"[{checkpoint} | {mode_name}] Errore fatale provider rilevato "
+                        f"({fatal_provider_error}): arresto anticipato sicuro con resume."
+                    )
+                    break
                 done_total = len(results_by_id)
                 if done_total % 25 == 0 or done_total == len(cases):
                     print(
@@ -2245,6 +2283,9 @@ def evaluate_model_on_rag_test_cases(
                 in_flight: dict[Any, RagTestCase] = {}
 
                 def _submit_next() -> bool:
+                    with ckpt_lock:
+                        if fatal_provider_error is not None:
+                            return False
                     if eff_budget_tracker is not None and eff_budget_tracker.is_exceeded():
                         return False
                     try:
@@ -2291,6 +2332,12 @@ def evaluate_model_on_rag_test_cases(
                             new_done += 1
                             if rec.get("error"):
                                 new_errors += 1
+                                if fatal_provider_error is None and _is_fatal_provider_error(str(rec["error"])):
+                                    fatal_provider_error = str(rec["error"]).splitlines()[0][:240]
+                                    print(
+                                        f"[{checkpoint} | {mode_name}] Errore fatale provider rilevato "
+                                        f"({fatal_provider_error}): arresto anticipato sicuro con resume."
+                                    )
                             else:
                                 if ckpt_path is not None:
                                     _append_checkpoint_record(ckpt_path, rec)
@@ -2315,7 +2362,12 @@ def evaluate_model_on_rag_test_cases(
                     f"(${spent:.4f} >= ${eff_budget_tracker.max_cost_usd:.4f}): arresto sicuro con resume."
                 )
 
-        # Marca eventuali casi non eseguiti per superamento budget senza salvarli nel checkpoint JSONL
+        # Marca eventuali casi non eseguiti (budget cap o errore fatale provider) senza salvarli nel checkpoint JSONL
+        skip_reason = (
+            f"Skipped (provider_fatal: {fatal_provider_error})"
+            if fatal_provider_error is not None
+            else "Skipped (budget cap reached: --max-cost-usd)"
+        )
         for case in cases:
             if case.case_id not in results_by_id:
                 results_by_id[case.case_id] = _make_skipped_case_record(
@@ -2324,7 +2376,7 @@ def evaluate_model_on_rag_test_cases(
                     mode_name=mode_name,
                     backend=backend,
                     run_signature=run_sig,
-                    error_message="Skipped (budget cap reached: --max-cost-usd)",
+                    error_message=skip_reason,
                 )
 
         # Ricostruisce i record nell'ordine deterministico originale di `cases`
