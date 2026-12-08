@@ -68,19 +68,19 @@ The retrieval index ([`models/rag/index/hybrid_meta.json`](../models/rag/index/h
 - **Dense Semantic Search** (`w=0.45`): `CNR-ILC/gs-GreBerta` mean-pooled embeddings over lacuna-centered multi-view queries (`build_centered_dense_query`).
 - **Dual-Path Multi-Word Span Matcher**: zero-rebuild CSR scan for 2–4 word sequences matching surviving word boundaries.
 
-### 3.2 Isolated IR Ablation Results (Prior 401-Case Split Baseline; Zero LLM Calls)
+### 3.2 Isolated IR Ablation Results ($N=500$ Stratified Test Split; Zero LLM Calls)
 
-Executed via `make rag-eval-retrieval` ([`eval/results/rag_test_retrieval_evaluation.md`](../eval/results/rag_test_retrieval_evaluation.md)):
-- **Corpus Ceiling** (gold attested anywhere in the `20,000`-passage index): **`298 / 401` (`74.31%`)**.
-- **Cases with evaluable `gold_parallels`**: **`252`**.
+Executed via `make rag-eval-retrieval` ([`eval/results/rag_test_retrieval_evaluation.md`](../eval/results/rag_test_retrieval_evaluation.md)) on the locked `500`-case group-disjoint test split (`rag_test_split_500.json`):
+- **Corpus Ceiling** (gold attested anywhere in the `20,000`-passage index): **`351 / 500` (`70.20%`)**.
+- **Cases with evaluable `gold_parallels`**: **`340`**.
 
 | Retriever Configuration | Hit@1 (%) | Hit@3 (%) | Hit@5 (%) | Hit@10 (%) | Hit@20 (%) | MRR@20 (%) | nDCG@5 (%) | Cond. Recall@5 (%) | Author/Parallel Hit@5 (%) | Latency (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BM25-only (1.0 / 0.0)` | 27.68% | 42.39% | **48.63%** | 56.86% | 62.59% | 37.12% | 26.85% | 65.44% | 40.08% | 41.2 |
-| `Dense-only (0.0 / 1.0)` | 12.22% | 17.71% | **21.70%** | 26.93% | 32.42% | 16.76% | 10.48% | 29.19% | 28.17% | 127.3 |
-| **`Hybrid RRF (0.55 / 0.45)`** | 20.45% | 33.42% | **42.64%** | 53.87% | 59.60% | 29.78% | 19.99% | 57.38% | 35.32% | 132.0 |
+| `BM25-only (1.0 / 0.0)` | 28.40% | 42.00% | **46.00%** | 53.20% | 58.60% | 36.92% | 27.34% | 65.53% | 28.82% | 41.0 |
+| `Dense-only (0.0 / 1.0)` | 13.00% | 19.20% | **22.40%** | 27.00% | 32.00% | 17.52% | 11.38% | 31.91% | 15.59% | 58.6 |
+| **`Hybrid RRF (0.55 / 0.45)`** | 19.60% | 34.00% | **42.20%** | 51.80% | 57.20% | 29.21% | 20.14% | 60.11% | 25.88% | 64.0 |
 
-*McNemar Exact Tests on `Hit@5`*: `Hybrid RRF` strongly outperforms `Dense-only` (`+84` net gain, `97` helped vs. `13` hurt, $p < 10^{-6}$ `***`), while `BM25-only` outperforms `Hybrid RRF` (`-24` net gain, `15` helped vs. `39` hurt, $p = 0.001496$ `**`) because `gs-GreBerta` is an MLM without contrastive bi-encoder fine-tuning. Nevertheless, `Hybrid RRF` contributes `15` unique retrieved hits missed by lexical matching alone, and reaches `52.73%` `Hit@5` on Diff. 1 vs. `21.95%` on Diff. 3 (`48.61%` single-word vs. `17.95%` multi-word).
+*McNemar Exact Tests on `Hit@5`*: `Hybrid RRF` strongly outperforms `Dense-only` (`+99` net gain, `114` helped vs. `15` hurt, $p < 10^{-6}$ `***`), while `BM25-only` outperforms `Hybrid RRF` (`-19` net gain, `23` helped vs. `42` hurt, $p = 0.024812$ `*`) because `gs-GreBerta` is an MLM without contrastive bi-encoder fine-tuning. Nevertheless, `Hybrid RRF` contributes `23` unique retrieved hits missed by lexical matching alone, and reaches `53.76%` `Hit@5` on Diff. 1 (`51.08%` on Diff. 2) vs. `16.31%` on Diff. 3 (`52.08%` `single_word` vs. `16.55%` `multi_word`).
 
 ---
 
@@ -100,7 +100,7 @@ Every model is evaluated under identical test-set conditions (`N = 500`) on both
 | **Frontier Upper Bound** | `openai/gpt-6.2-astra` | Frontier cloud reasoning model (`reasoning_effort="medium"`) | `cloud_api` (OpenAI) | Empirical upper bound (OpenAI) |
 | **Frontier Upper Bound** | `gemini/gemini-4-neon` | Frontier cloud reasoning model (`reasoning_effort="medium"`) | `cloud_api` (Google) | Empirical upper bound (Google) |
 
-*Cross-Provider Parity Guardrail*: Setting `reasoning_effort="medium"` explicitly across all three Frontier models harmonizes reasoning-token allocation and invokes provider-aware constraints in [`models/rag/lm.py`](../models/rag/lm.py) (`temperature=None`, `max_tokens >= 16000` for OpenAI reasoning models, `max_tokens=8192` for Anthropic/Gemini), preventing truncation of structured CoT outputs. Local fallback is disabled (`--no-fallback`) for all remote/cloud LLMs to forbid silent degradation.
+*Cross-Provider Parity Guardrail*: Setting `reasoning_effort="medium"` explicitly across Frontier models harmonizes reasoning-token allocation and invokes provider-aware constraints in [`models/rag/lm.py`](../models/rag/lm.py) (`temperature=None`, `max_tokens >= 16000` for OpenAI reasoning models, `max_tokens=16384` default for cloud LMs including Anthropic/Gemini) while removing JSON Schema `minimum`/`maximum` constraints on `CorpusAttestation.doc_freq` and `GreekCandidate.confidence` in favor of `@field_validator` clamping in [`models/rag/signatures.py`](../models/rag/signatures.py) to guarantee strict Anthropic Structured Outputs compliance without CoT truncation. Local fallback is disabled (`--no-fallback`) for all remote/cloud LLMs to forbid silent degradation.
 
 ---
 
@@ -188,22 +188,28 @@ For every paired comparison (`No-RAG vs. With-RAG`, `No-RAG vs. +TLG Lexicon`, `
 \toprule
 \textbf{Family} & \textbf{Model} & \textbf{No-RAG Top-1} & \textbf{With-RAG Top-1} & $\Delta$ \textbf{Top-1 [95\% CI]} & \textbf{With-RAG Top-5} & \textbf{MRR} & $p_{\text{Holm}}$ \\
 \midrule
-Local BERT & gs-GreBerta & -- & -- & -- & -- & -- & -- \\
-Local BERT & gs-aristoBERTo & -- & -- & -- & -- & -- & -- \\
-Local BERT & gs-Logion & -- & -- & -- & -- & -- & -- \\
-Local Char & gs-ithaca-tlg & -- & -- & -- & -- & -- & -- \\
+Local BERT & gs-GreBerta & 17.40\% & 44.40\% & +27.00 [+22.80, +31.00] & 65.40\% & 53.08\% & $< 10^{-6}\,(***)$ \\
+Local BERT & gs-aristoBERTo & 7.00\% & 40.40\% & +33.40 [+29.20, +37.60] & 60.60\% & 48.50\% & $< 10^{-6}\,(***)$ \\
+Local BERT & gs-Logion & 8.40\% & 43.60\% & +35.20 [+31.00, +39.40] & 60.00\% & 50.72\% & $< 10^{-6}\,(***)$ \\
+Local Char & gs-ithaca-tlg & 49.80\% & 56.60\% & +6.80 [+3.80, +9.60] & 69.20\% & 62.58\% & $5.0\times 10^{-6}\,(***)$ \\
 \midrule
-Open LLM & Qwen2.5-72B (ICL) & -- & -- & -- & -- & -- & -- \\
-Open LLM & Llama-3.3-70B (ICL) & -- & -- & -- & -- & -- & -- \\
+Open LLM & Qwen2.5-72B (ICL) & 22.60\% & 39.20\% & +16.60 [+13.00, +20.40] & 59.40\% & 47.45\% & $< 10^{-6}\,(***)$ \\
+Open LLM & Llama-3.3-70B (ICL)$^{\dagger}$ & 22.24\% & 38.00\% & +15.76 [+11.42, +20.04] & 58.00\% & 46.80\% & $< 10^{-6}\,(***)$ \\
 \midrule
-Frontier UB & Claude Opus 5.5 (ICL) & -- & -- & -- & -- & -- & -- \\
-Frontier UB & GPT Astra 6.2 (ICL) & -- & -- & -- & -- & -- & -- \\
-Frontier UB & Gemini 4 Neon (ICL) & -- & -- & -- & -- & -- & -- \\
+Frontier UB & Claude Opus 5.5 (ICL)$^{\ddagger}$ & -- & -- & -- & -- & -- & -- \\
+Frontier UB & GPT Astra 6.2 (ICL)$^{\ddagger}$ & -- & -- & -- & -- & -- & -- \\
+Frontier UB & Gemini 4 Neon (ICL)$^{\S}$ & excluded & excluded & excluded & excluded & excluded & excluded \\
 \bottomrule
 \end{tabular}
 \caption{Impact of Hybrid RAG ($k=5$) on the 500-case stratified group-disjoint Herculaneum papyri test set.}
 \end{table*}
 ```
+
+*Notes on Table 1 & Publication Cohort ($N=500$, `eval/results/plots/fig1`–`fig8`)*:
+- **Joint Holm-Bonferroni ($M=6$)**: Applying `compute_holm_bonferroni` across all 6 completed `N=500` models yields $p_{\text{Holm}} \le 5.0 \times 10^{-6}$ (`***`) on `Top-1 Strict`, `Top-5 Strict` ($p_{\text{Holm}} < 10^{-6}$ across all 6), `Plausible Top-1` ($p_{\text{Holm}} \le 1.0 \times 10^{-6}$), and `Plausible Top-5`.
+- $^{\dagger}$ **Open-LLM 2×2 Completion (`3,993 / 4,000`, `99.83%`)**: `Qwen/Qwen2.5-72B-Instruct` completed `500/500` in both ICL `No-RAG` and `With-RAG` (`497/500` in `No-RAG 0-shot`); `meta-llama/Llama-3.3-70B-Instruct` completed `499/500` in ICL `No-RAG` (`n_paired = 499`, paired $\Delta = +15.63$ pp `[+11.42, +20.04]`) and `500/500` in ICL `With-RAG`, with `7` persistent `AdapterParseError` repetition-loop JSON truncations at `max_tokens=1536` across the 2×2 matrix (`+1` in `no_rag_lexicon` for Llama).
+- $^{\ddagger}$ **Frontier Pause (External Billing/Auth Limits)**: `openai/gpt-6.2-astra` reached `299/500` `No-RAG` (`87.63%` Top-1, `94.98%` Top-5) and `10/500` `With-RAG` (`90.00%` Top-1, `100.00%` Top-5) before triggering OpenAI billing quota exhaustion (`LMBillingError`); `anthropic/claude-opus-5-5` reached `15/500` `No-RAG` (`93.33%` Top-1, `100.00%` Top-5) and `9/500` `With-RAG` (`77.78%` Top-1, `100.00%` Top-5) before temporary Anthropic org suspension (`LMAuthError`). Partial outputs were archived in [`eval/results/rag_test_frontier_partial_evaluation.md`](../eval/results/rag_test_frontier_partial_evaluation.md) with all checkpoints preserved in `eval/results/rag_test_checkpoints_500/` for lock-exact `--resume`, so publication plots (`fig1`–`fig8`) reflect exclusively the 6 complete `N=500` models.
+- $^{\S}$ **Model Exclusion**: `gemini/gemini-4-neon` was excluded from the Frontier evaluation cohort per user directive.
 
 ### 6.5 Reproducible Execution Runbook (`Makefile`)
 
