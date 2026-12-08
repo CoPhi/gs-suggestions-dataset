@@ -7,7 +7,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from scripts.plot_rag_evaluation import generate_all_rag_plots, load_and_merge_evaluation_reports
+import pytest
+
+from scripts.plot_rag_evaluation import generate_all_rag_plots, load_and_merge_evaluation_reports, plot_by_papyrus
 
 
 def _make_model_payload(base_top1: float, with_compiled: bool = False) -> dict:
@@ -110,6 +112,61 @@ def test_generate_all_rag_plots_merges_multiple_jsons_and_writes_png_svg(tmp_pat
             assert fpath.is_file() and fpath.stat().st_size > 0
 
 
+def test_load_and_merge_rejects_mismatched_sizes_or_splits_and_plots_9_papyri(tmp_path: Path):
+    j_250 = tmp_path / "j250.json"
+    j_500 = tmp_path / "j500.json"
+    j_split_a = tmp_path / "ja.json"
+    j_split_b = tmp_path / "jb.json"
+
+    j_250.write_text(
+        json.dumps({"subset_summary": {"actual_size": 250}, "models": {"M1": _make_model_payload(20.0)}}),
+        encoding="utf-8",
+    )
+    j_500.write_text(
+        json.dumps({"subset_summary": {"actual_size": 500}, "models": {"M2": _make_model_payload(30.0)}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="dimensioni diverse"):
+        load_and_merge_evaluation_reports([j_250, j_500])
+
+    j_split_a.write_text(
+        json.dumps(
+            {
+                "subset_summary": {"actual_size": 500},
+                "split_manifest_path": "eval/results/rag_test_split_500.json",
+                "models": {"M1": _make_model_payload(20.0)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    j_split_b.write_text(
+        json.dumps(
+            {
+                "subset_summary": {"actual_size": 500},
+                "split_manifest_path": "eval/results/other_split.json",
+                "models": {"M2": _make_model_payload(30.0)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="split diversi"):
+        load_and_merge_evaluation_reports([j_split_a, j_split_b])
+
+    # Verifica che plot_by_papyrus gestisca 9 papiri e >6 modelli senza errori
+    nine_papyri = [f"PHerc. {p}" for p in ("1004", "1014", "1018", "1020", "1021", "1032", "1390", "1506", "164")]
+    models_9: dict[str, dict] = {}
+    for idx in range(9):
+        p = _make_model_payload(15.0 + idx)
+        for m_key in ("no_rag", "with_rag"):
+            p["modes"][m_key]["by_papyrus"] = {
+                pap: {"top1": 10.0 + idx, "top5": 25.0 + idx} for pap in nine_papyri
+            }
+        models_9[f"org/Model-{idx}"] = p
+    out_files = plot_by_papyrus({"models": models_9}, tmp_path / "plots_9", formats=("png", "svg"), dpi=120)
+    assert len(out_files) == 2
+    assert all(f.is_file() and f.stat().st_size > 0 for f in out_files)
+
+
 def test_generate_all_rag_plots_with_retrieval_and_attribution_generates_fig6_fig7(tmp_path: Path):
     eval_json = tmp_path / "eval_ext.json"
     retrieval_json = tmp_path / "retrieval_ablation.json"
@@ -200,3 +257,58 @@ def test_generate_all_rag_plots_with_retrieval_and_attribution_generates_fig6_fi
         for ext in ("png", "svg"):
             fpath = plots_dir / f"{stem}.{ext}"
             assert fpath.is_file() and fpath.stat().st_size > 0
+
+
+def test_load_and_merge_rejects_mismatched_sizes_or_splits_and_plots_9_papyri(tmp_path: Path):
+    j_250 = tmp_path / "j250.json"
+    j_500 = tmp_path / "j500.json"
+    j_split_a = tmp_path / "ja.json"
+    j_split_b = tmp_path / "jb.json"
+
+    j_250.write_text(
+        json.dumps({"subset_summary": {"actual_size": 250}, "models": {"M1": _make_model_payload(20.0)}}),
+        encoding="utf-8",
+    )
+    j_500.write_text(
+        json.dumps({"subset_summary": {"actual_size": 500}, "models": {"M2": _make_model_payload(30.0)}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="dimensioni diverse"):
+        load_and_merge_evaluation_reports([j_250, j_500])
+
+    j_split_a.write_text(
+        json.dumps(
+            {
+                "subset_summary": {"actual_size": 500},
+                "split_manifest_path": "eval/results/rag_test_split_500.json",
+                "models": {"M1": _make_model_payload(20.0)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    j_split_b.write_text(
+        json.dumps(
+            {
+                "subset_summary": {"actual_size": 500},
+                "split_manifest_path": "eval/results/other_split.json",
+                "models": {"M2": _make_model_payload(30.0)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="split diversi"):
+        load_and_merge_evaluation_reports([j_split_a, j_split_b])
+
+    # Verifica che plot_by_papyrus gestisca 9 papiri e >6 modelli senza errori
+    nine_papyri = [f"PHerc. {p}" for p in ("1004", "1014", "1018", "1020", "1021", "1032", "1390", "1506", "164")]
+    models_9: dict[str, dict] = {}
+    for idx in range(9):
+        p = _make_model_payload(15.0 + idx)
+        for m_key in ("no_rag", "with_rag"):
+            p["modes"][m_key]["by_papyrus"] = {
+                pap: {"top1": 10.0 + idx, "top5": 25.0 + idx} for pap in nine_papyri
+            }
+        models_9[f"org/Model-{idx}"] = p
+    out_files = plot_by_papyrus({"models": models_9}, tmp_path / "plots_9", formats=("png", "svg"), dpi=120)
+    assert len(out_files) == 2
+    assert all(f.is_file() and f.stat().st_size > 0 for f in out_files)

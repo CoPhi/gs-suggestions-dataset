@@ -97,11 +97,14 @@ def load_and_merge_evaluation_reports(
     """
     Carica uno o più JSON di valutazione e fonde `models` preservando l'ordine di ingresso.
     I file opzionali non ancora esistenti vengono ignorati; solleva `FileNotFoundError` se
-    nessuno dei file indicati è disponibile.
+    nessuno dei file indicati è disponibile e `ValueError` se i report appartengono a
+    split o dimensioni differenti (es. 250 vs 500 casi).
     """
     merged_models: dict[str, dict[str, Any]] = {}
     loaded_sources: list[str] = []
     meta_ref: dict[str, Any] = {}
+    seen_sizes: dict[int, list[str]] = {}
+    seen_splits: dict[str, list[str]] = {}
 
     for raw_p in input_paths:
         p = Path(raw_p)
@@ -109,15 +112,35 @@ def load_and_merge_evaluation_reports(
             continue
         payload = json.loads(p.read_text(encoding="utf-8"))
         loaded_sources.append(str(p))
+
+        actual_sz = int((payload.get("subset_summary") or {}).get("actual_size") or 0)
+        if actual_sz > 0:
+            seen_sizes.setdefault(actual_sz, []).append(str(p))
+        split_path = str(payload.get("split_manifest_path") or "").strip()
+        if split_path:
+            seen_splits.setdefault(split_path, []).append(str(p))
+
         if not meta_ref:
             meta_ref = {
                 "dataset": payload.get("dataset", "rag-test-dataset.csv"),
                 "top_k_passages": payload.get("top_k_passages", 5),
                 "corpus_size": payload.get("corpus_size", 0),
                 "subset_summary": payload.get("subset_summary", {}),
+                "split_manifest_path": payload.get("split_manifest_path"),
             }
         for ckpt, res in (payload.get("models") or {}).items():
             merged_models[ckpt] = res
+
+    if len(seen_sizes) > 1:
+        details = ", ".join(f"{sz} casi in {paths}" for sz, paths in sorted(seen_sizes.items()))
+        raise ValueError(
+            f"Impossibile fondere report di valutazione con dimensioni diverse: {details}."
+        )
+    if len(seen_splits) > 1:
+        details = ", ".join(f"'{sp}' in {paths}" for sp, paths in sorted(seen_splits.items()))
+        raise ValueError(
+            f"Impossibile fondere report di valutazione provenienti da split diversi: {details}."
+        )
 
     if not loaded_sources or not merged_models:
         raise FileNotFoundError(
@@ -527,7 +550,9 @@ def plot_by_papyrus(
         return []
 
     palette = sns.color_palette("colorblind", n_colors=max(3, len(model_names)))
-    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.8), sharey=True)
+    # Scala dinamicamente la larghezza per accomodare i 9 papiri senza sovrapporre barre ed etichette
+    fig_w = max(13.5, len(papyri) * 1.75)
+    fig, axes = plt.subplots(1, 2, figsize=(fig_w, 5.0), sharey=True)
     x = np.arange(len(papyri))
     total_bars = len(model_names) * 2
     width = 0.78 / max(1, total_bars)
@@ -569,14 +594,16 @@ def plot_by_papyrus(
 
         ax.set_title(title)
         ax.set_xticks(x)
-        ax.set_xticklabels(papyri, rotation=10, ha="right")
+        ax.set_xticklabels(papyri, rotation=25, ha="right")
         ax.set_ylim(0, 100)
         if ax is axes[0]:
             ax.set_ylabel("Accuracy (%)")
 
     handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", ncol=min(4, len(labels)), frameon=False, bbox_to_anchor=(0.5, 1.07))
-    fig.suptitle("Performance Across Herculaneum Papyri", y=1.14, fontsize=12.5, fontweight="bold")
+    legend_cols = min(5, len(labels)) if len(model_names) > 6 else min(4, len(labels))
+    title_y = 1.16 if len(model_names) > 6 else 1.14
+    fig.legend(handles, labels, loc="upper center", ncol=legend_cols, frameon=False, bbox_to_anchor=(0.5, 1.08))
+    fig.suptitle("Performance Across Herculaneum Papyri", y=title_y, fontsize=12.5, fontweight="bold")
     fig.tight_layout()
     return _save_figure(fig, out_dir, "fig5_by_papyrus", formats=formats, dpi=dpi)
 
@@ -768,7 +795,7 @@ def plot_attribution_and_helped_hurt(
             u = int(mc.get("rag_hurt", 0))
             helped_vals.append(h)
             hurt_vals.append(-u)
-            sig = str(mc.get("significance", "ns"))
+            sig = str(mc.get("significance_holm") or mc.get("significance", "ns"))
             annotations.append(
                 f"+{h} / -{u} | Δ {ci.get('delta', 0.0):+.1f}% [{ci.get('ci_low', 0.0):+.1f}, {ci.get('ci_high', 0.0):+.1f}] ({sig})"
             )
