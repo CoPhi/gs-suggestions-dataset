@@ -346,6 +346,8 @@ CLOUD_API_PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
     "openrouter": ("OPENROUTER_API_KEY",),
 }
 
+DEFAULT_FRONTIER_REASONING_EFFORT: str = "medium"
+
 _OPENAI_REASONING_MODEL_RE = re.compile(
     r"^(?:o[1345](?:-(?:mini|nano|pro))?(?:-\d{4}-\d{2}-\d{2})?|gpt-(?:[5-9](?:\.\d+)*|astra)(?!-chat)(?:-.*)?)$"
 )
@@ -371,6 +373,49 @@ def is_cloud_frontier_model(checkpoint: str) -> bool:
     """Restituisce True se `checkpoint` identifica un modello cloud con prefisso provider."""
     provider, _ = parse_cloud_provider(checkpoint)
     return provider is not None
+
+
+def is_frontier_execution(checkpoint: str, backend: str = "auto") -> bool:
+    """
+    Restituisce True quando l'esecuzione è indirizzata a un modello cloud di frontiera
+    (`backend='cloud_api'` oppure `backend='auto'` con prefisso cloud valido, escludendo
+    server locali `openai_compatible` pilotati via `RAG_API_BASE`).
+    """
+    norm_backend = (backend or "auto").strip().lower()
+    if norm_backend == "cloud_api":
+        return True
+    if norm_backend == "auto":
+        provider, _ = parse_cloud_provider(checkpoint)
+        if provider is None:
+            return False
+        # Mantiene coerenza con build_dspy_lm: `openai/...` + RAG_API_BASE punta a server locali compatibili OpenAI
+        if provider == "openai" and (os.getenv("RAG_API_BASE") or "").strip():
+            return False
+        return True
+    return False
+
+
+def resolve_frontier_reasoning_effort(
+    checkpoint: str,
+    backend: str = "auto",
+    reasoning_effort: str | None = None,
+) -> str | None:
+    """
+    Risolve il `reasoning_effort` effettivo:
+    - un valore esplicito passato dal chiamante prevale sempre;
+    - per modelli cloud di frontiera legge `RAG_REASONING_EFFORT` / `RAG_FRONTIER_REASONING_EFFORT`
+      da ambiente o applica il default uniforme `'medium'` per mantenere la CoT interna;
+    - per modelli open/locali restituisce None.
+    """
+    if reasoning_effort is not None:
+        return str(reasoning_effort).strip().lower() or None
+    if not is_frontier_execution(checkpoint, backend):
+        return None
+    for env_var in ("RAG_REASONING_EFFORT", "RAG_FRONTIER_REASONING_EFFORT"):
+        val = (os.getenv(env_var) or "").strip().lower()
+        if val:
+            return val
+    return DEFAULT_FRONTIER_REASONING_EFFORT
 
 
 def resolve_cloud_api_key(
@@ -674,6 +719,30 @@ def get_fallback_dspy_lms(
     return fallbacks
 
 
+def resolve_dspy_cache_enabled(
+    cache: bool | None = None,
+    *,
+    default: bool = True,
+) -> bool:
+    """
+    Risolve l'abilitazione della cache risposte di DSPy (`dspy.clients.cache`):
+    - un valore booleano esplicito passato dal chiamante prevale sempre;
+    - altrimenti legge la variabile d'ambiente `RAG_DSPY_CACHE` (`true`/`false`);
+    - in assenza di override applica `default` (True in inferenza interattiva,
+      False in valutazione batch dove il resume è già garantito dai checkpoint JSONL).
+    """
+    if cache is not None:
+        return bool(cache)
+    raw = os.getenv("RAG_DSPY_CACHE")
+    if raw is not None and raw.strip():
+        norm = raw.strip().lower()
+        if norm in ("1", "true", "yes", "on", "si", "sì"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+    return bool(default)
+
+
 def build_dspy_lm(
     checkpoint: str = "Qwen/Qwen2.5-7B-Instruct",
     backend: Literal["auto", "hf_api", "local", "openai_compatible", "cloud_api"] = "auto",
@@ -683,7 +752,7 @@ def build_dspy_lm(
     max_tokens: int | None = None,
     load_in_4bit: bool = False,
     device: str | None = None,
-    cache: bool = True,
+    cache: bool | None = None,
     reasoning_effort: str | None = None,
 ) -> dspy.BaseLM:
     """
@@ -786,6 +855,9 @@ def build_dspy_lm(
         eff_reasoning = None
         cache_model_key = clean_ckpt
 
+    eff_cache = resolve_dspy_cache_enabled(cache, default=True)
+
+    # Include `eff_cache` nella cache key in-process per evitare collisioni tra LM cached e uncached
     cache_key = (
         cache_model_key,
         resolved_backend,
@@ -794,6 +866,7 @@ def build_dspy_lm(
         eff_max_tokens,
         bool(load_in_4bit),
         eff_reasoning,
+        bool(eff_cache),
     )
     with _LM_INSTANCES_LOCK:
         if cache_key in _LM_INSTANCES:
@@ -814,7 +887,7 @@ def build_dspy_lm(
                 "api_key": token,
                 "temperature": eff_temp,
                 "max_tokens": eff_max_tokens,
-                "cache": cache,
+                "cache": eff_cache,
                 **cloud_extra_kwargs,
             }
             if resolved_api_base:
@@ -827,7 +900,7 @@ def build_dspy_lm(
                 load_in_4bit=load_in_4bit,
                 temperature=float(eff_temp if eff_temp is not None else 0.2),
                 max_tokens=eff_max_tokens,
-                cache=cache,
+                cache=eff_cache,
             )
         elif resolved_backend == "ollama":
             # Usa il provider nativo `ollama_chat/` (senza suffisso /v1) per disabilitare il thinking implicito
@@ -844,7 +917,7 @@ def build_dspy_lm(
                 api_base=ollama_host,
                 temperature=float(eff_temp if eff_temp is not None else 0.2),
                 max_tokens=eff_max_tokens,
-                cache=cache,
+                cache=eff_cache,
                 **ollama_kwargs,
             )
         elif resolved_backend == "openai_compatible":
@@ -856,7 +929,7 @@ def build_dspy_lm(
                 api_key=token,
                 temperature=float(eff_temp if eff_temp is not None else 0.2),
                 max_tokens=eff_max_tokens,
-                cache=cache,
+                cache=eff_cache,
             )
         elif resolved_backend == "hf_api":
             token = api_key or os.getenv("HF_TOKEN")
@@ -865,7 +938,7 @@ def build_dspy_lm(
                 api_key=token,
                 temperature=float(eff_temp if eff_temp is not None else 0.2),
                 max_tokens=eff_max_tokens,
-                cache=cache,
+                cache=eff_cache,
             )
         else:
             raise ValueError(

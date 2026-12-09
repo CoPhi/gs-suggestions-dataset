@@ -9,6 +9,7 @@ i vincoli di lunghezza in caratteri e gli eventuali prefissi e/o suffissi intra-
 
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 import dspy
@@ -306,11 +307,18 @@ class GreekEditorialInfillingSignature(dspy.Signature):
 class GreekInfillingOnlySignature(dspy.Signature):
     """Sei un esperto di papirologia greca antica (Papiri di Ercolano) e filologia classica (TLG).
     Proponi K integrazioni candidate in greco antico ordinate dalla più probabile alla meno probabile
-    per colmare la lacuna `[...]` nel frammento fornito, sfruttando il contesto, la categoria TLG (`<cla>`)
-    e gli eventuali passi paralleli (`retrieved_passages`) nel rigoroso rispetto dei vincoli di lunghezza
-    e morfologia specificati in `gap_constraints`.
-    Restituisci esclusivamente la lista strutturata `candidates` (nessun commento o prosa esterna) e inserisci
-    in `supplement` soltanto i caratteri greci che sostituiscono `[...]`."""
+    per colmare la lacuna `[...]` nel frammento fornito, calibrando registro, lessico tecnico,
+    dialetto e metrica su `text_category` (o approccio neutro se `Non specificata`).
+    Prima di selezionare e ordinare i candidati, valuta internamente tutte e 7 le dimensioni filologiche:
+    - stima spaziale in lettere e struttura inter- o intra-parola della lacuna;
+    - vincoli paleografico-testuali osservabili (scriptio continua, lettere superstiti/affissi, elisioni, crasi; NON inventare mai tracce materiali d'inchiostro non presenti nell'input);
+    - analisi grammaticale e sintattica (caso, genere, numero, tempo, modo, reggenze e struttura del periodo);
+    - attestazioni e luoghi paralleli riscontrati nei `retrieved_passages` (o usi attestati della lingua greca se `retrieved_passages` è vuoto, senza inventare citazioni);
+    - confronto con il micro-contesto del brano e il macro-contesto/lessico coerente con `text_category`;
+    - confronto differenziale tra le principali integrazioni plausibili compatibili con lo spazio;
+    - scelta finale fondata sulla motivazione filologica complessiva più solida.
+    Restituisci esclusivamente la lista strutturata `candidates` (`supplement` e `confidence`, nessun commento o prosa esterna)
+    e inserisci in `supplement` soltanto i caratteri greci che sostituiscono `[...]`."""
 
     context_with_gap: str = dspy.InputField(
         desc="Frammento di testo in greco antico contenente la lacuna target indicata da `[...]`."
@@ -339,27 +347,54 @@ class GreekInfillingOnlySignature(dspy.Signature):
     )
 
 
+def _parse_optional_bool_env(name: str) -> bool | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    norm = raw.strip().lower()
+    if norm in ("1", "true", "yes", "on", "si", "sì"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
 def resolve_prompt_profile(
     prompt_profile: str | None = None,
     generate_cot: bool | None = None,
+    *,
+    is_frontier: bool = False,
 ) -> PromptProfile:
     """
-    Risolve e valida la combinazione di `prompt_profile` e `generate_cot` (--no-cot).
-    Consente di disattivare programmaticamente la generazione della CoT selezionando
-    `infilling_only` quando `generate_cot=False`, bloccando combinazioni contraddittorie.
+    Risolve e valida la combinazione di `prompt_profile` e `generate_cot` (--cot / --no-cot).
+    Sui modelli cloud di frontiera (`is_frontier=True`), se il chiamante non esplicita né
+    `prompt_profile` né `generate_cot`, controlla le variabili d'ambiente
+    `RAG_FRONTIER_PROMPT_PROFILE` / `RAG_FRONTIER_GENERATE_COT` e altrimenti seleziona
+    `'infilling_only'` (nessuna CoT visibile in output, preservando il reasoning interno).
     """
-    raw_profile = (prompt_profile or "default").strip().lower()
+    eff_profile = prompt_profile
+    eff_generate_cot = generate_cot
+
+    if is_frontier and eff_profile is None and eff_generate_cot is None:
+        env_profile = (os.getenv("RAG_FRONTIER_PROMPT_PROFILE") or "").strip().lower() or None
+        env_generate_cot = _parse_optional_bool_env("RAG_FRONTIER_GENERATE_COT")
+        if env_profile is None and env_generate_cot is None:
+            return "infilling_only"
+        eff_profile = env_profile
+        eff_generate_cot = env_generate_cot
+
+    raw_profile = (eff_profile or "default").strip().lower()
     if raw_profile not in PROMPT_PROFILES:
         raise ValueError(
-            f"Profilo prompt non valido: {prompt_profile!r}. Valori ammessi: {PROMPT_PROFILES}."
+            f"Profilo prompt non valido: {eff_profile!r}. Valori ammessi: {PROMPT_PROFILES}."
         )
-    if generate_cot is False:
+    if eff_generate_cot is False:
         if raw_profile == "editorial":
             raise ValueError(
                 "Parametri incompatibili: generate_cot=False (--no-cot) non può essere combinato con prompt_profile='editorial'."
             )
         return "infilling_only"
-    if generate_cot is True and raw_profile == "infilling_only":
+    if eff_generate_cot is True and raw_profile == "infilling_only":
         raise ValueError(
             "Parametri incompatibili: generate_cot=True non può essere combinato con prompt_profile='infilling_only'."
         )

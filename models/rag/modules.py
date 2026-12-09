@@ -739,10 +739,15 @@ class GreekRAGInfiller(dspy.Module):
         gen_pred = self.generate_infill(**predict_kwargs)
 
         raw_candidates = coerce_dspy_candidates(getattr(gen_pred, "candidates", []))
+        # In modalità `infilling_only` sopprimiamo qualsiasi testo CoT di 1° livello in output
         reasoning = (
-            getattr(gen_pred, "philological_reasoning", None)
-            or getattr(gen_pred, "editorial_note", None)
-            or ""
+            ""
+            if self.prompt_profile == "infilling_only"
+            else (
+                getattr(gen_pred, "philological_reasoning", None)
+                or getattr(gen_pred, "editorial_note", None)
+                or ""
+            )
         )
 
         valid_candidates: list[GreekCandidate] = []
@@ -858,14 +863,19 @@ class GreekRAGInfiller(dspy.Module):
                 for _full_w, idx_supp, doc_freq in idx_matches:
                     # Prior lessicale moderato per i candidati estratti dall'indice BM25 senza conferma LLM
                     idx_conf = min(0.68, 0.56 + 0.02 * min(doc_freq, 6))
+                    idx_rationale = (
+                        ""
+                        if self.prompt_profile == "infilling_only"
+                        else (
+                            f"Ricostruisce la forma lessicale **{_full_w}** attestata in {doc_freq} "
+                            f"{'documento' if doc_freq == 1 else 'documenti'} del corpus."
+                        )
+                    )
                     index_attestation_cands.append(
                         GreekCandidate(
                             supplement=idx_supp,
                             confidence=idx_conf,
-                            rationale=(
-                                f"Ricostruisce la forma lessicale **{_full_w}** attestata in {doc_freq} "
-                                f"{'documento' if doc_freq == 1 else 'documenti'} del corpus."
-                            ),
+                            rationale=idx_rationale,
                         )
                     )
             except Exception:
@@ -877,14 +887,19 @@ class GreekRAGInfiller(dspy.Module):
             mw_df = int(span_info.get("doc_freq", 1) or 1)
             if mw_supp:
                 mw_conf = min(0.67, 0.54 + 0.02 * min(mw_df, 6))
+                mw_rationale = (
+                    ""
+                    if self.prompt_profile == "infilling_only"
+                    else (
+                        f"Ricostruisce la sequenza multi-parola **{mw_recon}** attestata in {mw_df} "
+                        f"{'documento' if mw_df == 1 else 'documenti'} del corpus."
+                    )
+                )
                 index_attestation_cands.append(
                     GreekCandidate(
                         supplement=mw_supp,
                         confidence=mw_conf,
-                        rationale=(
-                            f"Ricostruisce la sequenza multi-parola **{mw_recon}** attestata in {mw_df} "
-                            f"{'documento' if mw_df == 1 else 'documenti'} del corpus."
-                        ),
+                        rationale=mw_rationale,
                     )
                 )
 
@@ -909,9 +924,11 @@ class GreekRAGInfiller(dspy.Module):
                     boosted_llm_norms.add(norm_att)
                 if att.attestations and not existing.attestations:
                     existing.attestations = list(att.attestations)
-                if att.rationale and not existing.rationale:
+                if self.prompt_profile != "infilling_only" and att.rationale and not existing.rationale:
                     existing.rationale = att.rationale
             else:
+                if self.prompt_profile == "infilling_only":
+                    att.rationale = ""
                 valid_candidates.append(att)
                 existing_by_norm[norm_att] = att
 
@@ -925,9 +942,11 @@ class GreekRAGInfiller(dspy.Module):
                     # Bonus sinergico quando un candidato proposto dall'LLM è confermato nell'indice del corpus
                     existing.confidence = min(0.96, max(existing.confidence, att.confidence) + 0.06)
                     boosted_llm_norms.add(norm_att)
-                if att.rationale and not existing.rationale:
+                if self.prompt_profile != "infilling_only" and att.rationale and not existing.rationale:
                     existing.rationale = att.rationale
             else:
+                if self.prompt_profile == "infilling_only":
+                    att.rationale = ""
                 valid_candidates.append(att)
                 existing_by_norm[norm_att] = att
                 # Traccia i supplementi introdotti solo da match_affix_words (senza LLM né loci similes)

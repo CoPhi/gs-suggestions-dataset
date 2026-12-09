@@ -61,6 +61,9 @@ from models.rag.lm import (
     LMRefusalError,
     LMTruncatedOutputError,
     is_cloud_frontier_model,
+    is_frontier_execution,
+    resolve_dspy_cache_enabled,
+    resolve_frontier_reasoning_effort,
 )
 from models.rag.modules import _greek_char_len, extract_lacuna_metadata
 from models.rag.optimizer import (
@@ -1836,6 +1839,7 @@ def _run_case_for_mode(
     icl_demos: int = 0,
     prompt_profile: PromptProfile = "default",
     request_delay: float = 0.0,
+    use_cache: bool | None = None,
 ) -> dict[str, Any]:
     """Esegue una singola predizione RAG/No-RAG su un `RagTestCase` restituendo il record serializzabile."""
     n_chars, char_tol = _resolve_case_gap_args(case, gap_len_mode)
@@ -1895,8 +1899,12 @@ def _run_case_for_mode(
         kwargs["max_tokens"] = max_tokens
     if selected_demos is not None:
         kwargs["demos"] = selected_demos
-    if prompt_profile != "default":
+    # Sui modelli cloud di frontiera passa sempre `prompt_profile` per consentire override espliciti
+    # di `'default'` rispetto al default automatico `'infilling_only'` in `fill_mask_rag`.
+    if prompt_profile != "default" or is_frontier_execution(checkpoint, backend):
         kwargs["prompt_profile"] = prompt_profile
+    if use_cache is not None:
+        kwargs["use_cache"] = bool(use_cache)
 
     t0 = time.perf_counter()
     last_exc: Exception | None = None
@@ -2186,10 +2194,11 @@ def evaluate_model_on_rag_test_cases(
     include_lexicon_ablation: bool = False,
     manifest_sha256: str | None = None,
     icl_bank_sha256: str | None = None,
-    prompt_profile: PromptProfile = "default",
+    prompt_profile: PromptProfile | None = None,
     generate_cot: bool | None = None,
     max_consecutive_refusals: int = 2,
     request_delay: float = 0.0,
+    use_cache: bool | None = None,
 ) -> dict[str, Any]:
     """
     Valuta un singolo modello su `RagTestCase` confrontando `no_rag` vs `with_rag`
@@ -2206,7 +2215,21 @@ def evaluate_model_on_rag_test_cases(
         print(f"[{checkpoint}] workers forzato a 1 per modello locale/BERT")
 
     eff_icl_demos = 0 if is_local_model else max(0, int(icl_demos))
-    eff_prompt_profile = resolve_prompt_profile(prompt_profile, generate_cot)
+    is_frontier = is_frontier_execution(checkpoint, backend)
+    eff_prompt_profile = resolve_prompt_profile(
+        prompt_profile,
+        generate_cot,
+        is_frontier=is_frontier,
+    )
+    eff_reasoning_effort = resolve_frontier_reasoning_effort(
+        checkpoint=checkpoint,
+        backend=backend,
+        reasoning_effort=reasoning_effort,
+    )
+    # In valutazione disabilitiamo di default la cache DSPy (a meno di override esplicito o RAG_DSPY_CACHE=true)
+    # per prevenire il replay di refusal/troncamenti cached e non alterare latenze/costi, mantenendo
+    # invariata `run_sig` così i checkpoint JSONL esistenti restano riutilizzabili.
+    eff_use_cache = resolve_dspy_cache_enabled(use_cache, default=False)
 
     eff_retries = (
         (0 if is_local_model else 2)
@@ -2260,9 +2283,9 @@ def evaluate_model_on_rag_test_cases(
                 run_sig["icl_encoder"] = eff_icl_encoder_desc
             if icl_bank_sha256:
                 run_sig["icl_bank_sha256"] = icl_bank_sha256
-        # Aggiunge i parametri cloud solo se esplicitati per preservare la firma dei checkpoint esistenti
-        if reasoning_effort is not None:
-            run_sig["reasoning_effort"] = reasoning_effort
+        # Aggiunge i parametri cloud solo se esplicitati (o risolti di default sui frontier)
+        if eff_reasoning_effort is not None:
+            run_sig["reasoning_effort"] = eff_reasoning_effort
         if max_tokens is not None:
             run_sig["max_tokens"] = int(max_tokens)
         if eff_prompt_profile != "default":
@@ -2338,12 +2361,13 @@ def evaluate_model_on_rag_test_cases(
                     run_signature=run_sig,
                     max_transient_retries=eff_retries,
                     retry_base_delay=retry_base_delay,
-                    reasoning_effort=reasoning_effort,
+                    reasoning_effort=eff_reasoning_effort,
                     max_tokens=max_tokens,
                     icl_bank=icl_bank,
                     icl_demos=mode_icl_demos,
                     prompt_profile=eff_prompt_profile,
                     request_delay=request_delay,
+                    use_cache=eff_use_cache,
                 )
                 results_by_id[case.case_id] = rec
                 # Contabilizza sempre la spesa reale, incluse eventuali chiamate fallite o rifiutate
@@ -2421,12 +2445,13 @@ def evaluate_model_on_rag_test_cases(
                         run_signature=run_sig,
                         max_transient_retries=eff_retries,
                         retry_base_delay=retry_base_delay,
-                        reasoning_effort=reasoning_effort,
+                        reasoning_effort=eff_reasoning_effort,
                         max_tokens=max_tokens,
                         icl_bank=icl_bank,
                         icl_demos=mode_icl_demos,
                         prompt_profile=eff_prompt_profile,
                         request_delay=request_delay,
+                        use_cache=eff_use_cache,
                     )
                     in_flight[fut] = nxt
                     return True
@@ -2838,10 +2863,11 @@ def evaluate_models_on_rag_test_dataset(
     icl_encoder: IclEncoderMode = "auto",
     ablate_zero_shot: bool = False,
     include_lexicon_ablation: bool | None = None,
-    prompt_profile: PromptProfile = "default",
+    prompt_profile: PromptProfile | None = None,
     generate_cot: bool | None = None,
     max_consecutive_refusals: int = 2,
     request_delay: float = 0.0,
+    use_cache: bool | None = None,
 ) -> dict[str, Any]:
     """
     Orchestra audit, campionamento riproducibile (o caricamento di uno split train/test
@@ -2849,7 +2875,21 @@ def evaluate_models_on_rag_test_dataset(
     With-RAG vs With-RAG Compilato (con supporto Example Bank k-NN, ablation 2x2 e Holm-Bonferroni)
     su `rag-test-dataset.csv`.
     """
-    eff_prompt_profile = resolve_prompt_profile(prompt_profile, generate_cot)
+    models_clean = [m.strip() for m in models if m and m.strip()]
+    all_frontier = bool(models_clean) and all(
+        is_frontier_execution(m, backend) for m in models_clean
+    )
+    eff_prompt_profile = resolve_prompt_profile(
+        prompt_profile,
+        generate_cot,
+        is_frontier=all_frontier,
+    )
+    eff_report_reasoning_effort = (
+        resolve_frontier_reasoning_effort(models_clean[0], backend, reasoning_effort)
+        if all_frontier
+        else reasoning_effort
+    )
+    eff_report_use_cache = resolve_dspy_cache_enabled(use_cache, default=False)
     all_valid, audit_report = load_rag_test_dataset(
         csv_path=csv_path,
         include_quarantined=include_quarantined,
@@ -3027,10 +3067,11 @@ def evaluate_models_on_rag_test_dataset(
             include_lexicon_ablation=eff_lexicon_ablation,
             manifest_sha256=manifest_sha256,
             icl_bank_sha256=icl_bank_sha256,
-            prompt_profile=eff_prompt_profile,
+            prompt_profile=prompt_profile,
             generate_cot=generate_cot,
             max_consecutive_refusals=max_consecutive_refusals,
             request_delay=request_delay,
+            use_cache=use_cache,
         )
         model_results[ckpt_clean] = model_res
 
@@ -3066,9 +3107,10 @@ def evaluate_models_on_rag_test_dataset(
         "skip_compiled": bool(skip_compiled),
         "include_no_rag": bool(include_no_rag),
         "recompute_only": bool(recompute_only),
-        "reasoning_effort": reasoning_effort,
+        "reasoning_effort": eff_report_reasoning_effort,
         "max_tokens": max_tokens,
         "prompt_profile": eff_prompt_profile,
+        "dspy_cache_enabled": eff_report_use_cache,
         "limit": limit,
         "max_cost_usd": max_cost_usd,
         "run_spent_usd": run_spent_usd,
@@ -3749,8 +3791,8 @@ def main() -> None:
         "--reasoning-effort",
         type=str,
         default=None,
-        choices=["none", "low", "medium", "high"],
-        help="Livello opzionale di reasoning/thinking per modelli cloud di frontiera",
+        choices=["none", "minimal", "low", "medium", "high"],
+        help="Livello opzionale di reasoning/thinking per modelli cloud di frontiera (default 'medium')",
     )
     parser.add_argument(
         "--max-tokens",
@@ -3795,14 +3837,37 @@ def main() -> None:
     parser.add_argument(
         "--prompt-profile",
         type=str,
-        default="default",
+        default=None,
         choices=list(PROMPT_PROFILES),
-        help="Profilo prompt per gli LLM: 'default' (CoT), 'editorial' (nota critica senza trigger CoT), 'infilling_only' (solo candidati)",
+        help="Profilo prompt per gli LLM: 'default' (CoT), 'editorial' (nota critica senza trigger CoT), 'infilling_only' (solo candidati; default automatico per modelli di frontiera)",
     )
-    parser.add_argument(
-        "--no-cot",
+    cot_group = parser.add_mutually_exclusive_group()
+    cot_group.add_argument(
+        "--cot",
+        dest="generate_cot",
         action="store_true",
-        help="Disattiva la generazione della CoT/nota critica (equivalente a --prompt-profile infilling_only)",
+        default=None,
+        help="Abilita esplicitamente la generazione della CoT visibile (override del default 'infilling_only' sui modelli di frontiera)",
+    )
+    cot_group.add_argument(
+        "--no-cot",
+        dest="generate_cot",
+        action="store_false",
+        help="Disattiva la generazione della CoT/nota critica visibile (equivalente a --prompt-profile infilling_only)",
+    )
+    cache_group = parser.add_mutually_exclusive_group()
+    cache_group.add_argument(
+        "--cache",
+        dest="use_cache",
+        action="store_true",
+        default=None,
+        help="Abilita esplicitamente la cache risposte di DSPy durante il benchmark (default: disabilitata)",
+    )
+    cache_group.add_argument(
+        "--no-cache",
+        dest="use_cache",
+        action="store_false",
+        help="Disattiva esplicitamente la cache risposte di DSPy (default in valutazione)",
     )
     parser.add_argument(
         "--max-consecutive-refusals",
@@ -3860,9 +3925,10 @@ def main() -> None:
             ablate_zero_shot=args.ablate_zero_shot,
             include_lexicon_ablation=False if args.no_lexicon_ablation else None,
             prompt_profile=args.prompt_profile,
-            generate_cot=False if args.no_cot else None,
+            generate_cot=args.generate_cot,
             max_consecutive_refusals=args.max_consecutive_refusals,
             request_delay=args.request_delay,
+            use_cache=args.use_cache,
         )
         if args.audit_only:
             return

@@ -74,10 +74,13 @@ from models.rag.lm import (
     LMTruncatedOutputError,
     build_dspy_lm,
     get_fallback_dspy_lms,
+    is_frontier_execution,
     is_hf_api_unavailable,
     is_hf_permission_or_auth_error,
     is_ollama_model_within_ram_budget,
     mark_hf_api_unavailable,
+    resolve_dspy_cache_enabled,
+    resolve_frontier_reasoning_effort,
 )
 from models.rag.modules import (
     GreekRAGInfiller,
@@ -1325,8 +1328,9 @@ def fill_mask_rag(
     max_tokens: int | None = None,
     demos: list[dict[str, Any]] | None = None,
     enable_lexicon_calibration: bool | None = None,
-    prompt_profile: PromptProfile = "default",
+    prompt_profile: PromptProfile | None = None,
     generate_cot: bool | None = None,
+    use_cache: bool | None = None,
 ) -> list[tuple[str, float]] | tuple[list[tuple[str, float]], dict[str, Any]]:
     """
     Esegue il text-infilling su un testo greco contenente una lacuna `[...]` o `[---]`
@@ -1361,7 +1365,18 @@ def fill_mask_rag(
         Lista di tuple `(supplemento, score)` (oppure tupla `(lista_candidati, dettagli)` se `return_details=True`).
     """
     t0 = time.perf_counter()
-    resolved_prompt_profile = resolve_prompt_profile(prompt_profile, generate_cot)
+    is_frontier = is_frontier_execution(checkpoint, backend)
+    resolved_prompt_profile = resolve_prompt_profile(
+        prompt_profile,
+        generate_cot,
+        is_frontier=is_frontier,
+    )
+    resolved_reasoning_effort = resolve_frontier_reasoning_effort(
+        checkpoint=checkpoint,
+        backend=backend,
+        reasoning_effort=reasoning_effort,
+    )
+    resolved_use_cache = resolve_dspy_cache_enabled(use_cache, default=True)
     meta = extract_lacuna_metadata(text, n_chars=n_chars, char_tolerance=char_tolerance)
     min_chars = meta["min_chars"]
     max_chars = meta["max_chars"]
@@ -1427,9 +1442,10 @@ def fill_mask_rag(
             build_kwargs: dict[str, Any] = {
                 "checkpoint": checkpoint,
                 "backend": backend,
+                "cache": resolved_use_cache,
             }
-            if reasoning_effort is not None:
-                build_kwargs["reasoning_effort"] = reasoning_effort
+            if resolved_reasoning_effort is not None:
+                build_kwargs["reasoning_effort"] = resolved_reasoning_effort
             if max_tokens is not None:
                 build_kwargs["max_tokens"] = max_tokens
             active_lm = build_dspy_lm(**build_kwargs)
@@ -1481,6 +1497,7 @@ def fill_mask_rag(
                     "text_category": text_category_prompt,
                     "demos_count": len(effective_demos or []),
                     "prompt_profile": resolved_prompt_profile,
+                    "reasoning_effort": resolved_reasoning_effort,
                 },
             )
 
@@ -1725,7 +1742,11 @@ def fill_mask_rag(
     all_retrieved_passages_list = list(
         getattr(pred, "all_retrieved_passages", None) or retrieved_passages_list
     )
-    raw_reasoning = str(getattr(pred, "philological_reasoning", "") or "").strip()
+    raw_reasoning = (
+        ""
+        if resolved_prompt_profile == "infilling_only"
+        else str(getattr(pred, "philological_reasoning", "") or "").strip()
+    )
 
     # Calibriamo gli score in base alle attestazioni (TLG + Retriever) solo quando la modalità RAG
     # (o `enable_lexicon_calibration=True`) è attiva, mantenendo il ranking puramente parametrico in No-RAG.
@@ -1831,10 +1852,12 @@ def fill_mask_rag(
         # Risolve per ciascun suggerimento restituito:
         # 1) le attestazioni puntuali nella collezione di documenti (corpus) con la forma in grassetto (**...**);
         # 2) l'attestazione lessicale nell'intero TLG (riutilizzando i dati calcolati in pre-ranking);
-        # 3) il ragionamento di 2° livello (CoT specifica per il singolo suggerimento).
+        # 3) il ragionamento di 2° livello (CoT specifica per il singolo suggerimento),
+        #    soppresso insieme alle note di sintesi in modalità `infilling_only`.
         candidate_attestations: dict[str, list[dict[str, Any]]] = {}
         candidate_rationales: dict[str, str] = {}
         tlg_attestations: dict[str, dict[str, Any]] = {}
+        suppress_cot_output = resolved_prompt_profile == "infilling_only"
 
         for cand_supp, _cand_score in unique_candidates:
             atts = precomputed_atts.get(cand_supp, [])
@@ -1852,6 +1875,9 @@ def fill_mask_rag(
             is_tlg_attested = bool(tlg_info.get("tlg_attested", False))
             tlg_attestations[cand_supp] = tlg_info
             tlg_attestations[cand_supp.lower()] = tlg_info
+
+            if suppress_cot_output:
+                continue
 
             base_rationale = raw_rationales_by_norm.get(cand_supp, "").strip()
             supp_len = _greek_char_len(cand_supp)
@@ -1900,9 +1926,9 @@ def fill_mask_rag(
 
             candidate_rationales[cand_supp] = base_rationale
 
-        # Se i suggerimenti principali sono attestati nel corpus, arricchisce anche la CoT di 1° livello
+        # Se i suggerimenti principali sono attestati nel corpus (e CoT visibile attiva), arricchisce anche la CoT di 1° livello
         # con il riferimento bibliografico esplicito e la forma attestata evidenziata in grassetto (**...**).
-        if candidate_attestations:
+        if candidate_attestations and not suppress_cot_output:
             att_summaries: list[str] = []
             for cand_supp, _cand_score in unique_candidates[:3]:
                 atts = candidate_attestations.get(cand_supp, [])
@@ -1960,6 +1986,7 @@ def fill_mask_rag(
             "usage": usage_collector.summary(),
             "demos_count": len(effective_demos or []),
             "prompt_profile": resolved_prompt_profile,
+            "reasoning_effort": resolved_reasoning_effort,
             "stop_reason": usage_collector.last_stop_reason,
             "finish_reason": usage_collector.last_finish_reason,
             "lexicon_calibrated": should_calibrate_lexicon,
@@ -2010,8 +2037,8 @@ def main() -> None:
         "--reasoning-effort",
         type=str,
         default=None,
-        choices=["none", "low", "medium", "high"],
-        help="Livello opzionale di reasoning/thinking per modelli cloud di frontiera",
+        choices=["none", "minimal", "low", "medium", "high"],
+        help="Livello opzionale di reasoning/thinking per modelli cloud di frontiera (default 'medium')",
     )
     parser.add_argument(
         "--max-tokens",
@@ -2059,14 +2086,37 @@ def main() -> None:
     parser.add_argument(
         "--prompt-profile",
         type=str,
-        default="default",
+        default=None,
         choices=list(PROMPT_PROFILES),
-        help="Profilo prompt per la generazione: 'default' (CoT), 'editorial' (nota critica senza trigger CoT), 'infilling_only' (solo candidati)",
+        help="Profilo prompt per la generazione: 'default' (CoT), 'editorial' (nota critica senza trigger CoT), 'infilling_only' (solo candidati; default automatico per modelli di frontiera)",
     )
-    parser.add_argument(
-        "--no-cot",
+    cot_group = parser.add_mutually_exclusive_group()
+    cot_group.add_argument(
+        "--cot",
+        dest="generate_cot",
         action="store_true",
-        help="Disattiva la generazione della CoT/nota critica (seleziona 'infilling_only')",
+        default=None,
+        help="Abilita esplicitamente la stampa/generazione della CoT visibile (override del default 'infilling_only' sui modelli di frontiera)",
+    )
+    cot_group.add_argument(
+        "--no-cot",
+        dest="generate_cot",
+        action="store_false",
+        help="Disattiva la generazione della CoT/nota critica visibile (seleziona 'infilling_only')",
+    )
+    cache_group = parser.add_mutually_exclusive_group()
+    cache_group.add_argument(
+        "--cache",
+        dest="use_cache",
+        action="store_true",
+        default=None,
+        help="Abilita esplicitamente la cache risposte di DSPy (default in inferenza interattiva)",
+    )
+    cache_group.add_argument(
+        "--no-cache",
+        dest="use_cache",
+        action="store_false",
+        help="Disattiva la cache risposte di DSPy forzando chiamate live al provider",
     )
     args = parser.parse_args()
 
@@ -2086,7 +2136,8 @@ def main() -> None:
         max_tokens=args.max_tokens,
         demos=manual_demos,
         prompt_profile=args.prompt_profile,
-        generate_cot=False if args.no_cot else None,
+        generate_cot=args.generate_cot,
+        use_cache=args.use_cache,
     )
 
     if manual_demos:
