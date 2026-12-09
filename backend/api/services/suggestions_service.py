@@ -248,6 +248,9 @@ class SuggestionsService:
         use_rag: bool = False,
         session_id: str | None = None,
         text_categories: list[str] | None = None,
+        prompt_profile: str | None = None,
+        generate_cot: bool | None = None,
+        reasoning_effort: str | None = None,
     ) -> list[dict]:
         self._validate_context(context)
         normalized_categories = (
@@ -322,6 +325,12 @@ class SuggestionsService:
                         rag_extra["session_id"] = session_id
                     if normalized_categories:
                         rag_extra["text_categories"] = normalized_categories
+                    if prompt_profile is not None:
+                        rag_extra["prompt_profile"] = prompt_profile
+                    if generate_cot is not None:
+                        rag_extra["generate_cot"] = generate_cot
+                    if reasoning_effort is not None:
+                        rag_extra["reasoning_effort"] = reasoning_effort
                     predictions = await self._predict_rag(
                         model,
                         context,
@@ -409,6 +418,9 @@ class SuggestionsService:
         use_rag: bool = False,
         session_id: str | None = None,
         text_categories: list[str] | None = None,
+        prompt_profile: str | None = None,
+        generate_cot: bool | None = None,
+        reasoning_effort: str | None = None,
     ) -> list[dict]:
         """
         Esegue in parallelo l'inferenza su più modelli sincronizzando il rilascio delle risposte
@@ -438,6 +450,12 @@ class SuggestionsService:
                     extra_pred_kwargs["session_id"] = session_id
                 if normalized_categories:
                     extra_pred_kwargs["text_categories"] = normalized_categories
+                if prompt_profile is not None:
+                    extra_pred_kwargs["prompt_profile"] = prompt_profile
+                if generate_cot is not None:
+                    extra_pred_kwargs["generate_cot"] = generate_cot
+                if reasoning_effort is not None:
+                    extra_pred_kwargs["reasoning_effort"] = reasoning_effort
                 preds = await self.get_predictions(
                     model_id=mid,
                     context=context,
@@ -708,6 +726,9 @@ class SuggestionsService:
         rejected_candidates: list[str] | None = None,
         session_id: str | None = None,
         text_categories: list[str] | None = None,
+        prompt_profile: str | None = None,
+        generate_cot: bool | None = None,
+        reasoning_effort: str | None = None,
     ) -> list[dict]:
         """Genera predizioni usando il sistema DSPy RAG specificato dal modello."""
         from models.rag.inference import fill_mask_rag
@@ -740,6 +761,19 @@ class SuggestionsService:
             rag_kwargs["text_categories"] = list(text_categories)
         if model.get("_id") is not None:
             rag_kwargs["model_id"] = str(model["_id"])
+        # Gli override espliciti per richiesta prevalgono sulla configurazione salvata sul modello;
+        # se entrambi sono None, `fill_mask_rag` applica i default del tier (es. `infilling_only` + `'medium'` per frontier).
+        eff_prompt_profile = prompt_profile if prompt_profile is not None else model.get("PROMPT_PROFILE")
+        eff_generate_cot = generate_cot if generate_cot is not None else model.get("GENERATE_COT")
+        eff_reasoning_effort = (
+            reasoning_effort if reasoning_effort is not None else model.get("REASONING_EFFORT")
+        )
+        if eff_prompt_profile is not None:
+            rag_kwargs["prompt_profile"] = eff_prompt_profile
+        if eff_generate_cot is not None:
+            rag_kwargs["generate_cot"] = bool(eff_generate_cot)
+        if eff_reasoning_effort is not None:
+            rag_kwargs["reasoning_effort"] = eff_reasoning_effort
 
         predict_func = partial(fill_mask_rag, **rag_kwargs)
         raw_result = await loop.run_in_executor(None, predict_func)

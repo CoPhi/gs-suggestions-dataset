@@ -210,6 +210,15 @@ RAG_FRONTIER_OPENAI_MODEL = os.getenv(
 RAG_FRONTIER_GEMINI_MODEL = os.getenv(
     "RAG_FRONTIER_GEMINI_MODEL", "gemini/gemini-4-neon"
 )
+# Default server-side per modelli di frontiera: reasoning interno "medium" senza stampa CoT in output
+RAG_FRONTIER_REASONING_EFFORT = os.getenv("RAG_FRONTIER_REASONING_EFFORT", "medium")
+RAG_FRONTIER_GENERATE_COT = (
+    os.getenv("RAG_FRONTIER_GENERATE_COT", "false").strip().lower()
+    in ("1", "true", "yes", "on", "si", "sì")
+)
+RAG_FRONTIER_PROMPT_PROFILE = (
+    (os.getenv("RAG_FRONTIER_PROMPT_PROFILE") or "").strip().lower() or None
+)
 
 RAG_FRONTIER_LMS: list[dict[str, Any]] = [
     {

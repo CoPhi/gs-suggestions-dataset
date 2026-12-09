@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse, RedirectResponse
-from typing import Annotated, List, Optional
+from typing import Annotated, List, Literal, Optional
 
 from backend.api.models import (
     BatchPredictionsResponse,
@@ -114,6 +114,27 @@ async def get_predictions(
             description="Uno o più codici di genere letterario TLG (es. 'phil.', 'epic.', 'rhet.') da canon.xml per condizionare il prompt DSPy",
         ),
     ] = None,
+    prompt_profile: Annotated[
+        Optional[Literal["default", "editorial", "infilling_only"]],
+        Query(
+            title="Profilo prompt CoT",
+            description="Profilo opzionale per la generazione CoT ('default', 'editorial', 'infilling_only')",
+        ),
+    ] = None,
+    generate_cot: Annotated[
+        Optional[bool],
+        Query(
+            title="Genera CoT in output",
+            description="Abilita/disabilita la stampa della CoT in output (False seleziona 'infilling_only')",
+        ),
+    ] = None,
+    reasoning_effort: Annotated[
+        Optional[Literal["none", "minimal", "low", "medium", "high"]],
+        Query(
+            title="Reasoning effort cloud",
+            description="Livello opzionale di reasoning interno per modelli cloud di frontiera (default 'medium')",
+        ),
+    ] = None,
     service: SuggestionsService = Depends(get_service),
 ):
     # Mantiene la chiamata compatibile con eventuali mock/spy nei test che non espongono
@@ -129,6 +150,12 @@ async def get_predictions(
         extra_kwargs["session_id"] = session_id.strip()
     if text_categories is not None:
         extra_kwargs["text_categories"] = text_categories
+    if prompt_profile is not None:
+        extra_kwargs["prompt_profile"] = prompt_profile
+    if generate_cot is not None:
+        extra_kwargs["generate_cot"] = generate_cot
+    if reasoning_effort is not None:
+        extra_kwargs["reasoning_effort"] = reasoning_effort
 
     predictions = await service.get_predictions(
         model_id=model_id,
@@ -212,6 +239,27 @@ async def get_batch_predictions(
             description="Uno o più codici di genere letterario TLG (es. 'phil.', 'epic.', 'rhet.') da canon.xml per condizionare il prompt DSPy",
         ),
     ] = None,
+    prompt_profile: Annotated[
+        Optional[Literal["default", "editorial", "infilling_only"]],
+        Query(
+            title="Profilo prompt CoT",
+            description="Profilo opzionale per la generazione CoT ('default', 'editorial', 'infilling_only')",
+        ),
+    ] = None,
+    generate_cot: Annotated[
+        Optional[bool],
+        Query(
+            title="Genera CoT in output",
+            description="Abilita/disabilita la stampa della CoT in output (False seleziona 'infilling_only')",
+        ),
+    ] = None,
+    reasoning_effort: Annotated[
+        Optional[Literal["none", "minimal", "low", "medium", "high"]],
+        Query(
+            title="Reasoning effort cloud",
+            description="Livello opzionale di reasoning interno per modelli cloud di frontiera (default 'medium')",
+        ),
+    ] = None,
     service: SuggestionsService = Depends(get_service),
 ):
     batch_kwargs: dict = {}
@@ -219,6 +267,12 @@ async def get_batch_predictions(
         batch_kwargs["session_id"] = session_id.strip()
     if text_categories is not None:
         batch_kwargs["text_categories"] = text_categories
+    if prompt_profile is not None:
+        batch_kwargs["prompt_profile"] = prompt_profile
+    if generate_cot is not None:
+        batch_kwargs["generate_cot"] = generate_cot
+    if reasoning_effort is not None:
+        batch_kwargs["reasoning_effort"] = reasoning_effort
 
     results = await service.get_batch_predictions(
         model_ids=model_ids,

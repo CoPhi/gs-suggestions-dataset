@@ -44,6 +44,18 @@ class RAGModel(BaseModel):
         default=None,
         description="Percorso opzionale al programma DSPy compilato (.json)",
     )
+    PROMPT_PROFILE: Literal["default", "editorial", "infilling_only"] | None = Field(
+        default=None,
+        description="Profilo prompt opzionale per la generazione CoT ('default', 'editorial', 'infilling_only'); None usa il default del tier di modello",
+    )
+    GENERATE_COT: bool | None = Field(
+        default=None,
+        description="Override opzionale della stampa CoT in output (False seleziona 'infilling_only'); None usa il default del tier di modello",
+    )
+    REASONING_EFFORT: Literal["none", "minimal", "low", "medium", "high"] | None = Field(
+        default=None,
+        description="Livello opzionale di reasoning/thinking interno per modelli cloud di frontiera (default 'medium')",
+    )
     TYPE: Literal["RAG"]
 
 
