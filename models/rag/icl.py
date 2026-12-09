@@ -53,9 +53,23 @@ from models.rag.retriever import (
     build_centered_dense_query,
     normalize_for_retrieval,
 )
-from models.rag.signatures import GreekCandidate, GreekInfillingSignature, format_gap_constraints
+from models.rag.signatures import (
+    GreekCandidate,
+    GreekEditorialInfillingSignature,
+    GreekInfillingOnlySignature,
+    GreekInfillingSignature,
+    PromptProfile,
+    format_gap_constraints,
+    resolve_prompt_profile,
+)
 
 _ALLOWED_DEMO_FIELDS: frozenset[str] = frozenset(GreekInfillingSignature.fields.keys())
+_ALLOWED_EDITORIAL_DEMO_FIELDS: frozenset[str] = frozenset(
+    GreekEditorialInfillingSignature.fields.keys()
+)
+_ALLOWED_INFILLING_ONLY_DEMO_FIELDS: frozenset[str] = frozenset(
+    GreekInfillingOnlySignature.fields.keys()
+)
 
 IclEncoderMode = Literal["auto", "dense_centered", "dense_raw", "char_3gram"]
 ICL_ENCODER_MODES: tuple[str, ...] = ("auto", "dense_centered", "dense_raw", "char_3gram")
@@ -880,3 +894,86 @@ def load_manual_demos_from_json(
     if isinstance(parsed, Mapping) and "demos" in parsed:
         parsed = parsed["demos"]
     return normalize_manual_demos(parsed, max_demos=max_demos)
+
+
+def adapt_demos_for_prompt_profile(
+    demos: Sequence[Mapping[str, Any]],
+    prompt_profile: PromptProfile = "default",
+) -> list[dict[str, Any]]:
+    """
+    Adatta una lista di `demos` canonici allo schema di campi del `prompt_profile` richiesto
+    (`default`, `editorial`, `infilling_only`) senza mutare i dizionari originali.
+    """
+    profile = resolve_prompt_profile(prompt_profile)
+    if not demos:
+        return []
+
+    adapted: list[dict[str, Any]] = []
+    for raw_demo in demos:
+        src = dict(raw_demo)
+        raw_cands = list(src.get("candidates") or [])
+
+        if profile == "default":
+            entry = {k: v for k, v in src.items() if k in _ALLOWED_DEMO_FIELDS}
+            if "candidates" in entry:
+                entry["candidates"] = [
+                    c.model_dump() if hasattr(c, "model_dump") else (dict(c) if isinstance(c, Mapping) else c)
+                    for c in raw_cands
+                ]
+            adapted.append(entry)
+            continue
+
+        if profile == "editorial":
+            # Mappa `philological_reasoning` -> `editorial_note` e `rationale` -> `justification`
+            # per allinearsi alla Signature editoriale priva di trigger CoT.
+            note = src.get("editorial_note")
+            if note is None:
+                note = src.get("philological_reasoning", "")
+            editorial_cands: list[dict[str, Any]] = []
+            for cand in raw_cands:
+                if hasattr(cand, "model_dump"):
+                    c_dict = cand.model_dump()
+                elif isinstance(cand, Mapping):
+                    c_dict = dict(cand)
+                else:
+                    c_dict = {"supplement": str(cand)}
+                editorial_cands.append(
+                    {
+                        "supplement": str(c_dict.get("supplement") or ""),
+                        "confidence": float(c_dict.get("confidence", 0.5)),
+                        "justification": str(
+                            c_dict.get("justification") or c_dict.get("rationale") or ""
+                        ),
+                        "attestations": list(c_dict.get("attestations") or []),
+                    }
+                )
+            entry = {
+                **{k: v for k, v in src.items() if k in _ALLOWED_EDITORIAL_DEMO_FIELDS},
+                "editorial_note": str(note or ""),
+                "candidates": editorial_cands,
+            }
+            adapted.append(entry)
+            continue
+
+        # profile == "infilling_only": rimuove nota critica/CoT e riduce i candidati a supplement+confidence
+        compact_cands: list[dict[str, Any]] = []
+        for cand in raw_cands:
+            if hasattr(cand, "model_dump"):
+                c_dict = cand.model_dump()
+            elif isinstance(cand, Mapping):
+                c_dict = dict(cand)
+            else:
+                c_dict = {"supplement": str(cand)}
+            compact_cands.append(
+                {
+                    "supplement": str(c_dict.get("supplement") or ""),
+                    "confidence": float(c_dict.get("confidence", 0.5)),
+                }
+            )
+        entry = {
+            **{k: v for k, v in src.items() if k in _ALLOWED_INFILLING_ONLY_DEMO_FIELDS},
+            "candidates": compact_cands,
+        }
+        adapted.append(entry)
+
+    return adapted

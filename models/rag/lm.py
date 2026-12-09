@@ -40,6 +40,44 @@ from models.rag.llm_logging import install_llm_call_logging
 load_dotenv()
 
 
+class LMRefusalError(RuntimeError):
+    """Sollevata quando il provider restituisce `stop_reason='refusal'` / `finish_reason='content_filter'`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: str | None = None,
+        explanation: str | None = None,
+        request_id: str | None = None,
+        usage: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.explanation = explanation
+        self.request_id = request_id
+        self.usage = dict(usage or {})
+
+
+class LMTruncatedOutputError(RuntimeError):
+    """Sollevata quando il provider tronca l'output per raggiungimento di `max_tokens` (`finish_reason='length'`)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        max_tokens: int | None = None,
+        output_tokens: int | None = None,
+        request_id: str | None = None,
+        usage: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.max_tokens = max_tokens
+        self.output_tokens = output_tokens
+        self.request_id = request_id
+        self.usage = dict(usage or {})
+
+
 class TransformersLocalEngine:
     """
     Engine canonico DSPy 3.4 (`dspy.lm15`) per l'esecuzione locale di modelli
@@ -397,9 +435,12 @@ def resolve_cloud_lm_kwargs(
             extra_kwargs["reasoning_effort"] = eff_reasoning
         return eff_temp, eff_max_tokens, extra_kwargs, eff_reasoning
 
-    # Per modelli non-reasoning OpenAI e per Anthropic/Gemini/OpenRouter alziamo il budget di output:
-    # con reasoning_effort attivo Anthropic include i thinking token dentro max_tokens, quindi serviamo 16384 come OpenAI
-    default_cloud_max = 16384 if eff_reasoning in ("low", "medium", "high") else 4096
+    # Su Anthropic manteniamo sempre almeno 16384 di budget (coerente con il ceiling di lm15)
+    # anche con `reasoning_effort` assente o `'none'`, evitando troncamenti su 20 candidati + note.
+    if provider == "anthropic":
+        default_cloud_max = 16384
+    else:
+        default_cloud_max = 16384 if eff_reasoning in ("low", "medium", "high") else 4096
     if max_tokens is not None:
         eff_max_tokens = int(max_tokens)
     elif env_max_tokens is not None:

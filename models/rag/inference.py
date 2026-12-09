@@ -21,7 +21,9 @@ from pathlib import Path
 from typing import Any, Iterator, Literal, Sequence
 
 import dspy
+from dspy.adapters.chat_adapter import adapter_fallback_scope
 from dspy.utils.callback import BaseCallback
+from dspy.utils.exceptions import AdapterParseError
 from dspy.utils.usage_tracker import UsageTracker
 import torch
 
@@ -61,10 +63,15 @@ from models.rag.icl import (
     normalize_manual_demos,
 )
 from models.rag.llm_logging import (
+    DSPyLM15WireLogger,
+    _extract_lm15_response_meta,
+    is_wire_logging_enabled,
     log_llm_fallback_event,
     log_llm_skipped_event,
 )
 from models.rag.lm import (
+    LMRefusalError,
+    LMTruncatedOutputError,
     build_dspy_lm,
     get_fallback_dspy_lms,
     is_hf_api_unavailable,
@@ -84,7 +91,13 @@ from models.rag.retriever import (
     get_or_build_default_retriever,
     resolve_candidate_attestations,
 )
-from models.rag.signatures import GreekCandidate, format_gap_constraints
+from models.rag.signatures import (
+    PROMPT_PROFILES,
+    GreekCandidate,
+    PromptProfile,
+    format_gap_constraints,
+    resolve_prompt_profile,
+)
 
 _COMPILED_MODULE_CACHE: dict[str, GreekRAGInfiller] = {}
 _COMPILED_PROGRAM_STATE_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
@@ -209,11 +222,13 @@ def _load_or_create_infiller(
     top_k_passages: int = RAG_TOP_K_PASSAGES,
     compiled_program_path: str | Path | None = None,
     enable_refinement: bool = True,
+    prompt_profile: PromptProfile = "default",
 ) -> GreekRAGInfiller:
     infiller = GreekRAGInfiller(
         retriever=retriever,
         top_k_passages=top_k_passages,
         enable_refinement=enable_refinement,
+        prompt_profile=prompt_profile,
     )
     if compiled_program_path:
         ckpt_path = Path(compiled_program_path)
@@ -319,38 +334,75 @@ class _InvocationUsageCollector(BaseCallback):
         self.lm_calls: int = 0
         self.cache_hits: int = 0
         self._active_tracker: _CaseUsageTracker | None = None
+        self.last_stop_reason: str | None = None
+        self.last_finish_reason: str | None = None
+        self.last_stop_details: dict[str, Any] | None = None
+        self.last_provider_request_id: str | None = None
+        self.last_refusal: dict[str, Any] | None = None
+        self.last_truncation: dict[str, Any] | None = None
 
     def on_lm_start(self, call_id: str, instance: Any, inputs: dict[str, Any]) -> None:
         history = getattr(instance, "history", None)
         start_hist_len = len(history) if isinstance(history, list) else 0
+        start_hist_uuid = (
+            history[-1].get("uuid")
+            if isinstance(history, list) and history and isinstance(history[-1], dict)
+            else None
+        )
         tracker = self._active_tracker
         start_live_calls = tracker.live_calls if tracker is not None else None
         model_name = getattr(instance, "model", None) or getattr(instance, "model_id", None) or "unknown"
+        req_messages = inputs.get("messages") if isinstance(inputs, dict) else None
         with self._lock:
             self._pending[call_id] = {
                 "instance": instance,
                 "model": str(model_name),
                 "start_hist_len": start_hist_len,
+                "start_hist_uuid": start_hist_uuid,
                 "start_live_calls": start_live_calls,
+                "messages": req_messages,
             }
 
     @staticmethod
     def _match_history_entry(
         instance: Any,
+        start_hist_uuid: str | None,
         start_hist_len: int,
         outputs: Any,
+        requested_messages: Any = None,
     ) -> dict[str, Any] | None:
         history = getattr(instance, "history", None)
-        if not isinstance(history, list) or len(history) <= start_hist_len:
+        if not isinstance(history, list) or not history:
             return None
-        recent = history[start_hist_len:]
+
+        recent: list[dict[str, Any]] = []
+        if start_hist_uuid is not None:
+            for entry in reversed(history):
+                if isinstance(entry, dict) and entry.get("uuid") == start_hist_uuid:
+                    break
+                if isinstance(entry, dict):
+                    recent.append(entry)
+            recent.reverse()
+        elif len(history) > start_hist_len:
+            recent = [e for e in history[start_hist_len:] if isinstance(e, dict)]
+
+        if not recent:
+            return None
+
         if outputs is not None:
             out_list = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
+            if requested_messages is not None:
+                for entry in reversed(recent):
+                    if entry.get("outputs") == out_list and entry.get("messages") == requested_messages:
+                        return entry
             for entry in reversed(recent):
-                if isinstance(entry, dict) and entry.get("outputs") == out_list:
+                if entry.get("outputs") == out_list:
                     return entry
-        last = recent[-1]
-        return last if isinstance(last, dict) else None
+
+        # Con più worker concorrenti sulla stessa istanza LM evitiamo di leggere l'entry di un altro thread
+        if len(recent) == 1:
+            return recent[0]
+        return None
 
     def on_lm_end(
         self,
@@ -360,6 +412,8 @@ class _InvocationUsageCollector(BaseCallback):
     ) -> None:
         with self._lock:
             pending = self._pending.pop(call_id, None)
+            self.last_refusal = None
+            self.last_truncation = None
         if pending is None:
             return
 
@@ -374,8 +428,10 @@ class _InvocationUsageCollector(BaseCallback):
         hist_entry = (
             self._match_history_entry(
                 pending["instance"],
+                pending["start_hist_uuid"],
                 pending["start_hist_len"],
                 outputs,
+                requested_messages=pending.get("messages"),
             )
             if exception is None
             else None
@@ -386,6 +442,39 @@ class _InvocationUsageCollector(BaseCallback):
         in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
         out_tok = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
         tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+
+        # Estrae metadati provider (stop_reason, stop_details, finish_reason) per distinguere
+        # refusal ToS o troncamenti max_tokens da normali errori di formattazione ChatAdapter.
+        finish_reason: str | None = None
+        stop_reason: str | None = None
+        stop_details: dict[str, Any] | None = None
+        provider_req_id: str | None = None
+        if hist_entry is not None:
+            raw_resp = hist_entry.get("response")
+            lm15_meta = _extract_lm15_response_meta(raw_resp)
+            if lm15_meta is not None:
+                finish_reason = lm15_meta.get("finish_reason")
+                stop_reason = lm15_meta.get("stop_reason")
+                raw_sd = lm15_meta.get("stop_details")
+                stop_details = raw_sd if isinstance(raw_sd, dict) else None
+                provider_req_id = lm15_meta.get("provider_request_id")
+                if not usage and isinstance(lm15_meta.get("usage"), dict):
+                    u_m = lm15_meta["usage"]
+                    in_tok = int(u_m.get("input_tokens") or in_tok or 0)
+                    out_tok = int(u_m.get("output_tokens") or out_tok or 0)
+                    tot_tok = int(u_m.get("total_tokens") or (in_tok + out_tok))
+            elif raw_resp is not None:
+                choices = getattr(raw_resp, "choices", None)
+                if choices is None and isinstance(raw_resp, dict):
+                    choices = raw_resp.get("choices")
+                if choices:
+                    c0 = choices[0]
+                    finish_reason = (
+                        getattr(c0, "finish_reason", None)
+                        if not isinstance(c0, dict)
+                        else c0.get("finish_reason")
+                    )
+                provider_req_id = getattr(raw_resp, "id", None) if not isinstance(raw_resp, dict) else raw_resp.get("id")
 
         # I cache hit DSPy non generano spesa API effettiva: azzeriamo il costo fatturato
         call_cost = 0.0
@@ -417,6 +506,30 @@ class _InvocationUsageCollector(BaseCallback):
                 self.output_tokens += out_tok
                 self.total_tokens += tot_tok
                 self.cost_usd += call_cost
+            self.last_finish_reason = finish_reason
+            self.last_stop_reason = stop_reason
+            self.last_stop_details = stop_details
+            self.last_provider_request_id = provider_req_id
+            if finish_reason == "content_filter" or stop_reason == "refusal":
+                sd = stop_details or {}
+                self.last_refusal = {
+                    "category": sd.get("category"),
+                    "explanation": sd.get("explanation"),
+                    "stop_reason": stop_reason or "refusal",
+                    "request_id": provider_req_id,
+                    "usage": dict(usage),
+                }
+            elif finish_reason == "length" or stop_reason in ("max_tokens", "model_context_window_exceeded"):
+                hist_kwargs = (hist_entry or {}).get("kwargs") or {}
+                inst_kwargs = getattr(pending["instance"], "kwargs", None) or {}
+                max_tok = hist_kwargs.get("max_tokens") or inst_kwargs.get("max_tokens")
+                self.last_truncation = {
+                    "stop_reason": stop_reason or "max_tokens",
+                    "max_tokens": int(max_tok) if max_tok is not None else None,
+                    "output_tokens": out_tok,
+                    "request_id": provider_req_id,
+                    "usage": dict(usage),
+                }
 
     def summary(self) -> dict[str, Any]:
         with self._lock:
@@ -430,6 +543,72 @@ class _InvocationUsageCollector(BaseCallback):
             }
 
 
+class SafeGreekChatAdapter(dspy.ChatAdapter):
+    """
+    Sottoclasse di `dspy.ChatAdapter` che intercetta `AdapterParseError` prima del fallback
+    automatico verso `JSONAdapter`: se la risposta è fallita per `stop_reason='refusal'` o
+    `stop_reason='max_tokens'`, solleva subito `LMRefusalError` / `LMTruncatedOutputError`
+    evitando di raddoppiare le chiamate rifiutate o troncate.
+    """
+
+    def __init__(self, usage_collector: _InvocationUsageCollector, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._usage_collector = usage_collector
+
+    def _raise_if_blocked_or_truncated(self) -> None:
+        refusal = self._usage_collector.last_refusal
+        if refusal is not None:
+            cat = refusal.get("category") or "refusal"
+            expl = refusal.get("explanation") or ""
+            req_id = refusal.get("request_id")
+            raise LMRefusalError(
+                f"Provider refusal ({cat})"
+                + (f" [request_id={req_id}]" if req_id else "")
+                + (f": {expl}" if expl else ""),
+                category=refusal.get("category"),
+                explanation=expl or None,
+                request_id=req_id,
+                usage=self._usage_collector.summary(),
+            )
+        trunc = self._usage_collector.last_truncation
+        if trunc is not None:
+            req_id = trunc.get("request_id")
+            out_tok = trunc.get("output_tokens")
+            max_tok = trunc.get("max_tokens")
+            raise LMTruncatedOutputError(
+                f"Output troncato per max_tokens (stop_reason={trunc.get('stop_reason')}, "
+                f"output_tokens={out_tok}, max_tokens={max_tok})"
+                + (f" [request_id={req_id}]" if req_id else ""),
+                max_tokens=max_tok,
+                output_tokens=out_tok,
+                request_id=req_id,
+                usage=self._usage_collector.summary(),
+            )
+
+    def __call__(
+        self,
+        lm: dspy.BaseLM,
+        lm_kwargs: dict[str, Any],
+        signature: type[dspy.Signature],
+        demos: list[dict[str, Any]],
+        inputs: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        with adapter_fallback_scope() as progress:
+            try:
+                parsed = super(dspy.ChatAdapter, self).__call__(lm, lm_kwargs, signature, demos, inputs)
+            except AdapterParseError:
+                self._raise_if_blocked_or_truncated()
+                from dspy.adapters.json_adapter import JSONAdapter
+
+                if progress.emitted or isinstance(self, JSONAdapter) or not self.use_json_adapter_fallback:
+                    raise
+                return self._make_json_adapter_fallback()(lm, lm_kwargs, signature, demos, inputs)
+        # Blocca anche eventuali refusal parziali che abbiano superato il parsing dei campi
+        if self._usage_collector.last_refusal is not None:
+            self._raise_if_blocked_or_truncated()
+        return parsed
+
+
 @contextlib.contextmanager
 def _lm_invocation_context(
     lm: dspy.BaseLM,
@@ -437,28 +616,42 @@ def _lm_invocation_context(
     trace_recorder: ConversationTraceRecorder | None = None,
     attempt: str = "primary",
 ) -> Iterator[None]:
-    """Attiva `dspy.context` combinando in modo sicuro il tracking token/costi e l'eventuale logger conversazionale."""
+    """Attiva `dspy.context` combinando tracking token/costi, wire-logging `lm15`, adapter sicuro e trace conversazionale."""
     if trace_recorder is not None:
         with trace_recorder.make_dspy_context(lm, attempt=attempt):
             existing_callbacks = list(dspy.settings.get("callbacks", []) or [])
             parent_tracker = getattr(dspy.settings, "usage_tracker", None)
             tracker = _CaseUsageTracker(parent_tracker=parent_tracker)
             usage_collector._active_tracker = tracker
-            with dspy.context(
-                callbacks=[*existing_callbacks, usage_collector],
-                usage_tracker=tracker,
-            ):
+            extra_cbs: list[Any] = [usage_collector]
+            if is_wire_logging_enabled() and not any(isinstance(cb, DSPyLM15WireLogger) for cb in existing_callbacks):
+                extra_cbs.append(DSPyLM15WireLogger(usage_tracker=tracker))
+            ctx_kwargs: dict[str, Any] = {
+                "callbacks": [*existing_callbacks, *extra_cbs],
+                "usage_tracker": tracker,
+            }
+            cur_adapter = dspy.settings.get("adapter")
+            if cur_adapter is None or type(cur_adapter) is dspy.ChatAdapter:
+                ctx_kwargs["adapter"] = SafeGreekChatAdapter(usage_collector=usage_collector)
+            with dspy.context(**ctx_kwargs):
                 yield
     else:
         existing_callbacks = list(dspy.settings.get("callbacks", []) or [])
         parent_tracker = getattr(dspy.settings, "usage_tracker", None)
         tracker = _CaseUsageTracker(parent_tracker=parent_tracker)
         usage_collector._active_tracker = tracker
-        with dspy.context(
-            lm=lm,
-            callbacks=[*existing_callbacks, usage_collector],
-            usage_tracker=tracker,
-        ):
+        extra_cbs = [usage_collector]
+        if is_wire_logging_enabled() and not any(isinstance(cb, DSPyLM15WireLogger) for cb in existing_callbacks):
+            extra_cbs.append(DSPyLM15WireLogger(usage_tracker=tracker))
+        ctx_kwargs = {
+            "lm": lm,
+            "callbacks": [*existing_callbacks, *extra_cbs],
+            "usage_tracker": tracker,
+        }
+        cur_adapter = dspy.settings.get("adapter")
+        if cur_adapter is None or type(cur_adapter) is dspy.ChatAdapter:
+            ctx_kwargs["adapter"] = SafeGreekChatAdapter(usage_collector=usage_collector)
+        with dspy.context(**ctx_kwargs):
             yield
 
 
@@ -1132,6 +1325,8 @@ def fill_mask_rag(
     max_tokens: int | None = None,
     demos: list[dict[str, Any]] | None = None,
     enable_lexicon_calibration: bool | None = None,
+    prompt_profile: PromptProfile = "default",
+    generate_cot: bool | None = None,
 ) -> list[tuple[str, float]] | tuple[list[tuple[str, float]], dict[str, Any]]:
     """
     Esegue il text-infilling su un testo greco contenente una lacuna `[...]` o `[---]`
@@ -1166,6 +1361,7 @@ def fill_mask_rag(
         Lista di tuple `(supplemento, score)` (oppure tupla `(lista_candidati, dettagli)` se `return_details=True`).
     """
     t0 = time.perf_counter()
+    resolved_prompt_profile = resolve_prompt_profile(prompt_profile, generate_cot)
     meta = extract_lacuna_metadata(text, n_chars=n_chars, char_tolerance=char_tolerance)
     min_chars = meta["min_chars"]
     max_chars = meta["max_chars"]
@@ -1284,6 +1480,7 @@ def fill_mask_rag(
                     "text_categories": normalized_categories,
                     "text_category": text_category_prompt,
                     "demos_count": len(effective_demos or []),
+                    "prompt_profile": resolved_prompt_profile,
                 },
             )
 
@@ -1292,6 +1489,7 @@ def fill_mask_rag(
             top_k_passages=top_k_passages,
             compiled_program_path=compiled_program_path,
             enable_refinement=enable_refinement,
+            prompt_profile=resolved_prompt_profile,
         )
 
         infill_kwargs = {
@@ -1343,6 +1541,11 @@ def fill_mask_rag(
                 mark_hf_api_unavailable()
 
             if not should_fallback:
+                # Allega i consumi reali bruciati prima dell'errore per la contabilità budget di evaluation.py
+                try:
+                    setattr(primary_exc, "_gs_usage_summary", usage_collector.summary())
+                except Exception:
+                    pass
                 if trace_recorder is not None:
                     trace_recorder.finalize_and_write(
                         effective_backend=effective_backend,
@@ -1756,6 +1959,9 @@ def fill_mask_rag(
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "usage": usage_collector.summary(),
             "demos_count": len(effective_demos or []),
+            "prompt_profile": resolved_prompt_profile,
+            "stop_reason": usage_collector.last_stop_reason,
+            "finish_reason": usage_collector.last_finish_reason,
             "lexicon_calibrated": should_calibrate_lexicon,
             "uncalibrated_candidates": [
                 [norm_key, round(float(base_score), 6), bool(is_valid_len)]
@@ -1850,6 +2056,18 @@ def main() -> None:
         default=None,
         help="Percorso a file JSON o stringa JSON inline con esempi few-shot manuali (demos) da iniettare a inference time",
     )
+    parser.add_argument(
+        "--prompt-profile",
+        type=str,
+        default="default",
+        choices=list(PROMPT_PROFILES),
+        help="Profilo prompt per la generazione: 'default' (CoT), 'editorial' (nota critica senza trigger CoT), 'infilling_only' (solo candidati)",
+    )
+    parser.add_argument(
+        "--no-cot",
+        action="store_true",
+        help="Disattiva la generazione della CoT/nota critica (seleziona 'infilling_only')",
+    )
     args = parser.parse_args()
 
     manual_demos = load_manual_demos_from_json(args.demos_json) if args.demos_json else None
@@ -1867,6 +2085,8 @@ def main() -> None:
         reasoning_effort=args.reasoning_effort,
         max_tokens=args.max_tokens,
         demos=manual_demos,
+        prompt_profile=args.prompt_profile,
+        generate_cot=False if args.no_cot else None,
     )
 
     if manual_demos:

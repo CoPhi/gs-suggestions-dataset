@@ -38,9 +38,14 @@ from models.rag.retriever import (
 from models.rag.signatures import (
     ConstraintRefinementSignature,
     CorpusAttestation,
+    EditorialGreekCandidate,
     GreekCandidate,
     GreekInfillingSignature,
+    InfillingOnlyCandidate,
+    PromptProfile,
     format_gap_constraints,
+    get_infilling_signature,
+    resolve_prompt_profile,
 )
 
 logger = logging.getLogger(__name__)
@@ -230,6 +235,22 @@ def coerce_dspy_candidates(raw_candidates: typing.Any) -> list[GreekCandidate]:
             default_conf = max(0.05, 1.0 - idx * 0.04)
             if isinstance(item, GreekCandidate):
                 coerced.append(item)
+            elif isinstance(item, EditorialGreekCandidate):
+                coerced.append(
+                    GreekCandidate(
+                        supplement=item.supplement,
+                        confidence=item.confidence,
+                        rationale=item.justification,
+                        attestations=list(item.attestations or []),
+                    )
+                )
+            elif isinstance(item, InfillingOnlyCandidate):
+                coerced.append(
+                    GreekCandidate(
+                        supplement=item.supplement,
+                        confidence=item.confidence,
+                    )
+                )
             elif isinstance(item, dict):
                 supp = str(
                     item.get("supplement")
@@ -242,16 +263,24 @@ def coerce_dspy_candidates(raw_candidates: typing.Any) -> list[GreekCandidate]:
                 conf = min(1.0, max(0.0, conf))
                 rationale = str(
                     item.get("rationale")
+                    or item.get("justification")
                     or item.get("explanation")
                     or item.get("reasoning")
                     or ""
                 ).strip()
+                raw_atts = item.get("attestations") or []
+                atts = [
+                    a if isinstance(a, CorpusAttestation) else CorpusAttestation(**a)
+                    for a in raw_atts
+                    if isinstance(a, (CorpusAttestation, dict))
+                ]
                 if supp:
                     coerced.append(
                         GreekCandidate(
                             supplement=supp,
                             confidence=conf,
                             rationale=rationale,
+                            attestations=atts,
                         )
                     )
             elif isinstance(item, str):
@@ -590,17 +619,18 @@ class GreekRAGInfiller(dspy.Module):
         top_k_passages: int = 5,
         enable_refinement: bool = True,
         default_exclude_query_overlap: bool = False,
+        prompt_profile: PromptProfile = "default",
     ) -> None:
         super().__init__()
         self.retriever = retriever
         self.top_k_passages = top_k_passages
         self.enable_refinement = enable_refinement
         self.default_exclude_query_overlap = default_exclude_query_overlap
+        self.prompt_profile: PromptProfile = resolve_prompt_profile(prompt_profile)
 
-        # Predittori dichiarativi gestiti dal modulo DSPy:
-        # GreekInfillingSignature include già `philological_reasoning` come primo OutputField
-        # (Chain-of-Thought esplicito seguito da `candidates`).
-        self.generate_infill = dspy.Predict(GreekInfillingSignature)
+        # Seleziona la Signature coerente con il profilo prompt richiesto (`default`, `editorial`,
+        # `infilling_only`), mantenendo invariato `ConstraintRefinementSignature` (solo candidati).
+        self.generate_infill = dspy.Predict(get_infilling_signature(self.prompt_profile))
         self.refine_infill = dspy.Predict(ConstraintRefinementSignature)
 
     def forward(
@@ -699,11 +729,21 @@ class GreekRAGInfiller(dspy.Module):
             "num_candidates": num_candidates,
         }
         if demos is not None:
-            predict_kwargs["demos"] = demos
+            if self.prompt_profile != "default":
+                # Import lazy per evitare dipendenza circolare con `models.rag.icl`
+                from models.rag.icl import adapt_demos_for_prompt_profile
+
+                predict_kwargs["demos"] = adapt_demos_for_prompt_profile(demos, self.prompt_profile)
+            else:
+                predict_kwargs["demos"] = demos
         gen_pred = self.generate_infill(**predict_kwargs)
 
         raw_candidates = coerce_dspy_candidates(getattr(gen_pred, "candidates", []))
-        reasoning = getattr(gen_pred, "philological_reasoning", "") or ""
+        reasoning = (
+            getattr(gen_pred, "philological_reasoning", None)
+            or getattr(gen_pred, "editorial_note", None)
+            or ""
+        )
 
         valid_candidates: list[GreekCandidate] = []
         invalid_candidates_desc: list[str] = [

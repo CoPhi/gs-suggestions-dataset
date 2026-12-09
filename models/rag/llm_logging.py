@@ -28,11 +28,19 @@ import logging
 import os
 import sys
 import threading
+import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
+
+try:
+    from dspy.utils.callback import BaseCallback as _DSPyBaseCallback
+except ImportError:  # pragma: no cover
+
+    class _DSPyBaseCallback:  # type: ignore[no-redef]
+        pass
 
 LOGGER_NAME = "gs.llm"
 DEFAULT_LOG_FILE = Path("logs/llm_calls.log")
@@ -52,6 +60,8 @@ _INTERESTING_HEADER_PREFIXES = (
     "x-hf",
     "x-provider",
     "x-model",
+    "request-id",
+    "anthropic-",
     "retry-after",
     "server-timing",
     "cf-ray",
@@ -238,6 +248,102 @@ def _extract_raw_response_text(response_obj: Any) -> tuple[str | None, str | Non
         str(content) if content is not None else None,
         str(reasoning) if reasoning is not None else None,
     )
+
+
+def _is_litellm_response(response_obj: Any) -> bool:
+    """Restituisce True se `response_obj` è una risposta OpenAI/LiteLLM dotata di `choices`."""
+    if response_obj is None:
+        return False
+    if isinstance(response_obj, (tuple, list)):
+        return bool(response_obj) and _is_litellm_response(response_obj[0])
+    if isinstance(response_obj, dict):
+        return "choices" in response_obj and response_obj.get("choices") is not None
+    return getattr(response_obj, "choices", None) is not None
+
+
+def _extract_lm15_response_meta(response_obj: Any) -> dict[str, Any] | None:
+    """
+    Estrae metadati normalizzati (`provider_request_id`, `finish_reason`, `stop_reason`,
+    `stop_details`, `usage`, `raw_response_text`, `reasoning_content`) da una risposta
+    nativa DSPy 3.4 `lm15.Response` (usata da `anthropic/`, `openai/`, `gemini/`).
+    Restituisce None se `response_obj` è una risposta LiteLLM (`choices`) o non riconosciuta.
+    """
+    if response_obj is None:
+        return None
+    is_tuple_replay = False
+    resp = response_obj
+    if isinstance(response_obj, (tuple, list)):
+        if not response_obj:
+            return None
+        resp = response_obj[0]
+        is_tuple_replay = True
+
+    if _is_litellm_response(resp):
+        return None
+
+    def _get(obj: Any, key: str, default: Any = None) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    message = _get(resp, "message")
+    provider_data = _get(resp, "provider_data")
+    finish_reason = _get(resp, "finish_reason")
+    if message is None and finish_reason is None and provider_data is None:
+        return None
+
+    pd_dict = provider_data if isinstance(provider_data, dict) else {}
+    provider_req_id = _get(resp, "id") or pd_dict.get("id")
+    resp_model = _get(resp, "model") or pd_dict.get("model")
+    stop_reason = pd_dict.get("stop_reason")
+    stop_details = pd_dict.get("stop_details")
+
+    usage_obj = _get(resp, "usage")
+    usage_dict: dict[str, Any] = {}
+    if usage_obj is not None:
+        for u_key in (
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "reasoning_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+        ):
+            u_val = _get(usage_obj, u_key)
+            if u_val is not None:
+                usage_dict[u_key] = int(u_val)
+        if (
+            "total_tokens" not in usage_dict
+            and "input_tokens" in usage_dict
+            and "output_tokens" in usage_dict
+        ):
+            usage_dict["total_tokens"] = usage_dict["input_tokens"] + usage_dict["output_tokens"]
+
+    raw_texts: list[str] = []
+    reasoning_texts: list[str] = []
+    parts = _get(message, "parts") if message is not None else None
+    if parts:
+        for part in parts:
+            ptype = _get(part, "type")
+            ptext = _get(part, "text")
+            if ptype == "thinking" or type(part).__name__ == "ThinkingPart":
+                if ptext:
+                    reasoning_texts.append(str(ptext))
+            elif ptype == "text" or type(part).__name__ == "TextPart":
+                if ptext is not None:
+                    raw_texts.append(str(ptext))
+
+    return {
+        "provider_request_id": str(provider_req_id) if provider_req_id else None,
+        "response_model": str(resp_model) if resp_model else None,
+        "finish_reason": str(finish_reason) if finish_reason else None,
+        "stop_reason": str(stop_reason) if stop_reason else None,
+        "stop_details": _sanitize_wire_value(stop_details) if stop_details is not None else None,
+        "usage": usage_dict,
+        "raw_response_text": "".join(raw_texts) if raw_texts else None,
+        "reasoning_content": "".join(reasoning_texts) if reasoning_texts else None,
+        "is_tuple_replay": is_tuple_replay,
+    }
 
 
 def _get_or_create_wire_handler(explicit_path: Path | None = None) -> RotatingFileHandler | None:
@@ -793,6 +899,274 @@ class HuggingFaceCallLogger:
                         "error": str(error_message),
                     }
                 )
+        except Exception:
+            pass
+
+
+class DSPyLM15WireLogger(_DSPyBaseCallback):
+    """
+    Callback DSPy per registrare in `llm_wire_calls.jsonl` le chiamate ai modelli cloud
+    di frontiera (`anthropic/`, `openai/`, `gemini/`) eseguite tramite il motore nativo
+    `lm15` di DSPy 3.4, che bypassa gli hook di LiteLLM (`HuggingFaceCallLogger`).
+    """
+
+    def __init__(
+        self,
+        logger: logging.Logger | None = None,
+        *,
+        log_path: Path | None = None,
+        usage_tracker: Any = None,
+    ) -> None:
+        self.logger = logger or configure_llm_logging()
+        self.log_path = log_path
+        self.usage_tracker = usage_tracker
+        self._lock = threading.Lock()
+        self._pending: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def _match_history_entry(
+        instance: Any,
+        start_hist_uuid: str | None,
+        start_hist_len: int,
+        outputs: Any,
+    ) -> dict[str, Any] | None:
+        history = getattr(instance, "history", None)
+        if not isinstance(history, list) or not history:
+            return None
+
+        recent: list[dict[str, Any]] = []
+        if start_hist_uuid is not None:
+            for entry in reversed(history):
+                if isinstance(entry, dict) and entry.get("uuid") == start_hist_uuid:
+                    break
+                if isinstance(entry, dict):
+                    recent.append(entry)
+            recent.reverse()
+        elif len(history) > start_hist_len:
+            recent = [e for e in history[start_hist_len:] if isinstance(e, dict)]
+
+        if not recent:
+            return None
+        if outputs is not None:
+            out_list = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
+            for entry in reversed(recent):
+                if entry.get("outputs") == out_list:
+                    return entry
+        if len(recent) == 1:
+            return recent[0]
+        return None
+
+    def on_lm_start(self, call_id: str, instance: Any, inputs: dict[str, Any]) -> None:
+        try:
+            if not is_wire_logging_enabled():
+                return
+            history = getattr(instance, "history", None)
+            start_hist_len = len(history) if isinstance(history, list) else 0
+            start_hist_uuid = (
+                history[-1].get("uuid")
+                if isinstance(history, list) and history and isinstance(history[-1], dict)
+                else None
+            )
+            req_model = str(getattr(instance, "model", None) or getattr(instance, "model_id", None) or "")
+            raw_inputs = inputs if isinstance(inputs, dict) else {}
+            inst_kwargs = getattr(instance, "kwargs", None) or {}
+            merged_params: dict[str, Any] = {}
+            for src in (inst_kwargs, raw_inputs, raw_inputs.get("kwargs") or {}):
+                if isinstance(src, dict):
+                    for k in ("temperature", "max_tokens", "max_completion_tokens", "reasoning_effort", "top_p", "timeout", "stream"):
+                        if src.get(k) is not None:
+                            merged_params[k] = src[k]
+
+            api_base = None
+            if isinstance(inst_kwargs, dict):
+                api_base = inst_kwargs.get("api_base") or inst_kwargs.get("base_url")
+
+            messages = raw_inputs.get("messages")
+            if messages is None and raw_inputs.get("prompt") is not None:
+                messages = [{"role": "user", "content": raw_inputs.get("prompt")}]
+
+            with self._lock:
+                self._pending[call_id] = {
+                    "t0": time.perf_counter(),
+                    "instance": instance,
+                    "requested_model": req_model,
+                    "api_base": api_base,
+                    "engine_spec": getattr(instance, "_engine_spec", "auto"),
+                    "start_hist_len": start_hist_len,
+                    "start_hist_uuid": start_hist_uuid,
+                    "start_live_calls": getattr(self.usage_tracker, "live_calls", None)
+                    if self.usage_tracker is not None
+                    else None,
+                    "wire_messages": _sanitize_wire_value(messages) if messages is not None else None,
+                    "request_params": _sanitize_wire_value(merged_params),
+                }
+        except Exception:
+            pass
+
+    def on_lm_end(
+        self,
+        call_id: str,
+        outputs: dict[str, Any] | None,
+        exception: BaseException | None = None,
+    ) -> None:
+        try:
+            with self._lock:
+                pending = self._pending.pop(call_id, None)
+            if pending is None or not is_wire_logging_enabled():
+                return
+
+            elapsed_ms = round((time.perf_counter() - pending["t0"]) * 1000.0, 2)
+            req_model = pending["requested_model"]
+            api_base = pending.get("api_base")
+            hist_entry = (
+                self._match_history_entry(
+                    pending["instance"],
+                    pending["start_hist_uuid"],
+                    pending["start_hist_len"],
+                    outputs,
+                )
+                if exception is None
+                else None
+            )
+            raw_resp = hist_entry.get("response") if hist_entry else None
+            if _is_litellm_response(raw_resp):
+                # Già registrato da HuggingFaceCallLogger tramite gli hook LiteLLM
+                return
+
+            lm15_meta = _extract_lm15_response_meta(raw_resp) if raw_resp is not None else None
+            is_cloud_native = (
+                pending.get("engine_spec") != "litellm"
+                and not api_base
+                and req_model.startswith(("anthropic/", "openai/", "gemini/"))
+            )
+            if lm15_meta is None and not (exception is not None and is_cloud_native):
+                return
+
+            provider = _infer_provider(req_model)
+            endpoint = _endpoint(req_model, api_base)
+            wire_messages = pending.get("wire_messages")
+            if wire_messages is None and hist_entry and hist_entry.get("messages") is not None:
+                wire_messages = _sanitize_wire_value(hist_entry.get("messages"))
+            msg_list = wire_messages if isinstance(wire_messages, list) else []
+            prompt_chars = sum(
+                len(str(m.get("content", ""))) if isinstance(m, dict) else len(str(m))
+                for m in msg_list
+            )
+
+            if exception is not None:
+                status_code = getattr(exception, "status_code", None) or getattr(exception, "status", None)
+                err_msg = getattr(exception, "message", None) or str(exception)
+                if not self.logger.disabled:
+                    self.logger.warning(
+                        'LM15 request failure | model=%s | provider=%s | elapsed=%.3fs | error_type=%s | error="%s"',
+                        _truncate(req_model, 120),
+                        _truncate(provider, 80),
+                        elapsed_ms / 1000.0,
+                        type(exception).__name__,
+                        _truncate(err_msg, 300),
+                    )
+                _write_wire_jsonl_record(
+                    {
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "event": "failure",
+                        "request_id": str(call_id),
+                        "provider_request_id": getattr(exception, "request_id", None),
+                        "requested_model": req_model,
+                        "response_model": None,
+                        "provider": provider,
+                        "endpoint": endpoint,
+                        "status_code": status_code,
+                        "elapsed_ms": elapsed_ms,
+                        "finish_reason": None,
+                        "stop_reason": None,
+                        "stop_details": None,
+                        "usage": {},
+                        "cost_usd": None,
+                        "cache_hit": False,
+                        "request_params": pending.get("request_params") or {},
+                        "response_headers": _safe_headers(getattr(exception, "headers", None)),
+                        "wire_messages": wire_messages,
+                        "wire_message_count": len(msg_list),
+                        "wire_prompt_chars": prompt_chars,
+                        "raw_response_text": None,
+                        "reasoning_content": None,
+                        "error_type": type(exception).__name__,
+                        "error": str(err_msg),
+                    },
+                    log_path=self.log_path,
+                )
+                return
+
+            assert lm15_meta is not None
+            cache_hit = False
+            if self.usage_tracker is not None and pending.get("start_live_calls") is not None:
+                cache_hit = getattr(self.usage_tracker, "live_calls", None) == pending["start_live_calls"]
+            elif lm15_meta.get("is_tuple_replay"):
+                cache_hit = True
+
+            usage = dict(lm15_meta.get("usage") or {})
+            if not usage and hist_entry and isinstance(hist_entry.get("usage"), dict):
+                hu = hist_entry["usage"]
+                in_t = hu.get("prompt_tokens") or hu.get("input_tokens")
+                out_t = hu.get("completion_tokens") or hu.get("output_tokens")
+                tot_t = hu.get("total_tokens")
+                if in_t is not None:
+                    usage["input_tokens"] = int(in_t)
+                if out_t is not None:
+                    usage["output_tokens"] = int(out_t)
+                if tot_t is not None:
+                    usage["total_tokens"] = int(tot_t)
+
+            cost_usd = 0.0 if cache_hit else (hist_entry.get("cost") if hist_entry else None)
+            resp_model = lm15_meta.get("response_model") or (hist_entry.get("response_model") if hist_entry else None) or req_model
+            provider_req_id = lm15_meta.get("provider_request_id")
+            finish_reason = lm15_meta.get("finish_reason")
+            stop_reason = lm15_meta.get("stop_reason")
+            stop_details = lm15_meta.get("stop_details")
+
+            if not self.logger.disabled:
+                self.logger.info(
+                    "LM15 request success | model=%s | provider=%s | request_id=%s | finish_reason=%s | stop_reason=%s | input_tokens=%s | output_tokens=%s | reasoning_tokens=%s | cache_hit=%s",
+                    _truncate(resp_model, 120),
+                    _truncate(provider, 80),
+                    provider_req_id or call_id,
+                    finish_reason,
+                    stop_reason,
+                    usage.get("input_tokens"),
+                    usage.get("output_tokens"),
+                    usage.get("reasoning_tokens"),
+                    str(cache_hit).lower(),
+                )
+            _write_wire_jsonl_record(
+                {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "event": "success",
+                    "request_id": str(call_id),
+                    "provider_request_id": provider_req_id,
+                    "requested_model": req_model,
+                    "response_model": str(resp_model),
+                    "provider": provider,
+                    "endpoint": endpoint,
+                    "status_code": 200,
+                    "elapsed_ms": elapsed_ms,
+                    "finish_reason": finish_reason,
+                    "stop_reason": stop_reason,
+                    "stop_details": stop_details,
+                    "usage": usage,
+                    "cost_usd": float(cost_usd) if cost_usd is not None else None,
+                    "cache_hit": bool(cache_hit),
+                    "request_params": pending.get("request_params") or {},
+                    "response_headers": {},
+                    "wire_messages": wire_messages,
+                    "wire_message_count": len(msg_list),
+                    "wire_prompt_chars": prompt_chars,
+                    "raw_response_text": lm15_meta.get("raw_response_text"),
+                    "reasoning_content": lm15_meta.get("reasoning_content"),
+                    "error_type": None,
+                    "error": None,
+                },
+                log_path=self.log_path,
+            )
         except Exception:
             pass
 

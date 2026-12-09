@@ -57,7 +57,11 @@ from models.rag.inference import (
     is_bert_checkpoint,
     is_local_neuro_lexical_checkpoint,
 )
-from models.rag.lm import is_cloud_frontier_model
+from models.rag.lm import (
+    LMRefusalError,
+    LMTruncatedOutputError,
+    is_cloud_frontier_model,
+)
 from models.rag.modules import _greek_char_len, extract_lacuna_metadata
 from models.rag.optimizer import (
     compute_cer,
@@ -74,6 +78,7 @@ from models.rag.rag_test_dataset import (
     sample_balanced_subset,
     save_subset_manifest,
 )
+from models.rag.signatures import PROMPT_PROFILES, PromptProfile, resolve_prompt_profile
 from models.rag.retriever import (
     GreekHybridRetriever,
     get_or_build_default_retriever,
@@ -1598,7 +1603,15 @@ def _compute_rag_test_bucket_metrics(
 
 def _compute_extended_delta(base_m: dict[str, float], target_m: dict[str, float]) -> dict[str, float]:
     """Calcola la differenza `(target_m - base_m)` sulle metriche principali."""
-    delta: dict[str, float] = {"num_cases": float(target_m.get("num_cases", 0.0))}
+    delta: dict[str, float] = {
+        "num_cases": float(target_m.get("num_cases", 0.0)),
+        "num_completed": float(
+            min(
+                float(base_m.get("num_completed", 0.0)),
+                float(target_m.get("num_completed", 0.0)),
+            )
+        ),
+    }
     for k in (
         "top1",
         "top5",
@@ -1637,8 +1650,10 @@ def _resolve_case_gap_args(
 def _is_transient_llm_error(exc: BaseException) -> bool:
     """
     Riconosce errori transitori di rate-limit, gateway o rete idonei al retry con backoff,
-    escludendo esplicitamente errori permanenti di autenticazione o permessi insufficienti.
+    escludendo esplicitamente errori permanenti di autenticazione, refusal ToS o troncamento max_tokens.
     """
+    if isinstance(exc, (LMRefusalError, LMTruncatedOutputError)):
+        return False
     msg = str(exc).lower()
     if any(
         auth_marker in msg
@@ -1648,6 +1663,9 @@ def _is_transient_llm_error(exc: BaseException) -> bool:
             "unauthorized",
             "invalid credentials",
             "sufficient permissions",
+            "lmrefusalerror",
+            "reasoning_extraction",
+            "lmtruncatedoutputerror",
         )
     ):
         return False
@@ -1658,6 +1676,10 @@ def _is_transient_llm_error(exc: BaseException) -> bool:
             "too many requests",
             "rate limit",
             "ratelimit",
+            "500",
+            "internal_server_error",
+            "internal server error",
+            "api_error",
             "502",
             "503",
             "504",
@@ -1669,6 +1691,9 @@ def _is_transient_llm_error(exc: BaseException) -> bool:
             "temporarily unavailable",
             "timeout",
             "timed out",
+            "readerror",
+            "remoteprotocolerror",
+            "connection error",
             "connection reset",
             "connection aborted",
         )
@@ -1678,8 +1703,8 @@ def _is_transient_llm_error(exc: BaseException) -> bool:
 def _is_fatal_provider_error(error_msg: str) -> bool:
     """
     Riconosce errori permanenti o di account/credito del provider (es. LMAuthError,
-    LMBillingError, sospensione organizzazione, quota esaurita) che richiedono l'arresto
-    immediato della valutazione evitando chiamate ripetute sui casi residui.
+    LMBillingError, sospensione organizzazione, quota esaurita, richieste malformate)
+    che richiedono l'arresto immediato della valutazione evitando chiamate ripetute sui casi residui.
     """
     msg = str(error_msg or "").lower()
     return any(
@@ -1687,6 +1712,9 @@ def _is_fatal_provider_error(error_msg: str) -> bool:
         for marker in (
             "lmbillingerror",
             "lmautherror",
+            "lminvalidrequesterror",
+            "unsupportedmodelerror",
+            "invalid_request_error",
             "no credits remaining",
             "insufficient_quota",
             "credit balance is too low",
@@ -1694,6 +1722,21 @@ def _is_fatal_provider_error(error_msg: str) -> bool:
             "authenticationerror",
             "invalid api key",
             "invalid x-api-key",
+        )
+    )
+
+
+def _is_refusal_error(error_msg: str) -> bool:
+    """Riconosce rifiuti di policy/safety del provider (es. `stop_reason='refusal'`, `reasoning_extraction`)."""
+    msg = str(error_msg or "").lower()
+    return any(
+        marker in msg
+        for marker in (
+            "lmrefusalerror",
+            "reasoning_extraction",
+            "stop_reason='refusal'",
+            'stop_reason="refusal"',
+            "content_filter",
         )
     )
 
@@ -1791,6 +1834,8 @@ def _run_case_for_mode(
     max_tokens: int | None = None,
     icl_bank: GreekIclExampleBank | None = None,
     icl_demos: int = 0,
+    prompt_profile: PromptProfile = "default",
+    request_delay: float = 0.0,
 ) -> dict[str, Any]:
     """Esegue una singola predizione RAG/No-RAG su un `RagTestCase` restituendo il record serializzabile."""
     n_chars, char_tol = _resolve_case_gap_args(case, gap_len_mode)
@@ -1850,9 +1895,19 @@ def _run_case_for_mode(
         kwargs["max_tokens"] = max_tokens
     if selected_demos is not None:
         kwargs["demos"] = selected_demos
+    if prompt_profile != "default":
+        kwargs["prompt_profile"] = prompt_profile
 
     t0 = time.perf_counter()
     last_exc: Exception | None = None
+    burned_totals: dict[str, float | int] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "cost_usd": 0.0,
+        "lm_calls": 0,
+        "cache_hits": 0,
+    }
     for attempt in range(max(0, int(max_transient_retries)) + 1):
         t0 = time.perf_counter()
         try:
@@ -1868,6 +1923,21 @@ def _run_case_for_mode(
             w_suff = str(details.get("word_suffix") or "")
             retrieved_passages = list(details.get("retrieved_passages") or [])
             usage = details.get("usage") or {}
+
+            in_tok = int(usage.get("input_tokens", 0) or 0) + int(burned_totals["input_tokens"])
+            out_tok = int(usage.get("output_tokens", 0) or 0) + int(burned_totals["output_tokens"])
+            tot_tok = int(usage.get("total_tokens", 0) or 0) + int(burned_totals["total_tokens"])
+            tot_cost = round(float(usage.get("cost_usd", 0.0) or 0.0) + float(burned_totals["cost_usd"]), 6)
+            tot_calls = int(usage.get("lm_calls", 0) or 0) + int(burned_totals["lm_calls"])
+            tot_hits = int(usage.get("cache_hits", 0) or 0) + int(burned_totals["cache_hits"])
+
+            if request_delay > 0 and tot_calls > tot_hits:
+                time.sleep(float(request_delay))
+
+            # Non persistire/validare come completati i record con preds=[] nonostante error=None
+            case_error: str | None = None
+            if not preds_list:
+                case_error = "EmptyCandidatesError: il modello non ha restituito alcun candidato valido"
 
             # Verifica copertura lessicale del gold nell'indice RAG (solo se retriever disponibile)
             gold_atts: list[dict[str, Any]] = []
@@ -1905,22 +1975,34 @@ def _run_case_for_mode(
                 "effective_model": details.get("effective_model", checkpoint),
                 "fallback_triggered": bool(details.get("fallback_triggered", False)),
                 "latency_ms": float(details.get("latency_ms", round((time.perf_counter() - t0) * 1000.0, 2))),
-                "input_tokens": int(usage.get("input_tokens", 0) or 0),
-                "output_tokens": int(usage.get("output_tokens", 0) or 0),
-                "total_tokens": int(usage.get("total_tokens", 0) or 0),
-                "cost_usd": round(float(usage.get("cost_usd", 0.0) or 0.0), 6),
-                "lm_calls": int(usage.get("lm_calls", 0) or 0),
-                "cache_hits": int(usage.get("cache_hits", 0) or 0),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "total_tokens": tot_tok,
+                "cost_usd": tot_cost,
+                "lm_calls": tot_calls,
+                "cache_hits": tot_hits,
                 "gold_attested_in_corpus": bool(gold_atts),
                 "gold_attestations": gold_atts,
                 "top1_attestations": top1_atts,
                 "philological_reasoning": str(details.get("philological_reasoning") or ""),
                 "retrieved_passages": retrieved_passages,
-                "error": None,
+                "error": case_error,
                 "run_signature": run_signature,
             }
         except Exception as exc:
             last_exc = exc
+            u_sum = getattr(exc, "_gs_usage_summary", None) or getattr(exc, "usage", None)
+            if isinstance(u_sum, dict):
+                b_in = int(u_sum.get("input_tokens") or u_sum.get("prompt_tokens") or 0)
+                b_out = int(u_sum.get("output_tokens") or u_sum.get("completion_tokens") or 0)
+                burned_totals["input_tokens"] = int(burned_totals["input_tokens"]) + b_in
+                burned_totals["output_tokens"] = int(burned_totals["output_tokens"]) + b_out
+                burned_totals["total_tokens"] = int(burned_totals["total_tokens"]) + int(
+                    u_sum.get("total_tokens") or (b_in + b_out)
+                )
+                burned_totals["cost_usd"] = float(burned_totals["cost_usd"]) + float(u_sum.get("cost_usd") or 0.0)
+                burned_totals["lm_calls"] = int(burned_totals["lm_calls"]) + int(u_sum.get("lm_calls") or 0)
+                burned_totals["cache_hits"] = int(burned_totals["cache_hits"]) + int(u_sum.get("cache_hits") or 0)
             if attempt < max(0, int(max_transient_retries)) and _is_transient_llm_error(exc):
                 # Backoff esponenziale con jitter per assorbire rate-limit 429/503 durante il fan-out parallelo
                 jitter = random.uniform(0.0, 1.5) if retry_base_delay > 0 else 0.0
@@ -1929,6 +2011,9 @@ def _run_case_for_mode(
                     time.sleep(delay)
                 continue
             break
+
+    if request_delay > 0 and int(burned_totals["lm_calls"]) > int(burned_totals["cache_hits"]):
+        time.sleep(float(request_delay))
 
     exc_msg = f"{type(last_exc).__name__}: {last_exc}" if last_exc is not None else "UnknownError"
     return {
@@ -1950,12 +2035,12 @@ def _run_case_for_mode(
         "effective_model": checkpoint,
         "fallback_triggered": False,
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "total_tokens": 0,
-        "cost_usd": 0.0,
-        "lm_calls": 0,
-        "cache_hits": 0,
+        "input_tokens": int(burned_totals["input_tokens"]),
+        "output_tokens": int(burned_totals["output_tokens"]),
+        "total_tokens": int(burned_totals["total_tokens"]),
+        "cost_usd": round(float(burned_totals["cost_usd"]), 6),
+        "lm_calls": int(burned_totals["lm_calls"]),
+        "cache_hits": int(burned_totals["cache_hits"]),
         "gold_attested_in_corpus": False,
         "gold_attestations": [],
         "top1_attestations": [],
@@ -2101,6 +2186,10 @@ def evaluate_model_on_rag_test_cases(
     include_lexicon_ablation: bool = False,
     manifest_sha256: str | None = None,
     icl_bank_sha256: str | None = None,
+    prompt_profile: PromptProfile = "default",
+    generate_cot: bool | None = None,
+    max_consecutive_refusals: int = 2,
+    request_delay: float = 0.0,
 ) -> dict[str, Any]:
     """
     Valuta un singolo modello su `RagTestCase` confrontando `no_rag` vs `with_rag`
@@ -2117,6 +2206,7 @@ def evaluate_model_on_rag_test_cases(
         print(f"[{checkpoint}] workers forzato a 1 per modello locale/BERT")
 
     eff_icl_demos = 0 if is_local_model else max(0, int(icl_demos))
+    eff_prompt_profile = resolve_prompt_profile(prompt_profile, generate_cot)
 
     eff_retries = (
         (0 if is_local_model else 2)
@@ -2175,6 +2265,8 @@ def evaluate_model_on_rag_test_cases(
             run_sig["reasoning_effort"] = reasoning_effort
         if max_tokens is not None:
             run_sig["max_tokens"] = int(max_tokens)
+        if eff_prompt_profile != "default":
+            run_sig["prompt_profile"] = eff_prompt_profile
         ckpt_path = (
             _checkpoint_file_path(checkpoint_dir, checkpoint, mode_name)
             if checkpoint_dir is not None
@@ -2219,6 +2311,7 @@ def evaluate_model_on_rag_test_cases(
                 f"({fatal_provider_error}): salto {len(pending_cases)} casi residui con resume."
             )
         elif effective_workers <= 1 or len(pending_cases) <= 1:
+            consecutive_refusals = 0
             for case in pending_cases:
                 if fatal_provider_error is not None:
                     break
@@ -2249,20 +2342,38 @@ def evaluate_model_on_rag_test_cases(
                     max_tokens=max_tokens,
                     icl_bank=icl_bank,
                     icl_demos=mode_icl_demos,
+                    prompt_profile=eff_prompt_profile,
+                    request_delay=request_delay,
                 )
                 results_by_id[case.case_id] = rec
-                if not rec.get("error"):
+                # Contabilizza sempre la spesa reale, incluse eventuali chiamate fallite o rifiutate
+                if eff_budget_tracker is not None and float(rec.get("cost_usd", 0.0) or 0.0) > 0.0:
+                    eff_budget_tracker.add_cost(rec.get("cost_usd", 0.0))
+                if not rec.get("error") and rec.get("preds"):
+                    consecutive_refusals = 0
                     if ckpt_path is not None:
                         _append_checkpoint_record(ckpt_path, rec)
-                    if eff_budget_tracker is not None:
-                        eff_budget_tracker.add_cost(rec.get("cost_usd", 0.0))
-                elif _is_fatal_provider_error(str(rec.get("error") or "")):
-                    fatal_provider_error = str(rec["error"]).splitlines()[0][:240]
-                    print(
-                        f"[{checkpoint} | {mode_name}] Errore fatale provider rilevato "
-                        f"({fatal_provider_error}): arresto anticipato sicuro con resume."
-                    )
-                    break
+                else:
+                    err_str = str(rec.get("error") or "")
+                    if _is_fatal_provider_error(err_str):
+                        fatal_provider_error = err_str.splitlines()[0][:240]
+                        print(
+                            f"[{checkpoint} | {mode_name}] Errore fatale provider rilevato "
+                            f"({fatal_provider_error}): arresto anticipato sicuro con resume."
+                        )
+                        break
+                    if _is_refusal_error(err_str):
+                        consecutive_refusals += 1
+                        if max_consecutive_refusals > 0 and consecutive_refusals >= max_consecutive_refusals:
+                            fatal_provider_error = (
+                                f"Refusal circuit-breaker ({consecutive_refusals} consecutive refusals): "
+                                f"{err_str.splitlines()[0][:180]}"
+                            )
+                            print(
+                                f"[{checkpoint} | {mode_name}] {fatal_provider_error} — "
+                                "arresto anticipato sicuro per evitare sospensioni/spreco budget."
+                            )
+                            break
                 done_total = len(results_by_id)
                 if done_total % 25 == 0 or done_total == len(cases):
                     print(
@@ -2274,6 +2385,7 @@ def evaluate_model_on_rag_test_cases(
             t_mode_start = time.perf_counter()
             new_done = 0
             new_errors = 0
+            consecutive_refusals = 0
             print(
                 f"[{checkpoint} | {mode_name}] avvio {len(pending_cases)} casi "
                 f"con workers={effective_workers} (cache hit: {len(cached)})"
@@ -2313,6 +2425,8 @@ def evaluate_model_on_rag_test_cases(
                         max_tokens=max_tokens,
                         icl_bank=icl_bank,
                         icl_demos=mode_icl_demos,
+                        prompt_profile=eff_prompt_profile,
+                        request_delay=request_delay,
                     )
                     in_flight[fut] = nxt
                     return True
@@ -2330,19 +2444,32 @@ def evaluate_model_on_rag_test_cases(
                         with ckpt_lock:
                             results_by_id[case.case_id] = rec
                             new_done += 1
-                            if rec.get("error"):
+                            if eff_budget_tracker is not None and float(rec.get("cost_usd", 0.0) or 0.0) > 0.0:
+                                eff_budget_tracker.add_cost(rec.get("cost_usd", 0.0))
+                            if rec.get("error") or not rec.get("preds"):
                                 new_errors += 1
-                                if fatal_provider_error is None and _is_fatal_provider_error(str(rec["error"])):
-                                    fatal_provider_error = str(rec["error"]).splitlines()[0][:240]
+                                err_str = str(rec.get("error") or "")
+                                if fatal_provider_error is None and _is_fatal_provider_error(err_str):
+                                    fatal_provider_error = err_str.splitlines()[0][:240]
                                     print(
                                         f"[{checkpoint} | {mode_name}] Errore fatale provider rilevato "
                                         f"({fatal_provider_error}): arresto anticipato sicuro con resume."
                                     )
+                                elif fatal_provider_error is None and _is_refusal_error(err_str):
+                                    consecutive_refusals += 1
+                                    if max_consecutive_refusals > 0 and consecutive_refusals >= max_consecutive_refusals:
+                                        fatal_provider_error = (
+                                            f"Refusal circuit-breaker ({consecutive_refusals} consecutive refusals): "
+                                            f"{err_str.splitlines()[0][:180]}"
+                                        )
+                                        print(
+                                            f"[{checkpoint} | {mode_name}] {fatal_provider_error} — "
+                                            "arresto anticipato sicuro per evitare sospensioni/spreco budget."
+                                        )
                             else:
+                                consecutive_refusals = 0
                                 if ckpt_path is not None:
                                     _append_checkpoint_record(ckpt_path, rec)
-                                if eff_budget_tracker is not None:
-                                    eff_budget_tracker.add_cost(rec.get("cost_usd", 0.0))
                             done_total = len(results_by_id)
                             if done_total % 25 == 0 or done_total == len(cases):
                                 elapsed = max(1e-6, time.perf_counter() - t_mode_start)
@@ -2711,6 +2838,10 @@ def evaluate_models_on_rag_test_dataset(
     icl_encoder: IclEncoderMode = "auto",
     ablate_zero_shot: bool = False,
     include_lexicon_ablation: bool | None = None,
+    prompt_profile: PromptProfile = "default",
+    generate_cot: bool | None = None,
+    max_consecutive_refusals: int = 2,
+    request_delay: float = 0.0,
 ) -> dict[str, Any]:
     """
     Orchestra audit, campionamento riproducibile (o caricamento di uno split train/test
@@ -2718,6 +2849,7 @@ def evaluate_models_on_rag_test_dataset(
     With-RAG vs With-RAG Compilato (con supporto Example Bank k-NN, ablation 2x2 e Holm-Bonferroni)
     su `rag-test-dataset.csv`.
     """
+    eff_prompt_profile = resolve_prompt_profile(prompt_profile, generate_cot)
     all_valid, audit_report = load_rag_test_dataset(
         csv_path=csv_path,
         include_quarantined=include_quarantined,
@@ -2895,6 +3027,10 @@ def evaluate_models_on_rag_test_dataset(
             include_lexicon_ablation=eff_lexicon_ablation,
             manifest_sha256=manifest_sha256,
             icl_bank_sha256=icl_bank_sha256,
+            prompt_profile=eff_prompt_profile,
+            generate_cot=generate_cot,
+            max_consecutive_refusals=max_consecutive_refusals,
+            request_delay=request_delay,
         )
         model_results[ckpt_clean] = model_res
 
@@ -2932,6 +3068,7 @@ def evaluate_models_on_rag_test_dataset(
         "recompute_only": bool(recompute_only),
         "reasoning_effort": reasoning_effort,
         "max_tokens": max_tokens,
+        "prompt_profile": eff_prompt_profile,
         "limit": limit,
         "max_cost_usd": max_cost_usd,
         "run_spent_usd": run_spent_usd,
@@ -3012,8 +3149,17 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
             t5_sfx = f" ({t5_s})" if t5_s else ""
             p1_sfx = f" ({p1_s})" if p1_s and p1_s != "ns" else ""
             p5_sfx = f" ({p5_s})" if p5_s and p5_s != "ns" else ""
+            delta_cases = int(
+                stat_rag.get("n_paired")
+                if stat_rag.get("n_paired") is not None
+                else (
+                    delta.get("num_completed")
+                    if delta.get("num_completed") is not None
+                    else delta.get("num_cases", 0)
+                )
+            )
             lines.append(
-                f"| `{ckpt}` | *Delta ($\\Delta$ RAG)* | {int(delta.get('num_cases', 0))} "
+                f"| `{ckpt}` | *Delta ($\\Delta$ RAG)* | {delta_cases} "
                 f"| {delta.get('top1', 0.0):+.2f}%{t1_sfx} | {delta.get('top5', 0.0):+.2f}%{t5_sfx} | {delta.get('top20', 0.0):+.2f}% "
                 f"| {delta.get('plausible_top1', 0.0):+.2f}%{p1_sfx} | {delta.get('plausible_top5', 0.0):+.2f}%{p5_sfx} "
                 f"| {delta.get('char_accuracy', 0.0):+.2f}% | {delta.get('mrr', 0.0):+.2f}% "
@@ -3027,8 +3173,17 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
             ct5 = str((mc_c.get("top5") or {}).get("significance", ""))
             cp1 = str((mc_c.get("plausible_top1") or {}).get("significance", ""))
             cp5 = str((mc_c.get("plausible_top5") or {}).get("significance", ""))
+            delta_comp_cases = int(
+                stat_comp.get("n_paired")
+                if stat_comp.get("n_paired") is not None
+                else (
+                    delta_comp.get("num_completed")
+                    if delta_comp.get("num_completed") is not None
+                    else delta_comp.get("num_cases", 0)
+                )
+            )
             lines.append(
-                f"| `{ckpt}` | *Delta ($\\Delta$ Compiled vs RAG)* | {int(delta_comp.get('num_cases', 0))} "
+                f"| `{ckpt}` | *Delta ($\\Delta$ Compiled vs RAG)* | {delta_comp_cases} "
                 f"| {delta_comp.get('top1', 0.0):+.2f}%{f' ({ct1})' if ct1 else ''} "
                 f"| {delta_comp.get('top5', 0.0):+.2f}%{f' ({ct5})' if ct5 else ''} "
                 f"| {delta_comp.get('top20', 0.0):+.2f}% "
@@ -3637,6 +3792,30 @@ def main() -> None:
         action="store_true",
         help="Disattiva il calcolo offline della modalità intermedia no_rag_lexicon (+TLG Lexicon)",
     )
+    parser.add_argument(
+        "--prompt-profile",
+        type=str,
+        default="default",
+        choices=list(PROMPT_PROFILES),
+        help="Profilo prompt per gli LLM: 'default' (CoT), 'editorial' (nota critica senza trigger CoT), 'infilling_only' (solo candidati)",
+    )
+    parser.add_argument(
+        "--no-cot",
+        action="store_true",
+        help="Disattiva la generazione della CoT/nota critica (equivalente a --prompt-profile infilling_only)",
+    )
+    parser.add_argument(
+        "--max-consecutive-refusals",
+        type=int,
+        default=2,
+        help="Soglia del circuit-breaker su refusal consecutivi (0 per disabilitare; default: 2)",
+    )
+    parser.add_argument(
+        "--request-delay",
+        type=float,
+        default=0.0,
+        help="Pausa in secondi dopo ogni chiamata API live (utile per evitare burst su Anthropic; default: 0.0)",
+    )
     args = parser.parse_args()
 
     if args.rag_test_csv:
@@ -3680,6 +3859,10 @@ def main() -> None:
             icl_encoder=args.icl_encoder,
             ablate_zero_shot=args.ablate_zero_shot,
             include_lexicon_ablation=False if args.no_lexicon_ablation else None,
+            prompt_profile=args.prompt_profile,
+            generate_cot=False if args.no_cot else None,
+            max_consecutive_refusals=args.max_consecutive_refusals,
+            request_delay=args.request_delay,
         )
         if args.audit_only:
             return
