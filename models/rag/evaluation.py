@@ -2197,6 +2197,7 @@ def evaluate_model_on_rag_test_cases(
     prompt_profile: PromptProfile | None = None,
     generate_cot: bool | None = None,
     max_consecutive_refusals: int = 2,
+    max_total_refusals: int = 3,
     request_delay: float = 0.0,
     use_cache: bool | None = None,
 ) -> dict[str, Any]:
@@ -2257,6 +2258,8 @@ def evaluate_model_on_rag_test_cases(
 
     records_by_mode: dict[str, list[dict[str, Any]]] = {}
     fatal_provider_error: str | None = None
+    # Contatore cumulativo per modello (condiviso tra no_rag e with_rag) per bloccare refusal intermittenti
+    total_refusals = 0
     for mode_name, comp_path, mode_icl_demos in modes:
         is_rag_mode = not mode_name.startswith("no_rag")
         run_sig: dict[str, Any] = {
@@ -2388,11 +2391,18 @@ def evaluate_model_on_rag_test_cases(
                         break
                     if _is_refusal_error(err_str):
                         consecutive_refusals += 1
+                        total_refusals += 1
                         if max_consecutive_refusals > 0 and consecutive_refusals >= max_consecutive_refusals:
                             fatal_provider_error = (
                                 f"Refusal circuit-breaker ({consecutive_refusals} consecutive refusals): "
                                 f"{err_str.splitlines()[0][:180]}"
                             )
+                        elif max_total_refusals > 0 and total_refusals >= max_total_refusals:
+                            fatal_provider_error = (
+                                f"Refusal circuit-breaker ({total_refusals} total refusals): "
+                                f"{err_str.splitlines()[0][:180]}"
+                            )
+                        if fatal_provider_error is not None:
                             print(
                                 f"[{checkpoint} | {mode_name}] {fatal_provider_error} — "
                                 "arresto anticipato sicuro per evitare sospensioni/spreco budget."
@@ -2482,11 +2492,18 @@ def evaluate_model_on_rag_test_cases(
                                     )
                                 elif fatal_provider_error is None and _is_refusal_error(err_str):
                                     consecutive_refusals += 1
+                                    total_refusals += 1
                                     if max_consecutive_refusals > 0 and consecutive_refusals >= max_consecutive_refusals:
                                         fatal_provider_error = (
                                             f"Refusal circuit-breaker ({consecutive_refusals} consecutive refusals): "
                                             f"{err_str.splitlines()[0][:180]}"
                                         )
+                                    elif max_total_refusals > 0 and total_refusals >= max_total_refusals:
+                                        fatal_provider_error = (
+                                            f"Refusal circuit-breaker ({total_refusals} total refusals): "
+                                            f"{err_str.splitlines()[0][:180]}"
+                                        )
+                                    if fatal_provider_error is not None:
                                         print(
                                             f"[{checkpoint} | {mode_name}] {fatal_provider_error} — "
                                             "arresto anticipato sicuro per evitare sospensioni/spreco budget."
@@ -2866,6 +2883,7 @@ def evaluate_models_on_rag_test_dataset(
     prompt_profile: PromptProfile | None = None,
     generate_cot: bool | None = None,
     max_consecutive_refusals: int = 2,
+    max_total_refusals: int = 3,
     request_delay: float = 0.0,
     use_cache: bool | None = None,
 ) -> dict[str, Any]:
@@ -3070,6 +3088,7 @@ def evaluate_models_on_rag_test_dataset(
             prompt_profile=prompt_profile,
             generate_cot=generate_cot,
             max_consecutive_refusals=max_consecutive_refusals,
+            max_total_refusals=max_total_refusals,
             request_delay=request_delay,
             use_cache=use_cache,
         )
@@ -3876,6 +3895,12 @@ def main() -> None:
         help="Soglia del circuit-breaker su refusal consecutivi (0 per disabilitare; default: 2)",
     )
     parser.add_argument(
+        "--max-total-refusals",
+        type=int,
+        default=3,
+        help="Soglia del circuit-breaker su refusal totali per modello anche non consecutivi (0 per disabilitare; default: 3)",
+    )
+    parser.add_argument(
         "--request-delay",
         type=float,
         default=0.0,
@@ -3927,6 +3952,7 @@ def main() -> None:
             prompt_profile=args.prompt_profile,
             generate_cot=args.generate_cot,
             max_consecutive_refusals=args.max_consecutive_refusals,
+            max_total_refusals=args.max_total_refusals,
             request_delay=args.request_delay,
             use_cache=args.use_cache,
         )

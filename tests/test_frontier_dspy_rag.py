@@ -1486,3 +1486,77 @@ def test_api_predictions_cot_and_reasoning_effort_overrides():
             assert "reasoning_effort" not in captured_calls[-1]
     finally:
         app.dependency_overrides.clear()
+
+
+def test_evaluation_max_total_refusals_stops_non_consecutive_refusals(tmp_path: Path):
+    from models.rag.lm import LMRefusalError
+
+    csv_path = tmp_path / "mini_total_refusal_test.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "ID,Difficoltà,Provenienza,Frammento Testuale,Supplemento Caretteri,Supplemento Parole,Integrazioni plausibili alternative,Spazio in Lacuna,Fenomeni Paleografici,Grammatica e Sintassi,Attestazione e Luoghi Paralleli,Confronto con il contesto micro e macro della fonte,Motivazione Principale per la scelta",
+                'gs-1,1,PHerc. 1020 Col. 1,"Πλάτων περὶ *....* λέγει",ψυχη,ψυχῆ,,,,"sostantivo",TLG,contesto,"spazio"',
+                'gs-2,1,PHerc. 1020 Col. 2,"τοῦτο *...* ἀληθές",γαρ,γὰρ,,,,"particella",TLG,contesto,"grammatica"',
+                'gs-3,2,PHerc. 1032 Col. 3,"καὶ *...* λόγον",τον,τὸν,,,,"articolo",TLG,contesto,"sintassi"',
+                'gs-4,2,PHerc. 1032 Col. 4,"ἐν *...* βιβλίῳ",τω,τῷ,,,,"articolo",TLG,contesto,"spazio"',
+                'gs-5,2,PHerc. 1004 Col. 1,"εἰς *...* πόλιν",την,τὴν,,,,"articolo",TLG,contesto,"sintassi"',
+                'gs-6,2,PHerc. 1004 Col. 2,"πρὸς *...* θεὸν",τον,τὸν,,,,"articolo",TLG,contesto,"sintassi"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    retriever = _build_mini_retriever()
+    calls: list[str] = []
+
+    def _intermittent_refusal(**kwargs):
+        calls.append(kwargs["text"])
+        idx = len(calls)
+        # Alterna refusal e successi: 1=refusal, 2=ok, 3=refusal, 4=ok, 5=refusal (3° totale non consecutivo)
+        if idx in (1, 3, 5):
+            raise LMRefusalError(
+                "Provider refusal (reasoning_extraction)",
+                category="reasoning_extraction",
+                request_id=f"msg_{idx}",
+            )
+        return (
+            [("γαρ", 0.95)],
+            {
+                "philological_reasoning": "",
+                "retrieved_passages": [],
+                "candidate_attestations": {},
+                "word_prefix": "",
+                "word_suffix": "",
+                "effective_backend": "cloud_api",
+                "effective_model": kwargs["checkpoint"],
+                "fallback_triggered": False,
+                "latency_ms": 20.0,
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15, "cost_usd": 0.01, "lm_calls": 1, "cache_hits": 0},
+            },
+        )
+
+    ckpt_dir = tmp_path / "ckpts_total_ref"
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=_intermittent_refusal):
+        report = evaluate_models_on_rag_test_dataset(
+            csv_path=csv_path,
+            models=["anthropic/claude-opus-5-5"],
+            backend="cloud_api",
+            retriever=retriever,
+            subset_size=6,
+            subset_manifest_path=tmp_path / "subset_tot_ref.json",
+            audit_md_path=tmp_path / "audit_tot_ref.md",
+            checkpoint_dir=ckpt_dir,
+            include_no_rag=True,
+            workers=1,
+            max_consecutive_refusals=2,
+            max_total_refusals=3,
+        )
+
+    # Deve fermarsi esattamente al 5° caso (3° refusal totale) senza eseguire gs-6 né with_rag
+    assert len(calls) == 5
+    no_rag_lines = (ckpt_dir / "anthropic_claude-opus-5-5__no_rag.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(no_rag_lines) == 2
+    m_res = report["models"]["anthropic/claude-opus-5-5"]
+    assert m_res["modes"]["no_rag"]["overall"]["num_completed"] == 2.0
+    assert m_res["modes"]["with_rag"]["overall"]["num_completed"] == 0.0
+    assert any("3 total refusals" in str(r.get("error") or "") for r in m_res["case_records"])
