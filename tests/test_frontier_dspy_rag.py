@@ -157,17 +157,20 @@ def test_build_dspy_lm_openai_reasoning_guardrail_and_effort(monkeypatch: pytest
     ) >= 16000
     assert lm_gpt6.kwargs.get("reasoning_effort") == "medium"
 
-    # Modelli cloud non-reasoning usano 4096 (default) o 16384 (con reasoning_effort attivo)
+    # Anthropic mantiene 16384 anche senza reasoning_effort; gli altri provider non-reasoning usano 4096 / 16384
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-gemini-test")
     lm_claude_default = build_dspy_lm(checkpoint="anthropic/claude-opus-4-6", backend="cloud_api")
     lm_claude_think = build_dspy_lm(
         checkpoint="anthropic/claude-opus-4-6",
         backend="cloud_api",
         reasoning_effort="medium",
     )
-    assert lm_claude_default.kwargs["max_tokens"] == 4096
+    lm_gemini_default = build_dspy_lm(checkpoint="gemini/gemini-2.5-pro", backend="cloud_api")
+    assert lm_claude_default.kwargs["max_tokens"] == 16384
     assert lm_claude_default.kwargs["temperature"] == 0.2
     assert lm_claude_think.kwargs["max_tokens"] == 16384
     assert lm_claude_think.kwargs.get("temperature") is None
+    assert lm_gemini_default.kwargs["max_tokens"] == 4096
 
 
 def test_cloud_auth_error_does_not_trip_hf_circuit_breaker(monkeypatch: pytest.MonkeyPatch):
@@ -622,3 +625,412 @@ def test_evaluation_aborts_immediately_on_fatal_provider_error(tmp_path: Path):
     assert model_par["modes"]["with_rag"]["overall"]["num_completed"] == 0.0
     assert model_par["modes"]["with_rag"]["overall"]["num_errors"] == 5.0
     assert list(par_ckpt.glob("*.jsonl")) == []
+
+
+def test_prompt_profiles_and_no_cot_triggers():
+    from models.rag.icl import adapt_demos_for_prompt_profile
+    from models.rag.signatures import (
+        EditorialGreekCandidate,
+        GreekEditorialInfillingSignature,
+        GreekInfillingOnlySignature,
+        InfillingOnlyCandidate,
+        resolve_prompt_profile,
+    )
+
+    # 1. Verifica assenza totale di trigger CoT / reasoning nello schema e docstring editorial
+    editorial_blob = " ".join(
+        [
+            GreekEditorialInfillingSignature.__doc__ or "",
+            *GreekEditorialInfillingSignature.output_fields.keys(),
+            *(f.json_schema_extra.get("desc", "") for f in GreekEditorialInfillingSignature.fields.values() if isinstance(f.json_schema_extra, dict)),
+            json.dumps(EditorialGreekCandidate.model_json_schema(), ensure_ascii=False),
+        ]
+    ).lower()
+    for forbidden in ("cot", "macro cot", "micro cot", "philological_reasoning", "ragionamento", "chain-of-thought", '"minimum"', '"maximum"'):
+        assert forbidden not in editorial_blob
+
+    # 2. Infilling-only espone il solo campo candidates
+    assert list(GreekInfillingOnlySignature.output_fields.keys()) == ["candidates"]
+    only_schema = json.dumps(InfillingOnlyCandidate.model_json_schema())
+    assert '"minimum"' not in only_schema
+    assert '"maximum"' not in only_schema
+
+    # 3. Risoluzione parametrica prompt_profile + generate_cot (--no-cot)
+    assert resolve_prompt_profile(None, None) == "default"
+    assert resolve_prompt_profile("default", False) == "infilling_only"
+    assert resolve_prompt_profile("infilling_only", False) == "infilling_only"
+    assert resolve_prompt_profile("editorial", None) == "editorial"
+    with pytest.raises(ValueError, match="incompatibili"):
+        resolve_prompt_profile("editorial", False)
+    with pytest.raises(ValueError, match="incompatibili"):
+        resolve_prompt_profile("infilling_only", True)
+
+    # 4. Adattamento puro (senza mutazione) dei demos ICL
+    canonical_demos = [
+        {
+            "context_with_gap": "Πλάτων περὶ [....] λέγει",
+            "text_category": "Filosofia (phil.)",
+            "gap_constraints": "4 lettere",
+            "retrieved_passages": [],
+            "num_candidates": 2,
+            "philological_reasoning": "Nota continua sulle 7 dimensioni.",
+            "candidates": [
+                {"supplement": "ψυχῆς", "confidence": 0.9, "rationale": "Forma attestata.", "attestations": []},
+            ],
+        }
+    ]
+    ed_demos = adapt_demos_for_prompt_profile(canonical_demos, "editorial")
+    only_demos = adapt_demos_for_prompt_profile(canonical_demos, "infilling_only")
+    assert "philological_reasoning" in canonical_demos[0]
+    assert "philological_reasoning" not in ed_demos[0]
+    assert ed_demos[0]["editorial_note"] == "Nota continua sulle 7 dimensioni."
+    assert ed_demos[0]["candidates"][0]["justification"] == "Forma attestata."
+    assert "rationale" not in ed_demos[0]["candidates"][0]
+    assert "editorial_note" not in only_demos[0]
+    assert "philological_reasoning" not in only_demos[0]
+    assert set(only_demos[0]["candidates"][0].keys()) == {"supplement", "confidence"}
+
+    # 5. End-to-end fill_mask_rag con profili `editorial` e `infilling_only`
+    retriever = _build_mini_retriever()
+
+    class _ProfileMockEngine:
+        def complete(self, request) -> Response:
+            prompt_blob = str(request.messages)
+            if "editorial_note" in prompt_blob:
+                body = (
+                    "[[ ## editorial_note ## ]]\n"
+                    "Spazio di 5 lettere compatibile con ψυχῆς nei loci similes.\n\n"
+                    "[[ ## candidates ## ]]\n"
+                    '[{"supplement": "ψυχῆς", "confidence": 0.91, "justification": "Genitivo retto da περὶ."}]\n\n'
+                    "[[ ## completed ## ]]\n"
+                )
+            else:
+                body = (
+                    "[[ ## candidates ## ]]\n"
+                    '[{"supplement": "ψυχῆς", "confidence": 0.93}]\n\n'
+                    "[[ ## completed ## ]]\n"
+                )
+            return Response(
+                id="mock-prof-1",
+                model="anthropic/claude-opus-5-5",
+                message=Message.assistant([TextPart(body)]),
+                finish_reason="stop",
+                usage=Usage(input_tokens=100, output_tokens=30, total_tokens=130),
+            )
+
+        def stream(self, request):
+            return response_to_events(self.complete(request))
+
+        def close(self) -> None:
+            pass
+
+    lm = dspy.LM(model="anthropic/claude-opus-5-5", cache=False, engine=_ProfileMockEngine())
+    preds_ed, det_ed = fill_mask_rag(
+        text="Πλάτων περὶ [.....] καὶ ἀληθείας",
+        checkpoint="anthropic/claude-opus-5-5",
+        backend="cloud_api",
+        lm=lm,
+        retriever=retriever,
+        demos=canonical_demos,
+        prompt_profile="editorial",
+        return_details=True,
+        allow_local_fallback=False,
+    )
+    assert preds_ed[0][0] == "ψυχησ"
+    assert det_ed["prompt_profile"] == "editorial"
+    assert "Spazio di 5 lettere" in det_ed["philological_reasoning"]
+    assert "Genitivo retto da περὶ" in det_ed["candidate_rationales"]["ψυχησ"]
+
+    preds_no_cot, det_no_cot = fill_mask_rag(
+        text="Πλάτων περὶ [.....] καὶ ἀληθείας",
+        checkpoint="anthropic/claude-opus-5-5",
+        backend="cloud_api",
+        lm=lm,
+        retriever=retriever,
+        demos=canonical_demos,
+        generate_cot=False,
+        return_details=True,
+        allow_local_fallback=False,
+    )
+    assert preds_no_cot[0][0] == "ψυχησ"
+    assert det_no_cot["prompt_profile"] == "infilling_only"
+    assert "Spazio di 5 lettere" not in det_no_cot["philological_reasoning"]
+
+    preds_no_cot_nr, det_no_cot_nr = fill_mask_rag(
+        text="Πλάτων περὶ [.....] καὶ ἀληθείας",
+        checkpoint="anthropic/claude-opus-5-5",
+        backend="cloud_api",
+        lm=lm,
+        retriever=None,
+        use_default_retriever=False,
+        top_k_passages=0,
+        demos=canonical_demos,
+        generate_cot=False,
+        return_details=True,
+        allow_local_fallback=False,
+    )
+    assert preds_no_cot_nr[0][0] == "ψυχησ"
+    assert det_no_cot_nr["philological_reasoning"] == ""
+
+
+def test_safe_chat_adapter_blocks_json_fallback_on_refusal_and_truncation():
+    from models.rag.lm import LMRefusalError, LMTruncatedOutputError
+
+    retriever = _build_mini_retriever()
+
+    class _RefusalEngine:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, request) -> Response:
+            self.calls += 1
+            return Response(
+                id="msg_refusal_1",
+                model="claude-opus-5-5",
+                message=Message.assistant([TextPart("")]),
+                finish_reason="content_filter",
+                usage=Usage(input_tokens=8000, output_tokens=90, total_tokens=8090, reasoning_tokens=90),
+                provider_data={
+                    "stop_reason": "refusal",
+                    "stop_details": {
+                        "type": "refusal",
+                        "category": "reasoning_extraction",
+                        "explanation": "Blocked by policy.",
+                    },
+                },
+            )
+
+        def stream(self, request):
+            return response_to_events(self.complete(request))
+
+        def close(self) -> None:
+            pass
+
+    ref_engine = _RefusalEngine()
+    ref_lm = dspy.LM(model="anthropic/claude-opus-5-5", cache=False, engine=ref_engine)
+    with pytest.raises(LMRefusalError) as exc_info:
+        fill_mask_rag(
+            text="Πλάτων περὶ [.....] καὶ ἀληθείας",
+            checkpoint="anthropic/claude-opus-5-5",
+            backend="cloud_api",
+            lm=ref_lm,
+            retriever=retriever,
+            allow_local_fallback=False,
+        )
+    assert ref_engine.calls == 1
+    assert exc_info.value.category == "reasoning_extraction"
+    assert exc_info.value.request_id == "msg_refusal_1"
+    assert getattr(exc_info.value, "_gs_usage_summary")["input_tokens"] == 8000
+
+    class _TruncatedEngine:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, request) -> Response:
+            self.calls += 1
+            return Response(
+                id="msg_trunc_1",
+                model="claude-opus-5-5",
+                message=Message.assistant([TextPart("[[ ## philological_reasoning ## ]]\nTesto troncato")]),
+                finish_reason="length",
+                usage=Usage(input_tokens=4000, output_tokens=4096, total_tokens=8096),
+                provider_data={"stop_reason": "max_tokens"},
+            )
+
+        def stream(self, request):
+            return response_to_events(self.complete(request))
+
+        def close(self) -> None:
+            pass
+
+    trunc_engine = _TruncatedEngine()
+    trunc_lm = dspy.LM(model="anthropic/claude-opus-5-5", cache=False, max_tokens=4096, engine=trunc_engine)
+    with pytest.raises(LMTruncatedOutputError) as trunc_info:
+        fill_mask_rag(
+            text="Πλάτων περὶ [.....] καὶ ἀληθείας",
+            checkpoint="anthropic/claude-opus-5-5",
+            backend="cloud_api",
+            lm=trunc_lm,
+            retriever=retriever,
+            allow_local_fallback=False,
+        )
+    assert trunc_engine.calls == 1
+    assert trunc_info.value.output_tokens == 4096
+    assert trunc_info.value.max_tokens == 4096
+
+
+def test_evaluation_refusal_circuit_breaker_and_error_cost_budget(tmp_path: Path):
+    from models.rag.lm import LMRefusalError
+
+    csv_path = tmp_path / "mini_refusal_test.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "ID,Difficoltà,Provenienza,Frammento Testuale,Supplemento Caretteri,Supplemento Parole,Integrazioni plausibili alternative,Spazio in Lacuna,Fenomeni Paleografici,Grammatica e Sintassi,Attestazione e Luoghi Paralleli,Confronto con il contesto micro e macro della fonte,Motivazione Principale per la scelta",
+                'gs-1,1,PHerc. 1020 Col. 1,"Πλάτων περὶ *....* λέγει",ψυχη,ψυχῆ,,,,"sostantivo",TLG,contesto,"spazio"',
+                'gs-2,1,PHerc. 1020 Col. 2,"τοῦτο *...* ἀληθές",γαρ,γὰρ,,,,"particella",TLG,contesto,"grammatica"',
+                'gs-3,2,PHerc. 1032 Col. 3,"καὶ *...* λόγον",τον,τὸν,,,,"articolo",TLG,contesto,"sintassi"',
+                'gs-4,2,PHerc. 1032 Col. 4,"ἐν *...* βιβλίῳ",τω,τῷ,,,,"articolo",TLG,contesto,"spazio"',
+                'gs-5,2,PHerc. 1004 Col. 1,"εἰς *...* πόλιν",την,τὴν,,,,"articolo",TLG,contesto,"sintassi"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    retriever = _build_mini_retriever()
+    calls: list[str] = []
+
+    def _raise_refusal(**kwargs):
+        calls.append(kwargs["text"])
+        err = LMRefusalError(
+            "Provider refusal (reasoning_extraction)",
+            category="reasoning_extraction",
+            request_id=f"msg_{len(calls)}",
+        )
+        setattr(
+            err,
+            "_gs_usage_summary",
+            {
+                "input_tokens": 8000,
+                "output_tokens": 100,
+                "total_tokens": 8100,
+                "cost_usd": 0.25,
+                "lm_calls": 1,
+                "cache_hits": 0,
+            },
+        )
+        raise err
+
+    ckpt_dir = tmp_path / "ckpts_refusal"
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=_raise_refusal):
+        report = evaluate_models_on_rag_test_dataset(
+            csv_path=csv_path,
+            models=["anthropic/claude-opus-5-5"],
+            backend="cloud_api",
+            retriever=retriever,
+            subset_size=5,
+            subset_manifest_path=tmp_path / "subset_ref.json",
+            audit_md_path=tmp_path / "audit_ref.md",
+            checkpoint_dir=ckpt_dir,
+            include_no_rag=True,
+            workers=1,
+            max_cost_usd=10.0,
+            max_consecutive_refusals=2,
+            prompt_profile="editorial",
+        )
+
+    assert len(calls) == 2
+    assert report["run_spent_usd"] == pytest.approx(0.50)
+    assert report["prompt_profile"] == "editorial"
+    assert list(ckpt_dir.glob("*.jsonl")) == []
+    m_res = report["models"]["anthropic/claude-opus-5-5"]
+    assert m_res["modes"]["no_rag"]["overall"]["num_completed"] == 0.0
+    assert m_res["modes"]["with_rag"]["overall"]["num_completed"] == 0.0
+
+
+def test_evaluation_does_not_persist_empty_preds_and_fixes_partial_delta(tmp_path: Path):
+    csv_path = tmp_path / "mini_empty_preds.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "ID,Difficoltà,Provenienza,Frammento Testuale,Supplemento Caretteri,Supplemento Parole,Integrazioni plausibili alternative,Spazio in Lacuna,Fenomeni Paleografici,Grammatica e Sintassi,Attestazione e Luoghi Paralleli,Confronto con il contesto micro e macro della fonte,Motivazione Principale per la scelta",
+                'gs-1,1,PHerc. 1020 Col. 1,"Πλάτων περὶ *....* λέγει",ψυχη,ψυχῆ,,,,"sostantivo",TLG,contesto,"spazio"',
+                'gs-2,1,PHerc. 1020 Col. 2,"τοῦτο *...* ἀληθές",γαρ,γὰρ,,,,"particella",TLG,contesto,"grammatica"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    retriever = _build_mini_retriever()
+
+    def _empty_on_second(**kwargs):
+        if "τοῦτο" in kwargs["text"]:
+            return ([], {"retrieved_passages": [], "candidate_attestations": {}, "usage": {"lm_calls": 1}})
+        return (
+            [("ψυχης", 0.9)],
+            {"retrieved_passages": [], "candidate_attestations": {}, "usage": {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60, "cost_usd": 0.01, "lm_calls": 1, "cache_hits": 0}},
+        )
+
+    ckpt_dir = tmp_path / "ckpts_empty"
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=_empty_on_second):
+        report = evaluate_models_on_rag_test_dataset(
+            csv_path=csv_path,
+            models=["anthropic/claude-opus-5-5"],
+            backend="cloud_api",
+            retriever=retriever,
+            subset_size=2,
+            subset_manifest_path=tmp_path / "subset_empty.json",
+            audit_md_path=tmp_path / "audit_empty.md",
+            checkpoint_dir=ckpt_dir,
+            include_no_rag=True,
+            workers=1,
+        )
+
+    no_rag_lines = (ckpt_dir / "anthropic_claude-opus-5-5__no_rag.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(no_rag_lines) == 1
+    assert json.loads(no_rag_lines[0])["case_id"] == "gs-1"
+
+    md = format_rag_test_evaluation_markdown(report)
+    assert "| `anthropic/claude-opus-5-5` | *Delta ($\\Delta$ RAG)* | 1 |" in md
+
+
+def test_lm15_wire_logger_records_anthropic_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from dspy.lm15 import ThinkingPart
+    from models.rag.llm_logging import DSPyLM15WireLogger, load_llm_wire_records, reset_llm_logging_for_tests
+
+    wire_file = tmp_path / "llm_wire_calls.jsonl"
+    monkeypatch.setenv("RAG_LLM_WIRE_LOG_FILE", str(wire_file))
+    monkeypatch.setenv("RAG_LLM_WIRE_LOG_ENABLED", "true")
+    monkeypatch.setenv("RAG_LLM_LOG_DEST", "stdout")
+    reset_llm_logging_for_tests()
+
+    class _NativeMockEngine:
+        def complete(self, request) -> Response:
+            return Response(
+                id="msg_011WireTest",
+                model="claude-opus-5-5",
+                message=Message.assistant([ThinkingPart("step"), TextPart("risposta finale")]),
+                finish_reason="stop",
+                usage=Usage(input_tokens=321, output_tokens=77, total_tokens=398, reasoning_tokens=42),
+                provider_data={"stop_reason": "end_turn", "stop_details": None},
+            )
+
+        def stream(self, request):
+            return response_to_events(self.complete(request))
+
+        def close(self) -> None:
+            pass
+
+    lm = dspy.LM(model="anthropic/claude-opus-5-5", cache=False, max_tokens=16384, engine=_NativeMockEngine())
+    wire_logger = DSPyLM15WireLogger(log_path=wire_file)
+    with dspy.context(callbacks=[wire_logger]):
+        out = lm("test")
+    assert out == [{"text": "risposta finale", "reasoning_content": "step"}]
+
+    recs = load_llm_wire_records(log_path=wire_file, provider="anthropic")
+    assert len(recs) == 1
+    rec = recs[0]
+    assert rec["provider_request_id"] == "msg_011WireTest"
+    assert rec["finish_reason"] == "stop"
+    assert rec["stop_reason"] == "end_turn"
+    assert rec["usage"]["input_tokens"] == 321
+    assert rec["usage"]["output_tokens"] == 77
+    assert rec["usage"]["reasoning_tokens"] == 42
+    assert rec["raw_response_text"] == "risposta finale"
+    reset_llm_logging_for_tests()
+
+
+def test_anthropic_max_tokens_preserved_when_reasoning_none(monkeypatch: pytest.MonkeyPatch):
+    from models.rag.lm import resolve_cloud_lm_kwargs
+
+    monkeypatch.delenv("RAG_CLOUD_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("RAG_REASONING_EFFORT", raising=False)
+    eff_temp, eff_max, extra, norm = resolve_cloud_lm_kwargs(
+        "anthropic",
+        "claude-opus-5-5",
+        temperature=0.2,
+        max_tokens=None,
+        reasoning_effort="none",
+    )
+    assert eff_max == 16384
+    assert eff_temp == 0.2
+    assert extra == {}
+    assert norm == "none"

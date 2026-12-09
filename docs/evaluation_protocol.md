@@ -100,7 +100,7 @@ Every model is evaluated under identical test-set conditions (`N = 500`) on both
 | **Frontier Upper Bound** | `openai/gpt-6.2-astra` | Frontier cloud reasoning model (`reasoning_effort="medium"`) | `cloud_api` (OpenAI) | Empirical upper bound (OpenAI) |
 | **Frontier Upper Bound** | `gemini/gemini-4-neon` | Frontier cloud reasoning model (`reasoning_effort="medium"`) | `cloud_api` (Google) | Empirical upper bound (Google) |
 
-*Cross-Provider Parity Guardrail*: Setting `reasoning_effort="medium"` explicitly across Frontier models harmonizes reasoning-token allocation and invokes provider-aware constraints in [`models/rag/lm.py`](../models/rag/lm.py) (`temperature=None`, `max_tokens >= 16000` for OpenAI reasoning models, `max_tokens=16384` default for cloud LMs including Anthropic/Gemini) while removing JSON Schema `minimum`/`maximum` constraints on `CorpusAttestation.doc_freq` and `GreekCandidate.confidence` in favor of `@field_validator` clamping in [`models/rag/signatures.py`](../models/rag/signatures.py) to guarantee strict Anthropic Structured Outputs compliance without CoT truncation. Local fallback is disabled (`--no-fallback`) for all remote/cloud LLMs to forbid silent degradation.
+*Cross-Provider Parity Guardrail*: Setting `reasoning_effort="medium"` explicitly across Frontier models harmonizes reasoning-token allocation and invokes provider-aware constraints in [`models/rag/lm.py`](../models/rag/lm.py) (`temperature=None`, `max_tokens >= 16000` for OpenAI reasoning models, `max_tokens=16384` default for Anthropic regardless of `reasoning_effort` and `16384` for other thinking-enabled cloud LMs) while removing JSON Schema `minimum`/`maximum` constraints on `CorpusAttestation.doc_freq` and `GreekCandidate.confidence` in favor of `@field_validator` clamping in [`models/rag/signatures.py`](../models/rag/signatures.py) to guarantee strict Anthropic Structured Outputs compliance without CoT truncation. To prevent false-positive Anthropic `reasoning_extraction` ToS refusals on Claude 5.5 models, [`models/rag/signatures.py`](../models/rag/signatures.py), [`models/rag/icl.py`](../models/rag/icl.py), and [`models/rag/modules.py`](../models/rag/modules.py) support parametric `--prompt-profile` selection (`default`, `editorial` using neutral apparatus-criticus field names `editorial_note`/`justification` over the same 7 philological dimensions, and `infilling_only` / `--no-cot` omitting prose commentary). Local fallback is disabled (`--no-fallback`) for all remote/cloud LLMs to forbid silent degradation.
 
 ---
 
@@ -227,9 +227,9 @@ Frontier UB & Gemini 4 Neon (ICL)$^{\S}$ & excluded & excluded & excluded & excl
    ```bash
    make rag-eval-dataset-llm       # Qwen2.5-72B & Llama-3.3-70B (ICL k=4 + 0-shot 2x2 ablation)
    ```
-4. **Frontier Upper Bound Smoke-Test & Full Evaluation** *(paid cloud APIs; start with `--limit` & `--max-cost-usd`)*:
+4. **Frontier Upper Bound Smoke-Test & Full Evaluation** *(paid cloud APIs; start with `--limit`, `--max-cost-usd`, and `--prompt-profile editorial` on Anthropic)*:
    ```bash
-   make rag-eval-dataset-frontier RAG_TEST_FRONTIER_LIMIT=10 RAG_TEST_FRONTIER_MAX_COST_USD=5.0
+   make rag-eval-dataset-frontier RAG_TEST_FRONTIER_MODELS=anthropic/claude-opus-5-5 RAG_TEST_FRONTIER_PROMPT_PROFILE=editorial RAG_TEST_FRONTIER_WORKERS=1 RAG_TEST_FRONTIER_REQUEST_DELAY=1.0 RAG_TEST_FRONTIER_LIMIT=5 RAG_TEST_FRONTIER_MAX_COST_USD=2.0
    make rag-eval-dataset-frontier RAG_TEST_FRONTIER_MAX_COST_USD=120.0
    ```
 5. **Publication Figures Generation (`fig1`–`fig8` PNG 300 DPI + SVG)**:

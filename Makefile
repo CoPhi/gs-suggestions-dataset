@@ -805,6 +805,12 @@ RAG_TEST_LLM_OUTPUT_CSV ?= eval/results/rag_test_llm_predictions.csv
 RAG_TEST_FRONTIER_MODELS ?= anthropic/claude-opus-5-5,openai/gpt-6.2-astra
 RAG_TEST_FRONTIER_WORKERS ?= 3
 RAG_TEST_FRONTIER_REASONING_EFFORT ?= medium
+RAG_PROMPT_PROFILE ?= default
+RAG_GENERATE_COT ?= true
+RAG_TEST_FRONTIER_PROMPT_PROFILE ?= $(RAG_PROMPT_PROFILE)
+RAG_TEST_FRONTIER_GENERATE_COT ?= $(RAG_GENERATE_COT)
+RAG_TEST_FRONTIER_REQUEST_DELAY ?= 0
+RAG_TEST_FRONTIER_MAX_REFUSALS ?= 2
 RAG_TEST_FRONTIER_MAX_COST_USD ?=
 RAG_TEST_FRONTIER_LIMIT ?=
 RAG_TEST_FRONTIER_OUTPUT_MD ?= eval/results/rag_test_frontier_evaluation.md
@@ -847,8 +853,8 @@ rag:
 	@echo "   make rag-eval-dataset-oracle [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST)]"
 	@echo "   make rag-recompute-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST)]"
 	@echo "   make rag-eval-dataset-llm [RAG_TEST_LLM_MODELS=$(RAG_TEST_LLM_MODELS) RAG_ICL_DEMOS=$(RAG_ICL_DEMOS) RAG_LLM_ABLATE_ZEROSHOT=$(RAG_LLM_ABLATE_ZEROSHOT)]"
-	@echo "   make rag-eval-dataset-frontier [RAG_TEST_FRONTIER_MODELS=... RAG_TEST_FRONTIER_REASONING_EFFORT=$(RAG_TEST_FRONTIER_REASONING_EFFORT) RAG_ICL_DEMOS=$(RAG_ICL_DEMOS)]"
-	@echo "   make rag-recompute-dataset-frontier [RAG_TEST_FRONTIER_MODELS=...]"
+	@echo "   make rag-eval-dataset-frontier [RAG_TEST_FRONTIER_MODELS=... RAG_TEST_FRONTIER_PROMPT_PROFILE=default|editorial|infilling_only RAG_TEST_FRONTIER_GENERATE_COT=true|false]"
+	@echo "   make rag-recompute-dataset-frontier [RAG_TEST_FRONTIER_MODELS=... RAG_TEST_FRONTIER_PROMPT_PROFILE=$(RAG_TEST_FRONTIER_PROMPT_PROFILE)]"
 	@echo "   make rag-eval-split [RAG_LM=$(RAG_LM) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST) RAG_COMPILED_ICL_PATH=$(RAG_COMPILED_ICL_PATH)]"
 	@echo "   make rag-plot-dataset [RAG_PLOT_DIR=$(RAG_PLOT_DIR)]"
 	@echo ""
@@ -1028,6 +1034,8 @@ rag-eval-dataset-llm:
 		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
 		--no-fallback \
 		--workers $(RAG_TEST_LLM_WORKERS) \
+		--prompt-profile "$(RAG_PROMPT_PROFILE)" \
+		$(if $(filter false,$(RAG_GENERATE_COT)),--no-cot,) \
 		$(if $(filter true,$(RAG_TEST_SKIP_COMPILED)),--skip-compiled,) \
 		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
 		--output-md "$(RAG_TEST_LLM_OUTPUT_MD)" \
@@ -1049,6 +1057,10 @@ rag-eval-dataset-frontier:
 		--no-fallback \
 		--skip-compiled \
 		--workers $(RAG_TEST_FRONTIER_WORKERS) \
+		--prompt-profile "$(RAG_TEST_FRONTIER_PROMPT_PROFILE)" \
+		$(if $(filter false,$(RAG_TEST_FRONTIER_GENERATE_COT)),--no-cot,) \
+		--request-delay $(RAG_TEST_FRONTIER_REQUEST_DELAY) \
+		--max-consecutive-refusals $(RAG_TEST_FRONTIER_MAX_REFUSALS) \
 		$(if $(strip $(RAG_TEST_FRONTIER_REASONING_EFFORT)),--reasoning-effort "$(RAG_TEST_FRONTIER_REASONING_EFFORT)",) \
 		$(if $(strip $(RAG_TEST_FRONTIER_MAX_COST_USD)),--max-cost-usd $(RAG_TEST_FRONTIER_MAX_COST_USD),) \
 		$(if $(strip $(RAG_TEST_FRONTIER_LIMIT)),--limit $(RAG_TEST_FRONTIER_LIMIT),) \
@@ -1071,6 +1083,8 @@ rag-recompute-dataset-frontier:
 		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
 		--skip-compiled \
 		--recompute-only \
+		--prompt-profile "$(RAG_TEST_FRONTIER_PROMPT_PROFILE)" \
+		$(if $(filter false,$(RAG_TEST_FRONTIER_GENERATE_COT)),--no-cot,) \
 		$(if $(strip $(RAG_TEST_FRONTIER_REASONING_EFFORT)),--reasoning-effort "$(RAG_TEST_FRONTIER_REASONING_EFFORT)",) \
 		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
 		--output-md "$(RAG_TEST_FRONTIER_OUTPUT_MD)" \
@@ -1110,6 +1124,8 @@ rag-predict:
 		--lm "$(RAG_LM)" \
 		--backend "$(RAG_BACKEND)" \
 		--top-k-passages $(RAG_TOP_K_PASSAGES) \
+		--prompt-profile "$(RAG_PROMPT_PROFILE)" \
+		$(if $(filter false,$(RAG_GENERATE_COT)),--no-cot,) \
 		$(if $(strip $(RAG_CATEGORIES)),--category $(RAG_CATEGORIES),) \
 		$(if $(strip $(RAG_COMPILED_PATH)),--compiled-path "$(RAG_COMPILED_PATH)",) \
 		$(if $(strip $(RAG_DEMOS_JSON)),--demos-json "$(RAG_DEMOS_JSON)",)
