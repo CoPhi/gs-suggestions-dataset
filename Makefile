@@ -109,7 +109,7 @@ endif
         sweep sweep-agent sweep-best \
         dataset-herc dataset-eval dataset-train dataset-tlg dataset-all dataset-dry-run \
         ithaca ithaca-setup ithaca-data ithaca-train ithaca-hpo-nsga2 ithaca-pareto ithaca-pareto-train ithaca-compare ithaca-publish \
-        rag rag-import-selection rag-index rag-compile rag-compile-dataset rag-eval rag-eval-abs rag-audit-dataset rag-eval-retrieval rag-eval-dataset rag-recompute-dataset rag-eval-dataset-llm rag-eval-dataset-frontier rag-recompute-dataset-frontier rag-eval-split rag-plot-dataset rag-predict rag-logs \
+        rag rag-import-selection rag-index rag-compile rag-compile-dataset rag-eval rag-eval-abs rag-audit-dataset rag-eval-retrieval rag-eval-dataset rag-recompute-dataset rag-eval-dataset-llm rag-eval-dataset-frontier rag-recompute-dataset-frontier rag-eval-split rag-plot-dataset rag-export-latex rag-predict rag-logs \
         export-ngrams tlg-wordlist
 
 # ---------------------------------------------------------
@@ -816,6 +816,7 @@ RAG_PREDICT_REASONING_EFFORT ?= $(RAG_REASONING_EFFORT)
 RAG_DSPY_CACHE ?=
 RAG_TEST_FRONTIER_REQUEST_DELAY ?= 0
 RAG_TEST_FRONTIER_MAX_REFUSALS ?= 2
+RAG_TEST_FRONTIER_MAX_TOTAL_REFUSALS ?= 3
 RAG_TEST_FRONTIER_MAX_COST_USD ?=
 RAG_TEST_FRONTIER_LIMIT ?=
 RAG_TEST_FRONTIER_OUTPUT_MD ?= eval/results/rag_test_frontier_evaluation.md
@@ -828,6 +829,7 @@ RAG_TEST_RETRIEVAL_OUTPUT_MD ?= eval/results/rag_test_retrieval_evaluation.md
 RAG_TEST_RETRIEVAL_OUTPUT_JSON ?= eval/results/rag_test_retrieval_evaluation.json
 RAG_PLOT_INPUTS ?= eval/results/rag_test_evaluation.json,eval/results/rag_test_llm_evaluation.json,eval/results/rag_test_frontier_evaluation.json
 RAG_PLOT_DIR ?= eval/results/plots
+RAG_LATEX_OUTPUT ?= eval/results/latex_tables.tex
 RAG_TEXT ?= Ἆρες Ἆρες βροτολοιγὲ μιαιφόνε τειχεσιβ[....]
 RAG_LOG_FILE ?= logs/dspy_conversations.jsonl
 RAG_LOG_LAST ?= 5
@@ -862,6 +864,7 @@ rag:
 	@echo "   make rag-recompute-dataset-frontier [RAG_TEST_FRONTIER_MODELS=... RAG_TEST_FRONTIER_PROMPT_PROFILE=$(RAG_TEST_FRONTIER_PROMPT_PROFILE)]"
 	@echo "   make rag-eval-split [RAG_LM=$(RAG_LM) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST) RAG_COMPILED_ICL_PATH=$(RAG_COMPILED_ICL_PATH)]"
 	@echo "   make rag-plot-dataset [RAG_PLOT_DIR=$(RAG_PLOT_DIR)]"
+	@echo "   make rag-export-latex [RAG_LATEX_OUTPUT=$(RAG_LATEX_OUTPUT)]"
 	@echo ""
 	@echo "4. Test di inferenza interattiva da terminale:"
 	@echo "   make rag-predict RAG_TEXT=\"$(RAG_TEXT)\" [RAG_LM=$(RAG_LM)]"
@@ -1067,6 +1070,7 @@ rag-eval-dataset-frontier:
 		$(if $(strip $(RAG_TEST_FRONTIER_PROMPT_PROFILE)),,$(if $(filter false,$(RAG_TEST_FRONTIER_GENERATE_COT)),--no-cot,$(if $(filter true,$(RAG_TEST_FRONTIER_GENERATE_COT)),--cot,))) \
 		--request-delay $(RAG_TEST_FRONTIER_REQUEST_DELAY) \
 		--max-consecutive-refusals $(RAG_TEST_FRONTIER_MAX_REFUSALS) \
+		--max-total-refusals $(RAG_TEST_FRONTIER_MAX_TOTAL_REFUSALS) \
 		$(if $(filter true,$(RAG_DSPY_CACHE)),--cache,$(if $(filter false,$(RAG_DSPY_CACHE)),--no-cache,)) \
 		$(if $(strip $(RAG_TEST_FRONTIER_REASONING_EFFORT)),--reasoning-effort "$(RAG_TEST_FRONTIER_REASONING_EFFORT)",) \
 		$(if $(strip $(RAG_TEST_FRONTIER_MAX_COST_USD)),--max-cost-usd $(RAG_TEST_FRONTIER_MAX_COST_USD),) \
@@ -1124,6 +1128,15 @@ rag-plot-dataset:
 		--inputs "$(RAG_PLOT_INPUTS)" \
 		--retrieval-input "$(RAG_TEST_RETRIEVAL_OUTPUT_JSON)" \
 		--output-dir "$(RAG_PLOT_DIR)"
+
+rag-export-latex:
+	@echo "=== Esportazione Tabelle Benchmark N=500 in LaTeX -> [$(RAG_LATEX_OUTPUT)] ==="
+	uv run --no-sync python -m scripts.export_latex_tables \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--retrieval-json "$(RAG_TEST_RETRIEVAL_OUTPUT_JSON)" \
+		--local-json "$(RAG_TEST_OUTPUT_JSON)" \
+		--llm-json "$(RAG_TEST_LLM_OUTPUT_JSON)" \
+		--output "$(RAG_LATEX_OUTPUT)"
 
 rag-predict:
 	@echo "=== Inferenza Text-Infilling DSPy RAG con [$(RAG_LM)] ==="
