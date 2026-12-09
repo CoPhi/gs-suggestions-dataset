@@ -1034,3 +1034,455 @@ def test_anthropic_max_tokens_preserved_when_reasoning_none(monkeypatch: pytest.
     assert eff_temp == 0.2
     assert extra == {}
     assert norm == "none"
+
+
+def test_infilling_only_signature_has_7_dimensions_without_cot_triggers():
+    from models.rag.signatures import GreekInfillingOnlySignature, InfillingOnlyCandidate
+
+    doc = (GreekInfillingOnlySignature.__doc__ or "").lower()
+    # Copre i 7 assi filologici per guidare il reasoning interno senza attivare classificatori CoT
+    for expected_cue in (
+        "spaziale",
+        "paleografico-testuali",
+        "grammaticale",
+        "attestazioni",
+        "micro-contesto",
+        "integrazioni plausibili",
+        "motivazione",
+    ):
+        assert expected_cue in doc
+
+    blob = " ".join(
+        [
+            doc,
+            *GreekInfillingOnlySignature.output_fields.keys(),
+            *(
+                f.json_schema_extra.get("desc", "")
+                for f in GreekInfillingOnlySignature.fields.values()
+                if isinstance(f.json_schema_extra, dict)
+            ),
+            json.dumps(InfillingOnlyCandidate.model_json_schema(), ensure_ascii=False),
+        ]
+    ).lower()
+    for forbidden in (
+        "cot",
+        "macro cot",
+        "micro cot",
+        "philological_reasoning",
+        "ragionamento",
+        "chain-of-thought",
+        '"minimum"',
+        '"maximum"',
+    ):
+        assert forbidden not in blob
+    assert list(GreekInfillingOnlySignature.output_fields.keys()) == ["candidates"]
+
+
+def test_frontier_defaults_and_env_overrides_for_cot_effort_and_cache(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from models.rag.lm import (
+        is_frontier_execution,
+        resolve_dspy_cache_enabled,
+        resolve_frontier_reasoning_effort,
+    )
+    from models.rag.signatures import resolve_prompt_profile
+
+    _clear_lm_cache()
+    for env_name in (
+        "RAG_API_BASE",
+        "RAG_REASONING_EFFORT",
+        "RAG_FRONTIER_REASONING_EFFORT",
+        "RAG_FRONTIER_PROMPT_PROFILE",
+        "RAG_FRONTIER_GENERATE_COT",
+        "RAG_DSPY_CACHE",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    # 1. Rilevamento esecuzione frontier vs open/local
+    assert is_frontier_execution("anthropic/claude-opus-5-5", "auto") is True
+    assert is_frontier_execution("openai/gpt-6.2-astra", "cloud_api") is True
+    assert is_frontier_execution("openai/local-vllm", "openai_compatible") is False
+    assert is_frontier_execution("Qwen/Qwen2.5-72B-Instruct", "auto") is False
+    monkeypatch.setenv("RAG_API_BASE", "http://localhost:8001/v1")
+    assert is_frontier_execution("openai/local-vllm", "auto") is False
+    monkeypatch.delenv("RAG_API_BASE", raising=False)
+
+    # 2. Default frontier CoT='infilling_only', open='default', più override env ed espliciti
+    assert resolve_prompt_profile(None, None, is_frontier=False) == "default"
+    assert resolve_prompt_profile(None, None, is_frontier=True) == "infilling_only"
+    assert resolve_prompt_profile(None, True, is_frontier=True) == "default"
+    assert resolve_prompt_profile("default", None, is_frontier=True) == "default"
+    assert resolve_prompt_profile("editorial", None, is_frontier=True) == "editorial"
+
+    monkeypatch.setenv("RAG_FRONTIER_GENERATE_COT", "true")
+    assert resolve_prompt_profile(None, None, is_frontier=True) == "default"
+    monkeypatch.delenv("RAG_FRONTIER_GENERATE_COT", raising=False)
+    monkeypatch.setenv("RAG_FRONTIER_PROMPT_PROFILE", "editorial")
+    assert resolve_prompt_profile(None, None, is_frontier=True) == "editorial"
+    monkeypatch.delenv("RAG_FRONTIER_PROMPT_PROFILE", raising=False)
+
+    # 3. Default frontier reasoning_effort='medium', non-frontier=None, più override env/espliciti
+    assert resolve_frontier_reasoning_effort("anthropic/claude-opus-5-5", "auto") == "medium"
+    assert resolve_frontier_reasoning_effort("Qwen/Qwen2.5-72B-Instruct", "auto") is None
+    assert resolve_frontier_reasoning_effort("anthropic/claude-opus-5-5", "cloud_api", "none") == "none"
+    monkeypatch.setenv("RAG_FRONTIER_REASONING_EFFORT", "high")
+    assert resolve_frontier_reasoning_effort("openai/gpt-6.2-astra", "cloud_api") == "high"
+    monkeypatch.setenv("RAG_REASONING_EFFORT", "low")
+    assert resolve_frontier_reasoning_effort("openai/gpt-6.2-astra", "cloud_api") == "low"
+    monkeypatch.delenv("RAG_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("RAG_FRONTIER_REASONING_EFFORT", raising=False)
+
+    # 4. Cache DSPy parametrica + isolamento cache key in _LM_INSTANCES
+    assert resolve_dspy_cache_enabled(None, default=True) is True
+    assert resolve_dspy_cache_enabled(None, default=False) is False
+    assert resolve_dspy_cache_enabled(False, default=True) is False
+    monkeypatch.setenv("RAG_DSPY_CACHE", "false")
+    assert resolve_dspy_cache_enabled(None, default=True) is False
+    monkeypatch.setenv("RAG_DSPY_CACHE", "true")
+    assert resolve_dspy_cache_enabled(None, default=False) is True
+    monkeypatch.delenv("RAG_DSPY_CACHE", raising=False)
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    lm_cached = build_dspy_lm(
+        checkpoint="anthropic/claude-opus-5-5",
+        backend="cloud_api",
+        cache=True,
+        reasoning_effort="medium",
+    )
+    lm_uncached = build_dspy_lm(
+        checkpoint="anthropic/claude-opus-5-5",
+        backend="cloud_api",
+        cache=False,
+        reasoning_effort="medium",
+    )
+    assert lm_cached is not lm_uncached
+    assert lm_cached.cache is True
+    assert lm_uncached.cache is False
+
+
+def test_fill_mask_rag_frontier_defaults_suppress_synthetic_cot_and_keep_medium_effort(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    for env_name in (
+        "RAG_REASONING_EFFORT",
+        "RAG_FRONTIER_REASONING_EFFORT",
+        "RAG_FRONTIER_PROMPT_PROFILE",
+        "RAG_FRONTIER_GENERATE_COT",
+        "RAG_DSPY_CACHE",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    retriever = _build_mini_retriever()
+    captured_build_kwargs: list[dict] = []
+
+    class _FrontierMockEngine:
+        def complete(self, request) -> Response:
+            prompt_blob = str(request.messages)
+            if "editorial_note" in prompt_blob:
+                body = (
+                    "[[ ## editorial_note ## ]]\n"
+                    "Nota editoriale visibile.\n\n"
+                    "[[ ## candidates ## ]]\n"
+                    '[{"supplement": "ψυχῆς", "confidence": 0.94, "justification": "Genitivo attestato."}]\n\n'
+                    "[[ ## completed ## ]]\n"
+                )
+            elif "philological_reasoning" in prompt_blob:
+                body = (
+                    "[[ ## philological_reasoning ## ]]\n"
+                    "CoT visibile esplicita.\n\n"
+                    "[[ ## candidates ## ]]\n"
+                    '[{"supplement": "ψυχῆς", "confidence": 0.94, "rationale": "Genitivo con CoT."}]\n\n'
+                    "[[ ## completed ## ]]\n"
+                )
+            else:
+                body = (
+                    "[[ ## candidates ## ]]\n"
+                    '[{"supplement": "ψυχῆς", "confidence": 0.94}]\n\n'
+                    "[[ ## completed ## ]]\n"
+                )
+            return Response(
+                id="mock-frontier-def",
+                model="anthropic/claude-opus-5-5",
+                message=Message.assistant([TextPart(body)]),
+                finish_reason="stop",
+                usage=Usage(input_tokens=100, output_tokens=20, total_tokens=120),
+            )
+
+        def stream(self, request):
+            return response_to_events(self.complete(request))
+
+        def close(self) -> None:
+            pass
+
+    def _fake_build_dspy_lm(**kwargs):
+        captured_build_kwargs.append(dict(kwargs))
+        return dspy.LM(
+            model=kwargs["checkpoint"],
+            cache=bool(kwargs.get("cache", True)),
+            reasoning_effort=kwargs.get("reasoning_effort"),
+            engine=_FrontierMockEngine(),
+        )
+
+    with patch("models.rag.inference.build_dspy_lm", side_effect=_fake_build_dspy_lm):
+        # 1. Default frontier: infilling_only + reasoning_effort="medium" + cache=True, zero testi fallback CoT
+        preds_def, det_def = fill_mask_rag(
+            text="Πλάτων περὶ [.....] καὶ ἀληθείας",
+            checkpoint="anthropic/claude-opus-5-5",
+            backend="cloud_api",
+            retriever=retriever,
+            K=5,
+            return_details=True,
+            allow_local_fallback=False,
+        )
+        assert preds_def[0][0] == "ψυχησ"
+        assert det_def["prompt_profile"] == "infilling_only"
+        assert det_def["reasoning_effort"] == "medium"
+        assert det_def["philological_reasoning"] == ""
+        assert det_def["candidate_rationales"] == {}
+        assert det_def["retrieved_passages"]
+        assert "ψυχησ" in det_def["candidate_attestations"]
+        assert "ψυχησ" in det_def["tlg_attestations"]
+        assert captured_build_kwargs[-1]["reasoning_effort"] == "medium"
+        assert captured_build_kwargs[-1]["cache"] is True
+
+        # 2. Override espliciti: generate_cot=True, use_cache=False, prompt_profile='editorial'
+        _, det_cot = fill_mask_rag(
+            text="Πλάτων περὶ [.....] καὶ ἀληθείας",
+            checkpoint="anthropic/claude-opus-5-5",
+            backend="cloud_api",
+            retriever=retriever,
+            K=5,
+            generate_cot=True,
+            use_cache=False,
+            return_details=True,
+            allow_local_fallback=False,
+        )
+        assert det_cot["prompt_profile"] == "default"
+        assert "CoT visibile esplicita." in det_cot["philological_reasoning"]
+        assert "Genitivo con CoT." in det_cot["candidate_rationales"]["ψυχησ"]
+        assert captured_build_kwargs[-1]["cache"] is False
+
+        _, det_ed = fill_mask_rag(
+            text="Πλάτων περὶ [.....] καὶ ἀληθείας",
+            checkpoint="anthropic/claude-opus-5-5",
+            backend="cloud_api",
+            retriever=retriever,
+            K=5,
+            prompt_profile="editorial",
+            reasoning_effort="high",
+            return_details=True,
+            allow_local_fallback=False,
+        )
+        assert det_ed["prompt_profile"] == "editorial"
+        assert det_ed["reasoning_effort"] == "high"
+        assert "Nota editoriale visibile." in det_ed["philological_reasoning"]
+        assert captured_build_kwargs[-1]["reasoning_effort"] == "high"
+
+
+def test_evaluation_frontier_defaults_and_dspy_cache_disabled_without_breaking_run_sig(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    for env_name in (
+        "RAG_REASONING_EFFORT",
+        "RAG_FRONTIER_REASONING_EFFORT",
+        "RAG_FRONTIER_PROMPT_PROFILE",
+        "RAG_FRONTIER_GENERATE_COT",
+        "RAG_DSPY_CACHE",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    csv_path = tmp_path / "mini_frontier_defaults.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "ID,Difficoltà,Provenienza,Frammento Testuale,Supplemento Caretteri,Supplemento Parole,Integrazioni plausibili alternative,Spazio in Lacuna,Fenomeni Paleografici,Grammatica e Sintassi,Attestazione e Luoghi Paralleli,Confronto con il contesto micro e macro della fonte,Motivazione Principale per la scelta",
+                'gs-1,1,PHerc. 1020 Col. 1,"Πλάτων περὶ *....* λέγει",ψυχη,ψυχῆ,,,,"sostantivo",TLG,contesto,"spazio"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    retriever = _build_mini_retriever()
+    seen_calls: list[dict] = []
+
+    def _fake_eval_fill_mask(**kwargs):
+        seen_calls.append(dict(kwargs))
+        return (
+            [("ψυχη", 0.95)],
+            {
+                "philological_reasoning": "",
+                "retrieved_passages": [],
+                "candidate_attestations": {},
+                "word_prefix": "",
+                "word_suffix": "",
+                "effective_backend": "cloud_api",
+                "effective_model": kwargs["checkpoint"],
+                "fallback_triggered": False,
+                "latency_ms": 50.0,
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15, "cost_usd": 0.001, "lm_calls": 1, "cache_hits": 0},
+            },
+        )
+
+    ckpt_dir = tmp_path / "ckpts_def"
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=_fake_eval_fill_mask):
+        report = evaluate_models_on_rag_test_dataset(
+            csv_path=csv_path,
+            models=["anthropic/claude-opus-5-5"],
+            backend="cloud_api",
+            retriever=retriever,
+            subset_size=1,
+            subset_manifest_path=tmp_path / "subset.json",
+            audit_md_path=tmp_path / "audit.md",
+            checkpoint_dir=ckpt_dir,
+            include_no_rag=False,
+            workers=1,
+        )
+
+    assert report["prompt_profile"] == "infilling_only"
+    assert report["reasoning_effort"] == "medium"
+    assert report["dspy_cache_enabled"] is False
+    assert seen_calls[0]["prompt_profile"] == "infilling_only"
+    assert seen_calls[0]["reasoning_effort"] == "medium"
+    assert seen_calls[0]["use_cache"] is False
+
+    rec = json.loads((ckpt_dir / "anthropic_claude-opus-5-5__with_rag.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert rec["run_signature"]["prompt_profile"] == "infilling_only"
+    assert rec["run_signature"]["reasoning_effort"] == "medium"
+    # La cache DSPy non entra in run_signature così i checkpoint storici restano compatibili
+    assert "use_cache" not in rec["run_signature"]
+    assert "dspy_cache_enabled" not in rec["run_signature"]
+
+    # Override esplicito a `default` + `use_cache=True` propagato correttamente ai frontier
+    seen_calls.clear()
+    with patch("models.rag.evaluation.fill_mask_rag", side_effect=_fake_eval_fill_mask):
+        override_report = evaluate_models_on_rag_test_dataset(
+            csv_path=csv_path,
+            models=["anthropic/claude-opus-5-5"],
+            backend="cloud_api",
+            retriever=retriever,
+            subset_size=1,
+            subset_manifest_path=tmp_path / "subset.json",
+            audit_md_path=tmp_path / "audit.md",
+            checkpoint_dir=tmp_path / "ckpts_override",
+            include_no_rag=False,
+            workers=1,
+            prompt_profile="default",
+            use_cache=True,
+        )
+    assert override_report["prompt_profile"] == "default"
+    assert override_report["dspy_cache_enabled"] is True
+    assert seen_calls[0]["prompt_profile"] == "default"
+    assert seen_calls[0]["use_cache"] is True
+
+
+def test_api_predictions_cot_and_reasoning_effort_overrides():
+    from bson import ObjectId
+    from unittest.mock import AsyncMock, MagicMock
+
+    from backend.api.models import ModelType
+    from backend.api.routes.predictions import get_service
+    from backend.api.services.suggestions_service import SuggestionsService
+
+    rag_model = RAGModel(
+        CHECKPOINT="anthropic/claude-opus-5-5",
+        BACKEND="cloud_api",
+        PROMPT_PROFILE="editorial",
+        GENERATE_COT=True,
+        REASONING_EFFORT="high",
+        TYPE="RAG",
+    )
+    assert rag_model.PROMPT_PROFILE == "editorial"
+    assert rag_model.GENERATE_COT is True
+    assert rag_model.REASONING_EFFORT == "high"
+
+    model_oid = ObjectId()
+    mock_collection = MagicMock()
+    mock_collection.find_one = AsyncMock(
+        return_value={
+            "_id": model_oid,
+            "CHECKPOINT": "anthropic/claude-opus-5-5",
+            "BACKEND": "cloud_api",
+            "TOP_K_PASSAGES": 5,
+            "PROMPT_PROFILE": "editorial",
+            "REASONING_EFFORT": "high",
+            "TYPE": ModelType.RAG,
+        }
+    )
+    service = SuggestionsService(db_collection=mock_collection, gridfs=MagicMock())
+    app.dependency_overrides[get_service] = lambda: service
+
+    captured_calls: list[dict] = []
+
+    def _fake_api_rag(**kwargs):
+        captured_calls.append(dict(kwargs))
+        return (
+            [("με", 0.91)],
+            {
+                "philological_reasoning": "",
+                "retrieved_passages": [],
+                "all_retrieved_passages": [],
+                "candidate_attestations": {},
+                "candidate_rationales": {},
+                "tlg_attestations": {"με": {"tlg_attested": True, "reconstructed_word": "πλημμελῶν"}},
+            },
+        )
+
+    try:
+        client = TestClient(app)
+        with patch("models.rag.inference.fill_mask_rag", side_effect=_fake_api_rag):
+            # 1. Senza query param: eredita PROMPT_PROFILE e REASONING_EFFORT dal modello
+            r1 = client.get(
+                "/predictions",
+                params={
+                    "model_id": str(model_oid),
+                    "context": "εἰ μόνοϲ ὁ πλημ[..]λῶν λαλεῖν",
+                    "num_predictions": 5,
+                },
+            )
+            assert r1.status_code == 200
+            assert captured_calls[-1]["prompt_profile"] == "editorial"
+            assert captured_calls[-1]["reasoning_effort"] == "high"
+            assert "generate_cot" not in captured_calls[-1]
+
+            # 2. Con query param su /predictions/batch: i parametri HTTP sovrascrivono il modello
+            r2 = client.get(
+                "/predictions/batch",
+                params={
+                    "model_ids": str(model_oid),
+                    "context": "εἰ μόνοϲ ὁ πλημ[..]λῶν λαλεῖν",
+                    "num_predictions": 5,
+                    "prompt_profile": "infilling_only",
+                    "generate_cot": "false",
+                    "reasoning_effort": "medium",
+                },
+            )
+            assert r2.status_code == 200
+            assert captured_calls[-1]["prompt_profile"] == "infilling_only"
+            assert captured_calls[-1]["generate_cot"] is False
+            assert captured_calls[-1]["reasoning_effort"] == "medium"
+
+            # 3. Modello senza campi salvati né query param: lascia decidere ai default tier in fill_mask_rag
+            mock_collection.find_one = AsyncMock(
+                return_value={
+                    "_id": model_oid,
+                    "CHECKPOINT": "anthropic/claude-opus-5-5",
+                    "BACKEND": "cloud_api",
+                    "TOP_K_PASSAGES": 5,
+                    "TYPE": ModelType.RAG,
+                }
+            )
+            r3 = client.get(
+                "/predictions",
+                params={
+                    "model_id": str(model_oid),
+                    "context": "εἰ μόνοϲ ὁ πλημ[..]λῶν λαλεῖν",
+                    "num_predictions": 5,
+                },
+            )
+            assert r3.status_code == 200
+            assert "prompt_profile" not in captured_calls[-1]
+            assert "generate_cot" not in captured_calls[-1]
+            assert "reasoning_effort" not in captured_calls[-1]
+    finally:
+        app.dependency_overrides.clear()

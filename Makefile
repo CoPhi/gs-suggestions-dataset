@@ -805,10 +805,15 @@ RAG_TEST_LLM_OUTPUT_CSV ?= eval/results/rag_test_llm_predictions.csv
 RAG_TEST_FRONTIER_MODELS ?= anthropic/claude-opus-5-5,openai/gpt-6.2-astra
 RAG_TEST_FRONTIER_WORKERS ?= 3
 RAG_TEST_FRONTIER_REASONING_EFFORT ?= medium
+RAG_REASONING_EFFORT ?=
 RAG_PROMPT_PROFILE ?= default
 RAG_GENERATE_COT ?= true
-RAG_TEST_FRONTIER_PROMPT_PROFILE ?= $(RAG_PROMPT_PROFILE)
+RAG_TEST_FRONTIER_PROMPT_PROFILE ?=
 RAG_TEST_FRONTIER_GENERATE_COT ?= false
+RAG_PREDICT_PROMPT_PROFILE ?=
+RAG_PREDICT_GENERATE_COT ?=
+RAG_PREDICT_REASONING_EFFORT ?= $(RAG_REASONING_EFFORT)
+RAG_DSPY_CACHE ?=
 RAG_TEST_FRONTIER_REQUEST_DELAY ?= 0
 RAG_TEST_FRONTIER_MAX_REFUSALS ?= 2
 RAG_TEST_FRONTIER_MAX_COST_USD ?=
@@ -1036,6 +1041,7 @@ rag-eval-dataset-llm:
 		--workers $(RAG_TEST_LLM_WORKERS) \
 		--prompt-profile "$(RAG_PROMPT_PROFILE)" \
 		$(if $(filter false,$(RAG_GENERATE_COT)),--no-cot,) \
+		$(if $(filter true,$(RAG_DSPY_CACHE)),--cache,$(if $(filter false,$(RAG_DSPY_CACHE)),--no-cache,)) \
 		$(if $(filter true,$(RAG_TEST_SKIP_COMPILED)),--skip-compiled,) \
 		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
 		--output-md "$(RAG_TEST_LLM_OUTPUT_MD)" \
@@ -1057,10 +1063,11 @@ rag-eval-dataset-frontier:
 		--no-fallback \
 		--skip-compiled \
 		--workers $(RAG_TEST_FRONTIER_WORKERS) \
-		--prompt-profile "$(RAG_TEST_FRONTIER_PROMPT_PROFILE)" \
-		$(if $(filter false,$(RAG_TEST_FRONTIER_GENERATE_COT)),--no-cot,) \
+		$(if $(strip $(RAG_TEST_FRONTIER_PROMPT_PROFILE)),--prompt-profile "$(RAG_TEST_FRONTIER_PROMPT_PROFILE)",) \
+		$(if $(strip $(RAG_TEST_FRONTIER_PROMPT_PROFILE)),,$(if $(filter false,$(RAG_TEST_FRONTIER_GENERATE_COT)),--no-cot,$(if $(filter true,$(RAG_TEST_FRONTIER_GENERATE_COT)),--cot,))) \
 		--request-delay $(RAG_TEST_FRONTIER_REQUEST_DELAY) \
 		--max-consecutive-refusals $(RAG_TEST_FRONTIER_MAX_REFUSALS) \
+		$(if $(filter true,$(RAG_DSPY_CACHE)),--cache,$(if $(filter false,$(RAG_DSPY_CACHE)),--no-cache,)) \
 		$(if $(strip $(RAG_TEST_FRONTIER_REASONING_EFFORT)),--reasoning-effort "$(RAG_TEST_FRONTIER_REASONING_EFFORT)",) \
 		$(if $(strip $(RAG_TEST_FRONTIER_MAX_COST_USD)),--max-cost-usd $(RAG_TEST_FRONTIER_MAX_COST_USD),) \
 		$(if $(strip $(RAG_TEST_FRONTIER_LIMIT)),--limit $(RAG_TEST_FRONTIER_LIMIT),) \
@@ -1083,8 +1090,8 @@ rag-recompute-dataset-frontier:
 		--gap-len-mode "$(RAG_TEST_GAP_LEN_MODE)" \
 		--skip-compiled \
 		--recompute-only \
-		--prompt-profile "$(RAG_TEST_FRONTIER_PROMPT_PROFILE)" \
-		$(if $(filter false,$(RAG_TEST_FRONTIER_GENERATE_COT)),--no-cot,) \
+		$(if $(strip $(RAG_TEST_FRONTIER_PROMPT_PROFILE)),--prompt-profile "$(RAG_TEST_FRONTIER_PROMPT_PROFILE)",) \
+		$(if $(strip $(RAG_TEST_FRONTIER_PROMPT_PROFILE)),,$(if $(filter false,$(RAG_TEST_FRONTIER_GENERATE_COT)),--no-cot,$(if $(filter true,$(RAG_TEST_FRONTIER_GENERATE_COT)),--cot,))) \
 		$(if $(strip $(RAG_TEST_FRONTIER_REASONING_EFFORT)),--reasoning-effort "$(RAG_TEST_FRONTIER_REASONING_EFFORT)",) \
 		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
 		--output-md "$(RAG_TEST_FRONTIER_OUTPUT_MD)" \
@@ -1105,6 +1112,7 @@ rag-eval-split:
 		--no-fallback \
 		--workers $(RAG_TEST_LLM_WORKERS) \
 		$(if $(filter true,$(RAG_SKIP_NO_RAG)),--skip-no-rag,) \
+		$(if $(filter true,$(RAG_DSPY_CACHE)),--cache,$(if $(filter false,$(RAG_DSPY_CACHE)),--no-cache,)) \
 		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
 		--output-md "$(RAG_SPLIT_OUTPUT_MD)" \
 		--output-csv "$(RAG_SPLIT_OUTPUT_CSV)" \
@@ -1124,8 +1132,10 @@ rag-predict:
 		--lm "$(RAG_LM)" \
 		--backend "$(RAG_BACKEND)" \
 		--top-k-passages $(RAG_TOP_K_PASSAGES) \
-		--prompt-profile "$(RAG_PROMPT_PROFILE)" \
-		$(if $(filter false,$(RAG_GENERATE_COT)),--no-cot,) \
+		$(if $(strip $(RAG_PREDICT_PROMPT_PROFILE)),--prompt-profile "$(RAG_PREDICT_PROMPT_PROFILE)",) \
+		$(if $(strip $(RAG_PREDICT_PROMPT_PROFILE)),,$(if $(filter false,$(RAG_PREDICT_GENERATE_COT)),--no-cot,$(if $(filter true,$(RAG_PREDICT_GENERATE_COT)),--cot,))) \
+		$(if $(strip $(RAG_PREDICT_REASONING_EFFORT)),--reasoning-effort "$(RAG_PREDICT_REASONING_EFFORT)",) \
+		$(if $(filter true,$(RAG_DSPY_CACHE)),--cache,$(if $(filter false,$(RAG_DSPY_CACHE)),--no-cache,)) \
 		$(if $(strip $(RAG_CATEGORIES)),--category $(RAG_CATEGORIES),) \
 		$(if $(strip $(RAG_COMPILED_PATH)),--compiled-path "$(RAG_COMPILED_PATH)",) \
 		$(if $(strip $(RAG_DEMOS_JSON)),--demos-json "$(RAG_DEMOS_JSON)",)
