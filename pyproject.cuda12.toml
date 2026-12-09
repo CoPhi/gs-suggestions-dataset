@@ -1,10 +1,12 @@
-# Variante di pyproject.toml per macchine remote Linux x86_64 con driver CUDA 12.5.
+# Variante di pyproject.toml per macchine remote Linux con driver CUDA 12.5
+# (`x86_64` via `cu124`, `aarch64` come `ampere-1` NVIDIA A100 via `cu126`).
 # PyPI distribuisce di default wheel torch con runtime CUDA 13 (cu13), incompatibili
-# con driver CUDA 12.5; l'indice esplicito cu124 forza torch==2.6.0+cu124 (compatibile).
+# con driver CUDA 12.5.
 #
-# Uso sulla macchina remota:
+# Uso sulla macchina remota (se /home ha poco spazio, usa UV_CACHE_DIR su /tmp):
 #   cp pyproject.cuda12.toml pyproject.toml
-#   uv lock && uv sync
+#   UV_CACHE_DIR=/tmp/uv-cache-$USER uv lock
+#   UV_CACHE_DIR=/tmp/uv-cache-$USER uv sync
 
 [project]
 name = "gs-suggestions-dataset"
@@ -39,18 +41,24 @@ dependencies = [
 [tool.uv]
 package = false
 
-# Indice esplicito PyTorch CUDA 12.4 per evitare che uv risolva le wheel cu13 da PyPI
+# Indici espliciti PyTorch CUDA 12.x per evitare che uv risolva le wheel cu13 da PyPI
 [[tool.uv.index]]
 name = "pytorch-cu124"
 url = "https://download.pytorch.org/whl/cu124"
 explicit = true
 
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
 [tool.uv.sources]
 maat = { path = "packages/maat", editable = true }
 hcb_infilling = { path = "packages/hcb_infilling", editable = true }
-# Pin dell'indice cu124 solo su Linux x86_64 (la macchina remota GPU)
+# Pin dell'indice CUDA 12 differenziato per architettura (`x86_64` -> cu124, `aarch64` -> cu126)
 torch = [
     { index = "pytorch-cu124", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+    { index = "pytorch-cu126", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
 ]
 
 [tool.uv.build-backend]
