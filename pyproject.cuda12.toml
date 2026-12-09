@@ -1,0 +1,99 @@
+# Variante di pyproject.toml per macchine remote Linux x86_64 con driver CUDA 12.5.
+# PyPI distribuisce di default wheel torch con runtime CUDA 13 (cu13), incompatibili
+# con driver CUDA 12.5; l'indice esplicito cu124 forza torch==2.6.0+cu124 (compatibile).
+#
+# Uso sulla macchina remota:
+#   cp pyproject.cuda12.toml pyproject.toml
+#   uv lock && uv sync
+
+[project]
+name = "gs-suggestions-dataset"
+version = "0.12.0"
+description = ""
+authors = [{ name = "Gabriele", email = "gabrielegiannessi@gmail.com" }]
+requires-python = ">=3.12,<3.13"
+readme = "README.md"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "hcb_infilling",
+    "nltk>=3.9.1,<4",
+    "fastapi>=0.115.11,<0.116",
+    "uvicorn>=0.34.0,<0.35",
+    "transformers>=5.5.4,<6",
+    "pymongo>=4.11.3,<5",
+    "torch>=2.6.0,<3",
+    "python-dotenv>=1.1.0,<2",
+    "requests>=2.31.0",
+    "numpy>=1.26.4",
+    "tqdm>=4.67.3",
+    "huggingface-hub>=1.10.2",
+    "pydantic>=2.12.5",
+    "jax>=0.4.30",
+    "flax>=0.8.0",
+    "dspy>=3.4.0",
+]
+
+[tool.uv]
+package = false
+
+# Indice esplicito PyTorch CUDA 12.4 per evitare che uv risolva le wheel cu13 da PyPI
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.uv.sources]
+maat = { path = "packages/maat", editable = true }
+hcb_infilling = { path = "packages/hcb_infilling", editable = true }
+# Pin dell'indice cu124 solo su Linux x86_64 (la macchina remota GPU)
+torch = [
+    { index = "pytorch-cu124", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+
+[tool.uv.build-backend]
+module-name = [
+    "backend",
+    "models",
+]
+module-root = ""
+namespace = true
+
+[build-system]
+requires = ["uv_build>=0.11.7,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+train = [
+    "maat",
+    "cltk>=1.5.0,<2",
+    "optax>=0.2.0",
+    "datasets>=3.4.1,<4",
+    "transformers[torch]>=5.5.4,<6",
+    "bert-score>=0.3.13,<0.4",
+    "wandb>=0.26.0,<0.27",
+    "optuna>=4.0.0",
+    "pandas>=2.2.3,<3",
+    "matplotlib>=3.10.1,<4",
+    "seaborn>=0.13.2",
+    "plotly>=5.0.0",
+    "tabulate>=0.10.0",
+    "umap-learn>=0.5.12",
+    "scipy>=1.12.0",
+    "scikit-learn>=1.8.0",
+    "lxml>=5.4.0",
+    "chex>=0.1.8",
+    "jax[cuda12]>=0.4.30; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+dev = [
+    { include-group = "train" },
+    "pytest>=9.0.2,<10.0.0",
+    "pytest-asyncio>=1.3.0,<2",
+]
+
+[tool.pytest.ini_options]
+pythonpath = [
+  "."
+]
