@@ -169,7 +169,8 @@ resolve_remote_dir_expr() {
   if [[ "${REMOTE_DIR}" == "~" ]]; then
     printf '%s' '$HOME'
   elif [[ "${REMOTE_DIR}" == "~/"* ]]; then
-    printf '$HOME/%s' "${REMOTE_DIR#~/}"
+    # Slicing posizionale anziché ${REMOTE_DIR#~/}: in Bash il ~ non quotato nel pattern si espande alla $HOME locale.
+    printf '$HOME/%s' "${REMOTE_DIR:2}"
   else
     printf '%s' "${REMOTE_DIR}"
   fi
@@ -368,7 +369,7 @@ EOF
 )"
 
   if [[ "${DRY_RUN}" == "true" ]]; then
-    echo "[DRY-RUN] ssh ${SSH_OPTS[*]} ${REMOTE_HOST} \"tmux new-session -d -s '${TMUX_SESSION}' 'export PATH=\"\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH\" UV_CACHE_DIR=/tmp/uv-cache-\$USER && make ${remote_make_target} ${joined_make_vars}'\""
+    echo "[DRY-RUN] ssh ${SSH_OPTS[*]} ${REMOTE_HOST} \"cd \"${REMOTE_DIR_EXPR}\" && tmux new-session -d -s '${TMUX_SESSION}' -c \"${REMOTE_DIR_EXPR}\" 'export PATH=\"\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH\" UV_CACHE_DIR=/tmp/uv-cache-\$USER && make ${remote_make_target} ${joined_make_vars}'\""
     if [[ "${WAIT_FOR_COMPLETION}" == "true" ]]; then
       do_wait
     fi
@@ -379,6 +380,7 @@ EOF
   local runner_b64
   runner_b64="$(printf '%s\n' "${runner_script}" | base64 | tr -d '\n')"
 
+  # Passa -c esplicito a tmux new-session così il pane avvia il runner nella repo anche con server tmux già attivo altrove.
   local launch_cmd
   launch_cmd="cd \"${REMOTE_DIR_EXPR}\" && \
 if tmux has-session -t '${TMUX_SESSION}' 2>/dev/null; then \
@@ -388,7 +390,7 @@ fi && \
 mkdir -p logs && rm -f logs/.frontier_remote.exit && \
 printf '%s' '${runner_b64}' | base64 -d > logs/.frontier_remote_runner.sh && \
 chmod +x logs/.frontier_remote_runner.sh && \
-tmux new-session -d -s '${TMUX_SESSION}' 'bash -l logs/.frontier_remote_runner.sh' && \
+tmux new-session -d -s '${TMUX_SESSION}' -c \"${REMOTE_DIR_EXPR}\" 'bash -l logs/.frontier_remote_runner.sh' && \
 echo \"Avviata sessione tmux '${TMUX_SESSION}' su ${REMOTE_HOST} (target=${remote_make_target}, log=${log_file}).\""
 
   ssh "${SSH_OPTS[@]}" "${REMOTE_HOST}" "bash -lc $(printf '%q' "${launch_cmd}")"

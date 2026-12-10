@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -150,3 +153,114 @@ def test_makefile_frontier_and_sync_targets_dry_run() -> None:
     assert "--frontier-jsons" in res_latex.stdout
     assert "rag_test_frontier_astra.json" in res_latex.stdout
     assert "rag_test_frontier_claude.json" in res_latex.stdout
+
+
+@pytest.mark.parametrize("action", ["update-remote", "run"])
+@pytest.mark.parametrize(
+    ("remote_dir", "expected_cd"),
+    [
+        (None, 'cd "$HOME/gs-suggestions-dataset"'),
+        ("~", 'cd "$HOME"'),
+        ("/srv/gs-suggestions-dataset", 'cd "/srv/gs-suggestions-dataset"'),
+    ],
+)
+def test_frontier_remote_sync_resolves_remote_dir_without_tilde_bug(
+    action: str, remote_dir: str | None, expected_cd: str
+) -> None:
+    args = ["--action", action, "--dry-run"]
+    if remote_dir is not None:
+        args.extend(["--remote-dir", remote_dir])
+    if action == "run":
+        args.extend(["--wait", "false"])
+
+    res = _run_script(*args)
+    assert res.returncode == 0, res.stderr
+    out = res.stdout
+    assert expected_cd in out
+    assert "$HOME/~" not in out
+
+
+def test_frontier_remote_sync_run_and_status_with_stub_ssh(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture_file = tmp_path / "ssh_commands.log"
+
+    # Stub SSH locale per ispezionare il comando remoto reale senza chiamate di rete.
+    stub_ssh = bin_dir / "ssh"
+    stub_ssh.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"${@: -1}\" >> \"${STUB_SSH_CAPTURE}\"\n",
+        encoding="utf-8",
+    )
+    stub_ssh.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "STUB_SSH_CAPTURE": str(capture_file),
+    }
+
+    res_run = subprocess.run(
+        [
+            "bash",
+            str(SCRIPT_PATH),
+            "--action",
+            "run",
+            "--wait",
+            "false",
+            "--remote-dir",
+            "~/gs-suggestions-dataset",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_run.returncode == 0, res_run.stderr
+
+    res_status = subprocess.run(
+        [
+            "bash",
+            str(SCRIPT_PATH),
+            "--action",
+            "status",
+            "--remote-dir",
+            "~/gs-suggestions-dataset",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_status.returncode == 0, res_status.stderr
+
+    captured_cmds = capture_file.read_text(encoding="utf-8").splitlines()
+    assert len(captured_cmds) == 2
+    run_cmd, status_cmd = captured_cmds
+
+    assert "$HOME/~" not in run_cmd
+    assert "$HOME/gs-suggestions-dataset" in run_cmd
+    assert "-c" in run_cmd
+
+    # Decodifica il runner base64 incorporato in launch_cmd e verifica il cd interno.
+    match = re.search(r"printf\\?\s+\\?'%s\\?'\\?\s+\\?'([A-Za-z0-9+/=]+)\\?'", run_cmd)
+    assert match is not None, run_cmd
+    runner_b64 = match.group(1)
+    runner_script = base64.b64decode(runner_b64).decode("utf-8")
+    assert 'cd "$HOME/gs-suggestions-dataset" || exit 1' in runner_script
+    assert "$HOME/~" not in runner_script
+
+    # Verifica end-to-end che il comando status quotato per bash -lc funzioni su una HOME fittizia.
+    fake_home = tmp_path / "fake_home"
+    (fake_home / "gs-suggestions-dataset").mkdir(parents=True)
+    exec_status = subprocess.run(
+        ["bash", "-c", status_cmd],
+        env={**os.environ, "HOME": str(fake_home)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert exec_status.returncode == 0, exec_status.stderr
+    assert "TMUX=gs_frontier_eval" in exec_status.stdout
