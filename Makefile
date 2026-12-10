@@ -109,7 +109,7 @@ endif
         sweep sweep-agent sweep-best \
         dataset-herc dataset-eval dataset-train dataset-tlg dataset-all dataset-dry-run \
         ithaca ithaca-setup ithaca-data ithaca-train ithaca-hpo-nsga2 ithaca-pareto ithaca-pareto-train ithaca-compare ithaca-publish \
-        rag rag-import-selection rag-index rag-compile rag-compile-dataset rag-eval rag-eval-abs rag-audit-dataset rag-eval-retrieval rag-eval-dataset rag-recompute-dataset rag-eval-dataset-llm rag-eval-dataset-frontier rag-recompute-dataset-frontier rag-eval-split rag-plot-dataset rag-export-latex rag-predict rag-logs \
+        rag rag-import-selection rag-index rag-compile rag-compile-dataset rag-eval rag-eval-abs rag-audit-dataset rag-eval-retrieval rag-eval-dataset rag-recompute-dataset rag-eval-dataset-llm rag-eval-dataset-frontier rag-recompute-dataset-frontier rag-eval-dataset-frontier-astra rag-eval-dataset-frontier-claude rag-eval-dataset-frontier-all rag-remote-update rag-frontier-pull rag-frontier-expose rag-frontier-remote-run rag-frontier-remote-wait rag-frontier-remote-status rag-eval-split rag-plot-dataset rag-export-latex rag-predict rag-logs \
         export-ngrams tlg-wordlist
 
 # ---------------------------------------------------------
@@ -822,14 +822,36 @@ RAG_TEST_FRONTIER_LIMIT ?=
 RAG_TEST_FRONTIER_OUTPUT_MD ?= eval/results/rag_test_frontier_evaluation.md
 RAG_TEST_FRONTIER_OUTPUT_JSON ?= eval/results/rag_test_frontier_evaluation.json
 RAG_TEST_FRONTIER_OUTPUT_CSV ?= eval/results/rag_test_frontier_evaluation.csv
+# Output dedicati per singolo modello Frontier (evitano conflitti di prompt_profile in checkpoint/report)
+RAG_TEST_FRONTIER_ASTRA_OUTPUT_MD ?= eval/results/rag_test_frontier_astra.md
+RAG_TEST_FRONTIER_ASTRA_OUTPUT_JSON ?= eval/results/rag_test_frontier_astra.json
+RAG_TEST_FRONTIER_ASTRA_OUTPUT_CSV ?= eval/results/rag_test_frontier_astra.csv
+RAG_TEST_FRONTIER_CLAUDE_OUTPUT_MD ?= eval/results/rag_test_frontier_claude.md
+RAG_TEST_FRONTIER_CLAUDE_OUTPUT_JSON ?= eval/results/rag_test_frontier_claude.json
+RAG_TEST_FRONTIER_CLAUDE_OUTPUT_CSV ?= eval/results/rag_test_frontier_claude.csv
+RAG_TEST_FRONTIER_SAFE_WORKERS ?= 1
+RAG_TEST_FRONTIER_SAFE_DELAY ?= 1.0
+FRONTIER_CONTINUE_ON_ERROR ?= true
+# Parametri orchestrazione remota e sync pull-based (ampere-1.unipi.it -> locale)
+REMOTE_HOST ?= giannessi@ampere-1.unipi.it
+REMOTE_DIR ?= ~/gs-suggestions-dataset
+REMOTE_TMUX_SESSION ?= gs_frontier_eval
+FRONTIER_TARGET ?= all
+REMOTE_WAIT ?= true
+REMOTE_POLL_SECONDS ?= 60
+REMOTE_SYNC_ON_POLL ?= true
+REMOTE_SYNC_LOGS ?= false
+REMOTE_EXPOSE_ON_DONE ?= true
+REMOTE_DRY_RUN ?= false
 RAG_TEST_CHECKPOINT_DIR ?= eval/results/rag_test_checkpoints_500
 # 2 slot nella shared_bert_cache per tenere in memoria sia l'embedder denso (gs-GreBerta) sia il modello MLM valutato
 RAG_EVAL_MAX_BERT_MODELS ?= 2
 RAG_TEST_RETRIEVAL_OUTPUT_MD ?= eval/results/rag_test_retrieval_evaluation.md
 RAG_TEST_RETRIEVAL_OUTPUT_JSON ?= eval/results/rag_test_retrieval_evaluation.json
-RAG_PLOT_INPUTS ?= eval/results/rag_test_evaluation.json,eval/results/rag_test_llm_evaluation.json,eval/results/rag_test_frontier_evaluation.json
+RAG_PLOT_INPUTS ?= eval/results/rag_test_evaluation.json,eval/results/rag_test_llm_evaluation.json,$(RAG_TEST_FRONTIER_ASTRA_OUTPUT_JSON),$(RAG_TEST_FRONTIER_CLAUDE_OUTPUT_JSON)
 RAG_PLOT_DIR ?= eval/results/plots
 RAG_LATEX_OUTPUT ?= eval/results/latex_tables.tex
+RAG_LATEX_FRONTIER_JSONS ?= $(RAG_TEST_FRONTIER_ASTRA_OUTPUT_JSON),$(RAG_TEST_FRONTIER_CLAUDE_OUTPUT_JSON)
 RAG_TEXT ?= Ἆρες Ἆρες βροτολοιγὲ μιαιφόνε τειχεσιβ[....]
 RAG_LOG_FILE ?= logs/dspy_conversations.jsonl
 RAG_LOG_LAST ?= 5
@@ -861,7 +883,11 @@ rag:
 	@echo "   make rag-recompute-dataset [RAG_TEST_MODELS=$(RAG_TEST_MODELS) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST)]"
 	@echo "   make rag-eval-dataset-llm [RAG_TEST_LLM_MODELS=$(RAG_TEST_LLM_MODELS) RAG_ICL_DEMOS=$(RAG_ICL_DEMOS) RAG_LLM_ABLATE_ZEROSHOT=$(RAG_LLM_ABLATE_ZEROSHOT)]"
 	@echo "   make rag-eval-dataset-frontier [RAG_TEST_FRONTIER_MODELS=... RAG_TEST_FRONTIER_PROMPT_PROFILE=default|editorial|infilling_only RAG_TEST_FRONTIER_GENERATE_COT=true|false]"
+	@echo "   make rag-eval-dataset-frontier-astra | rag-eval-dataset-frontier-claude | rag-eval-dataset-frontier-all"
 	@echo "   make rag-recompute-dataset-frontier [RAG_TEST_FRONTIER_MODELS=... RAG_TEST_FRONTIER_PROMPT_PROFILE=$(RAG_TEST_FRONTIER_PROMPT_PROFILE)]"
+	@echo "   make rag-remote-update [REMOTE_HOST=$(REMOTE_HOST)]"
+	@echo "   make rag-frontier-remote-run [FRONTIER_TARGET=all|astra|claude REMOTE_WAIT=$(REMOTE_WAIT) REMOTE_EXPOSE_ON_DONE=$(REMOTE_EXPOSE_ON_DONE)]"
+	@echo "   make rag-frontier-remote-status | rag-frontier-remote-wait | rag-frontier-pull | rag-frontier-expose"
 	@echo "   make rag-eval-split [RAG_LM=$(RAG_LM) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST) RAG_COMPILED_ICL_PATH=$(RAG_COMPILED_ICL_PATH)]"
 	@echo "   make rag-plot-dataset [RAG_PLOT_DIR=$(RAG_PLOT_DIR)]"
 	@echo "   make rag-export-latex [RAG_LATEX_OUTPUT=$(RAG_LATEX_OUTPUT)]"
@@ -1102,6 +1128,117 @@ rag-recompute-dataset-frontier:
 		--output-csv "$(RAG_TEST_FRONTIER_OUTPUT_CSV)" \
 		--output-json "$(RAG_TEST_FRONTIER_OUTPUT_JSON)"
 
+rag-eval-dataset-frontier-astra:
+	@echo "=== Valutazione Frontier dedicata openai/gpt-6.2-astra (profilo default) ==="
+	$(MAKE) rag-eval-dataset-frontier \
+		RAG_TEST_FRONTIER_MODELS="openai/gpt-6.2-astra" \
+		RAG_TEST_FRONTIER_PROMPT_PROFILE=default \
+		RAG_TEST_FRONTIER_REASONING_EFFORT="$(RAG_TEST_FRONTIER_REASONING_EFFORT)" \
+		RAG_TEST_FRONTIER_WORKERS=$(RAG_TEST_FRONTIER_SAFE_WORKERS) \
+		RAG_TEST_FRONTIER_REQUEST_DELAY=$(RAG_TEST_FRONTIER_SAFE_DELAY) \
+		RAG_TEST_FRONTIER_MAX_REFUSALS=$(RAG_TEST_FRONTIER_MAX_REFUSALS) \
+		RAG_TEST_FRONTIER_MAX_TOTAL_REFUSALS=$(RAG_TEST_FRONTIER_MAX_TOTAL_REFUSALS) \
+		RAG_TEST_FRONTIER_OUTPUT_MD="$(RAG_TEST_FRONTIER_ASTRA_OUTPUT_MD)" \
+		RAG_TEST_FRONTIER_OUTPUT_CSV="$(RAG_TEST_FRONTIER_ASTRA_OUTPUT_CSV)" \
+		RAG_TEST_FRONTIER_OUTPUT_JSON="$(RAG_TEST_FRONTIER_ASTRA_OUTPUT_JSON)"
+
+rag-eval-dataset-frontier-claude:
+	@echo "=== Valutazione Frontier dedicata anthropic/claude-opus-5-5 (infilling_only / --no-cot) ==="
+	$(MAKE) rag-eval-dataset-frontier \
+		RAG_TEST_FRONTIER_MODELS="anthropic/claude-opus-5-5" \
+		RAG_TEST_FRONTIER_PROMPT_PROFILE= \
+		RAG_TEST_FRONTIER_GENERATE_COT=false \
+		RAG_TEST_FRONTIER_REASONING_EFFORT="$(RAG_TEST_FRONTIER_REASONING_EFFORT)" \
+		RAG_TEST_FRONTIER_WORKERS=$(RAG_TEST_FRONTIER_SAFE_WORKERS) \
+		RAG_TEST_FRONTIER_REQUEST_DELAY=$(RAG_TEST_FRONTIER_SAFE_DELAY) \
+		RAG_TEST_FRONTIER_MAX_REFUSALS=$(RAG_TEST_FRONTIER_MAX_REFUSALS) \
+		RAG_TEST_FRONTIER_MAX_TOTAL_REFUSALS=$(RAG_TEST_FRONTIER_MAX_TOTAL_REFUSALS) \
+		RAG_TEST_FRONTIER_OUTPUT_MD="$(RAG_TEST_FRONTIER_CLAUDE_OUTPUT_MD)" \
+		RAG_TEST_FRONTIER_OUTPUT_CSV="$(RAG_TEST_FRONTIER_CLAUDE_OUTPUT_CSV)" \
+		RAG_TEST_FRONTIER_OUTPUT_JSON="$(RAG_TEST_FRONTIER_CLAUDE_OUTPUT_JSON)"
+
+rag-eval-dataset-frontier-all:
+	@echo "=== Pipeline Sequenziale Frontier (astra -> claude, continue_on_error=$(FRONTIER_CONTINUE_ON_ERROR)) ==="
+	@rc_astra=0; rc_claude=0; \
+	$(MAKE) rag-eval-dataset-frontier-astra || rc_astra=$$?; \
+	if [ "$$rc_astra" -ne 0 ] && [ "$(FRONTIER_CONTINUE_ON_ERROR)" != "true" ]; then \
+		exit "$$rc_astra"; \
+	fi; \
+	$(MAKE) rag-eval-dataset-frontier-claude || rc_claude=$$?; \
+	if [ "$$rc_claude" -ne 0 ]; then exit "$$rc_claude"; fi; \
+	exit "$$rc_astra"
+
+rag-remote-update:
+	@echo "=== Aggiornamento Repository Remoto [$(REMOTE_HOST):$(REMOTE_DIR)] (preserva CUDA 12) ==="
+	bash scripts/frontier_remote_sync.sh \
+		--action update-remote \
+		--host "$(REMOTE_HOST)" \
+		--remote-dir "$(REMOTE_DIR)" \
+		$(if $(filter true,$(REMOTE_DRY_RUN)),--dry-run,)
+
+rag-frontier-pull:
+	@echo "=== Sync Checkpoint & Report Frontier da [$(REMOTE_HOST):$(REMOTE_DIR)] -> locale ==="
+	bash scripts/frontier_remote_sync.sh \
+		--action pull \
+		--host "$(REMOTE_HOST)" \
+		--remote-dir "$(REMOTE_DIR)" \
+		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
+		--sync-logs "$(REMOTE_SYNC_LOGS)" \
+		$(if $(filter true,$(REMOTE_DRY_RUN)),--dry-run,)
+
+rag-frontier-expose: rag-frontier-pull
+ifneq ($(filter true,$(REMOTE_DRY_RUN)),true)
+	$(MAKE) rag-export-latex
+	$(MAKE) rag-plot-dataset
+endif
+
+rag-frontier-remote-run:
+	@echo "=== Avvio Valutazione Frontier Remota [$(FRONTIER_TARGET)] su [$(REMOTE_HOST)] ==="
+	bash scripts/frontier_remote_sync.sh \
+		--action run \
+		--host "$(REMOTE_HOST)" \
+		--remote-dir "$(REMOTE_DIR)" \
+		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
+		--tmux-session "$(REMOTE_TMUX_SESSION)" \
+		--target "$(FRONTIER_TARGET)" \
+		--wait "$(REMOTE_WAIT)" \
+		--poll-seconds "$(REMOTE_POLL_SECONDS)" \
+		--sync-on-poll "$(REMOTE_SYNC_ON_POLL)" \
+		--sync-logs "$(REMOTE_SYNC_LOGS)" \
+		--expose-on-done "$(REMOTE_EXPOSE_ON_DONE)" \
+		--continue-on-error "$(FRONTIER_CONTINUE_ON_ERROR)" \
+		--workers "$(RAG_TEST_FRONTIER_SAFE_WORKERS)" \
+		--request-delay "$(RAG_TEST_FRONTIER_SAFE_DELAY)" \
+		--max-refusals "$(RAG_TEST_FRONTIER_MAX_REFUSALS)" \
+		--max-total-refusals "$(RAG_TEST_FRONTIER_MAX_TOTAL_REFUSALS)" \
+		--max-cost-usd "$(RAG_TEST_FRONTIER_MAX_COST_USD)" \
+		--limit "$(RAG_TEST_FRONTIER_LIMIT)" \
+		$(if $(filter true,$(REMOTE_DRY_RUN)),--dry-run,)
+
+rag-frontier-remote-wait:
+	@echo "=== Attesa & Sync Sessione Tmux Remota [$(REMOTE_TMUX_SESSION)] su [$(REMOTE_HOST)] ==="
+	bash scripts/frontier_remote_sync.sh \
+		--action wait \
+		--host "$(REMOTE_HOST)" \
+		--remote-dir "$(REMOTE_DIR)" \
+		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
+		--tmux-session "$(REMOTE_TMUX_SESSION)" \
+		--poll-seconds "$(REMOTE_POLL_SECONDS)" \
+		--sync-on-poll "$(REMOTE_SYNC_ON_POLL)" \
+		--sync-logs "$(REMOTE_SYNC_LOGS)" \
+		--expose-on-done "$(REMOTE_EXPOSE_ON_DONE)" \
+		$(if $(filter true,$(REMOTE_DRY_RUN)),--dry-run,)
+
+rag-frontier-remote-status:
+	@echo "=== Stato Sessione Tmux & Checkpoint Frontier su [$(REMOTE_HOST)] ==="
+	bash scripts/frontier_remote_sync.sh \
+		--action status \
+		--host "$(REMOTE_HOST)" \
+		--remote-dir "$(REMOTE_DIR)" \
+		--checkpoint-dir "$(RAG_TEST_CHECKPOINT_DIR)" \
+		--tmux-session "$(REMOTE_TMUX_SESSION)" \
+		$(if $(filter true,$(REMOTE_DRY_RUN)),--dry-run,)
+
 rag-eval-split:
 	@echo "=== Valutazione Baseline vs Compiled sullo Split [$(RAG_EVAL_SPLIT)] da [$(RAG_SPLIT_MANIFEST)] ==="
 	uv run --no-sync python -m models.rag.evaluation \
@@ -1136,6 +1273,7 @@ rag-export-latex:
 		--retrieval-json "$(RAG_TEST_RETRIEVAL_OUTPUT_JSON)" \
 		--local-json "$(RAG_TEST_OUTPUT_JSON)" \
 		--llm-json "$(RAG_TEST_LLM_OUTPUT_JSON)" \
+		$(if $(strip $(RAG_LATEX_FRONTIER_JSONS)),--frontier-jsons "$(RAG_LATEX_FRONTIER_JSONS)",) \
 		--output "$(RAG_LATEX_OUTPUT)"
 
 rag-predict:
