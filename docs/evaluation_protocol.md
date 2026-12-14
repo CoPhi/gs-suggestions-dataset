@@ -236,3 +236,44 @@ Frontier UB & Gemini 4 Neon (ICL)$^{\S}$ & excluded & excluded & excluded & excl
    ```bash
    make rag-plot-dataset
    ```
+
+## 7. Controlled Steering Study on Frontier Model (Claude-5.5-Opus, $N=150$): Hypothesis $H_6$
+
+To isolate the causal effect of **explicit In-Context Learning (CoT demonstrations)** and **DSPy prompt optimization** along the 7 philological reasoning dimensions of `rag-test-dataset.csv` relative to **unsteered LLM reasoning** on a frontier model, we evaluate `anthropic/claude-opus-5-5` under a symmetric, leakage-free 3-arm protocol:
+
+- **Stratified Subset ($N=150$)**: Balanced equally across Difficulty (`50` Diff. 1, `50` Diff. 2, `50` Diff. 3; `49` multi-word gaps; `seed=42`), sampled strictly from the 500-case `test` split (`eval/results/manifests/rag_test_split_500.json`) and locked in [`eval/results/manifests/claude_steering_subset_150.json`](../eval/results/manifests/claude_steering_subset_150.json) with verified zero leakage (`shared_case_ids=0`, `shared_locations=0`, `substring_overlaps=0`) against the 176-case `train` pool.
+- **Experimental Arms (`With-RAG` $k=5$, `dots_adaptive`, `<cla>` enabled)**:
+  1. `unsteered_zeroshot`: Minimal neutral instructions (`prompt_profile="unsteered"`), 0 demonstrations, free-form critical reasoning in `editorial_note`.
+  2. `knn_icl_cot`: Same neutral instructions plus $m=4$ dynamic $k$-NN CoT demonstrations retrieved from `GreekIclExampleBank` (`dense_centered:CNR-ILC/gs-GreBerta`) with neutral editorial wording.
+  3. `dspy_opt_knn_icl`: Instructions compiled with **DSPy `GEPA`** starting from the `unsteered` baseline with dynamic $k$-NN ($m=4$) active during both compilation and test inference, scoring predictions deterministically on length/accuracy/corpus grounding + the 7 reasoning dimensions (`score_dataset_reasoning_alignment`) on a cluster-disjoint inner split (`151` inner train / `25` inner val; `100` max metric calls, `130` metric evals, `135` LM calls, `$15.2342` compile cost; checkpoint `models/rag/checkpoints/compiled_steering_claude_opus_5_5.json`).
+- **Decoding Symmetry & Refusal Resilience**: Because `anthropic/claude-opus-5-5` enforces always-on adaptive thinking (`thinking_always_on=True`, rejecting both `thinking={"type": "disabled"}` and `temperature`), all 3 arms ran symmetrically with `reasoning_effort="none"` (omitting `output_config.effort`, `max_tokens=16384`, `temperature=None`) and bounded stochastic retry (`--max-refusal-retries 1`) + per-arm isolation for Anthropic `reasoning_extraction` false positives.
+
+### 7.1 Overall Performance, Safety Resilience & Statistical Significance ($N=150$)
+
+| Arm | Completed | Top-1 Strict (Completed / ITT-150) | Top-5 Strict (Completed / ITT-150) | Top-1 Plaus. | MRR | 1-CER | Reason. Align | Cost / 100 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `unsteered_zeroshot` | `140/150` | 72.14% (67.33%) | 82.86% (77.33%) | 73.57% | 76.49% | 78.49% | 82.5% | $5.74 |
+| `knn_icl_cot` | `144/150` | **72.92%** (**70.00%**) | **84.03%** (80.67%) | **73.61%** | **77.20%** | **78.98%** | 91.2% | $10.60 |
+| `dspy_opt_knn_icl` | **`150/150`** | 70.00% (**70.00%**) | 82.67% (**82.67%**) | 72.00% | 75.75% | 77.51% | **97.5%** | $14.27 |
+
+- **Total Evaluation Spend**: `$44.7004` (`$8.0364` + `$15.2606` + `$21.4034`; combined with GEPA compile `$15.2342` = `$59.9346`).
+- **Paired Hypothesis Tests (Exact McNemar / Wilcoxon + Holm-Bonferroni + 2,000-Bootstrap 95% CI)**:
+  - **Reasoning Alignment (Wilcoxon)**: Every steering stage produces highly significant, near-monotonic structuring ($p_{\text{Holm}} < 10^{-6}$, `***`):
+    - `unsteered_zeroshot` $\rightarrow$ `knn_icl_cot` ($N=138$): **`+8.56 pp`** `[+7.02, +10.18]`
+    - `unsteered_zeroshot` $\rightarrow$ `dspy_opt_knn_icl` ($N=140$): **`+14.88 pp`** `[+13.56, +16.35]`
+    - `knn_icl_cot` $\rightarrow$ `dspy_opt_knn_icl` ($N=144$): **`+6.24 pp`** `[+5.48, +7.08]`
+  - **Strict & Plausible Accuracy (McNemar Exact)**: On paired completed cases, `knn_icl_cot` vs `unsteered_zeroshot` ($N=138$) yields Top-1 `b=5, c=3` ($\Delta=+1.45\%$ `[-2.90, +5.80]`, $p_{\text{Holm}}=1.0$ `ns`) and Top-5 `b=4, c=2` ($\Delta=+1.45\%$ `[-2.17, +5.07]`, `ns`); `dspy_opt_knn_icl` vs `unsteered_zeroshot` ($N=140$) yields Top-1 `b=4, c=3` ($\Delta=+0.71\%$ `[-2.86, +4.29]`, `ns`) and Top-5 `b=5, c=2` ($\Delta=+2.14\%$ `[-1.43, +5.73]`, `ns`); `dspy_opt_knn_icl` vs `knn_icl_cot` ($N=144$) yields Top-1 `b=3, c=5` ($\Delta=-1.39\%$, `ns`) and Top-5 `b=3, c=2` ($\Delta=+0.69\%$, `ns`).
+- **7-Dimension & Selection Motivation Coverage (`unsteered_zeroshot` $\rightarrow$ `knn_icl_cot` $\rightarrow$ `dspy_opt_knn_icl`)**:
+  - Spazio: `80.6% -> 95.6% -> 100.0%` | Paleografia: `54.1% -> 84.7% -> 93.2%` | Grammatica: `85.4% -> 98.3% -> 100.0%` | Sintassi: `49.1% -> 83.6% -> 100.0%` | Attestazioni: `80.9% -> 89.3% -> 100.0%` | Contesto: `70.1% -> 87.4% -> 86.8%` | Alternative: `50.1% -> 66.7% -> 73.7%` | Motivazione principale: `8.3% -> 13.6% -> 100.0%`.
+- **Key Interpretation ($H_6$)**:
+  1. **Reasoning Structure & Safety Robustness**: Explicit $k$-NN CoT demos and DSPy GEPA optimization transform free-form frontier reasoning (`82.5% -> 91.2% -> 97.5%`, reaching `100.0%` compliance on space, grammar, syntax, attestations, and choice rationale) **and completely eliminate persistent `reasoning_extraction` safety refusals** (`10/150` in unsteered 0-shot $\rightarrow$ `6/150` in $k$-NN ICL $\rightarrow$ `0/150` in DSPy GEPA), lifting Intent-to-Treat Top-5 Strict accuracy from `77.33%` (`116/150`) to `82.67%` (`124/150`).
+  2. **Ceiling & Implicit-Reasoning Effect on Frontier Accuracy**: On shared completed cases, strict Top-1 accuracy gains are positive against zero-shot (`+1.45%` ICL, `+0.71%` GEPA) yet statistically non-significant ($p_{\text{Holm}}=1.0$): Diff. 1 is already saturated at `92.00%` across all arms, while Claude-5.5-Opus performs strong implicit adaptive thinking even in unsteered 0-shot. Directional Top-1/Top-5 gains concentrate in **Difficulty 3** (`40.48% -> 45.45%` Top-1; `57.14% -> 65.91%` Top-5) and **`multi_word`** (`41.46% -> 46.51%` Top-1; `58.54% -> 67.44%` Top-5), while rigid over-structuring slightly trades Top-1 precision vs pure $k$-NN CoT (`-1.39%` paired) in exchange for `0` refusals and maximal interpretability (`97.5%` alignment).
+
+6. **Controlled Frontier Steering Study Reproduction (`Claude-5.5-Opus`, $N=150$)**:
+   ```bash
+   make rag-steering-subset     # Locks balanced N=150 test subset manifest
+   make rag-steering-compile    # DSPy GEPA compilation with dynamic k-NN (m=4)
+   make rag-steering-eval       # Evaluates all 3 arms with resume + refusal retry
+   make rag-steering-recompute  # Offline $0 report/CSV regeneration from checkpoints
+   ```
+   Outputs saved in [`eval/results/predictions/steering_study/claude_steering_study.md`](../eval/results/predictions/steering_study/claude_steering_study.md), [`claude_steering_study.json`](../eval/results/predictions/steering_study/claude_steering_study.json), and [`claude_steering_study_cases.csv`](../eval/results/predictions/steering_study/claude_steering_study_cases.csv).
