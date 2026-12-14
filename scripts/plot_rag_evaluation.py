@@ -343,9 +343,8 @@ def plot_overall_rag_impact(
         ]
         fig, axes_grid = plt.subplots(2, 2, figsize=(14.5, 8.6), sharey=True)
         axes = list(axes_grid.flat)
-        legend_y = 0.935
-        title_y = 0.985
-        rect_top = 0.895
+        legend_y = 0.99
+        rect_top = 0.945
     else:
         metrics = [
             ("top1", "Top-1 Strict EM (%)"),
@@ -354,9 +353,8 @@ def plot_overall_rag_impact(
         ]
         fig, axes_row = plt.subplots(1, 3, figsize=(14.5, 4.8), sharey=True)
         axes = list(axes_row)
-        legend_y = 0.90
-        title_y = 0.98
-        rect_top = 0.84
+        legend_y = 0.985
+        rect_top = 0.91
 
     x = np.arange(len(model_names))
     width = 0.72 / max(1, len(modes))
@@ -445,14 +443,8 @@ def plot_overall_rag_impact(
             ax.set_ylabel("Score (%)")
 
     handles, labels = axes[0].get_legend_handles_labels()
+    # Titolo principale omesso per lasciare la didascalia al LaTeX mantenendo il nome del file
     fig.legend(handles, labels, loc="upper center", ncol=len(modes), frameon=False, bbox_to_anchor=(0.5, legend_y))
-    n_cases = int((merged.get("subset_summary") or {}).get("actual_size", 250))
-    fig.suptitle(
-        f"Overall RAG Impact Across Models (n={n_cases} cases)",
-        y=title_y,
-        fontsize=12.5,
-        fontweight="bold",
-    )
     footnote = _partial_footnote(models_map)
     if footnote:
         fig.text(0.5, 0.008, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
@@ -514,11 +506,10 @@ def plot_topk_curves(
 
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False, fontsize=8.5)
-    fig.suptitle("Top-K Accuracy Curves: No-RAG (dashed) vs With-RAG (solid)", y=0.98, fontsize=12.5, fontweight="bold")
     footnote = _partial_footnote(models_map)
     if footnote:
         fig.text(0.45, 0.01, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
-    fig.tight_layout(rect=(0.0, 0.04 if footnote else 0.0, 1.0, 0.92))
+    fig.tight_layout(rect=(0.0, 0.04 if footnote else 0.0, 1.0, 0.985))
     return _save_figure(fig, out_dir, "fig2_topk_curves", formats=formats, dpi=dpi)
 
 
@@ -584,10 +575,9 @@ def plot_by_difficulty(
                 ax.set_ylabel(row_label)
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
-    legend_y = 0.945 if len(metric_rows) == 3 else 0.93
-    rect_top = 0.91 if len(metric_rows) == 3 else 0.88
+    legend_y = 0.99
+    rect_top = 0.955 if len(metric_rows) == 3 else 0.935
     fig.legend(handles, labels, loc="upper center", ncol=len(modes), frameon=False, bbox_to_anchor=(0.5, legend_y))
-    fig.suptitle("RAG Impact Stratified by Papyrological Difficulty", y=0.985, fontsize=12.5, fontweight="bold")
     footnote = _partial_footnote(models_map)
     if footnote:
         fig.text(0.5, 0.006, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
@@ -642,17 +632,11 @@ def plot_single_vs_multi_word(
     ax.set_yticks([0, 20, 40, 60, 80, 100])
 
     handles, labels = ax.get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.91), ncol=4, frameon=False)
-    fig.suptitle(
-        "Structural Breakdown: Single-Word vs Multi-Word (Top-1 Strict EM)",
-        y=0.975,
-        fontsize=12.5,
-        fontweight="bold",
-    )
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.985), ncol=4, frameon=False)
     footnote = _partial_footnote(models_map)
     if footnote:
         fig.text(0.5, 0.01, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
-    fig.tight_layout(rect=(0.0, 0.045 if footnote else 0.0, 1.0, 0.85))
+    fig.tight_layout(rect=(0.0, 0.045 if footnote else 0.0, 1.0, 0.92))
     return _save_figure(fig, out_dir, "fig4a_single_vs_multi_word", formats=formats, dpi=dpi)
 
 
@@ -703,17 +687,11 @@ def plot_corpus_coverage_impact(
     ax.set_yticks([0, 20, 40, 60, 80, 100])
 
     handles, labels = ax.get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.91), ncol=4, frameon=False)
-    fig.suptitle(
-        "Corpus Coverage Impact: Attested vs Unattested (Top-1 Strict EM)",
-        y=0.975,
-        fontsize=12.5,
-        fontweight="bold",
-    )
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.985), ncol=4, frameon=False)
     footnote = _partial_footnote(models_map)
     if footnote:
         fig.text(0.5, 0.01, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
-    fig.tight_layout(rect=(0.0, 0.045 if footnote else 0.0, 1.0, 0.85))
+    fig.tight_layout(rect=(0.0, 0.045 if footnote else 0.0, 1.0, 0.92))
     return _save_figure(fig, out_dir, "fig4b_corpus_coverage_impact", formats=formats, dpi=dpi)
 
 
@@ -808,8 +786,8 @@ def plot_by_papyrus(
     handles, labels = axes[0].get_legend_handles_labels()
     legend_cols = 4
     n_legend_rows = int(np.ceil(len(labels) / legend_cols))
-    legend_y = 0.955 if len(metric_rows) == 3 else 0.945
-    rect_top = max(0.80, legend_y - 0.022 * n_legend_rows - 0.012)
+    legend_y = 0.992
+    rect_top = max(0.84, legend_y - 0.022 * n_legend_rows - 0.012)
     fig.legend(
         handles,
         labels,
@@ -819,7 +797,6 @@ def plot_by_papyrus(
         bbox_to_anchor=(0.5, legend_y),
         fontsize=8.5,
     )
-    fig.suptitle("Performance Across Herculaneum Papyri", y=0.985, fontsize=12.5, fontweight="bold")
     footnote = _partial_footnote(models_map)
     if footnote:
         fig.text(0.5, 0.006, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
@@ -894,13 +871,12 @@ def plot_retrieval_recall_curves(
         handles,
         labels,
         loc="upper center",
-        bbox_to_anchor=(0.5, 0.905),
+        bbox_to_anchor=(0.5, 0.985),
         ncol=4 if ceiling_rate > 0 else len(cfg_order),
         frameon=False,
         fontsize=8.8,
     )
-    fig.suptitle("Retrieval Recall Curve (Hit@K)", y=0.975, fontsize=12.5, fontweight="bold")
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.855))
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.92))
     return _save_figure(fig, out_dir, "fig6a_retrieval_recall_curves", formats=formats, dpi=dpi)
 
 
@@ -971,13 +947,12 @@ def plot_retrieval_ir_metrics(
         handles,
         labels,
         loc="upper center",
-        bbox_to_anchor=(0.5, 0.905),
+        bbox_to_anchor=(0.5, 0.985),
         ncol=len(cfg_order),
         frameon=False,
         fontsize=8.8,
     )
-    fig.suptitle("IR Summary Metrics by Retriever Mode", y=0.975, fontsize=12.5, fontweight="bold")
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.855))
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.92))
     return _save_figure(fig, out_dir, "fig6b_retrieval_ir_metrics", formats=formats, dpi=dpi)
 
 
@@ -1057,11 +1032,10 @@ def plot_retrieval_attribution(
         bbox_to_anchor=(0.5, -0.11),
     )
 
-    fig.suptitle("Top-1 Accuracy by Retrieval Attribution Tier", y=0.975, fontsize=12.5, fontweight="bold")
     footnote = _partial_footnote(models_map)
     if footnote:
         fig.text(0.5, 0.01, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
-    fig.tight_layout(rect=(0.0, 0.045 if footnote else 0.01, 1.0, 0.935))
+    fig.tight_layout(rect=(0.0, 0.045 if footnote else 0.01, 1.0, 0.985))
     return _save_figure(fig, out_dir, "fig7a_retrieval_attribution", formats=formats, dpi=dpi)
 
 
@@ -1117,17 +1091,11 @@ def plot_helped_vs_hurt(
     ax.set_xlabel("Number of Discordant Cases (Top-1)")
 
     handles, labels = ax.get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.91), ncol=2, frameon=False, fontsize=8.8)
-    fig.suptitle(
-        "Paired Case Transitions: RAG Helped vs Hurt (McNemar & Holm-Bonferroni)",
-        y=0.975,
-        fontsize=12.0,
-        fontweight="bold",
-    )
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.985), ncol=2, frameon=False, fontsize=8.8)
     footnote = _partial_footnote(models_map)
     if footnote:
         fig.text(0.5, 0.01, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
-    fig.tight_layout(rect=(0.0, 0.05 if footnote else 0.0, 1.0, 0.855))
+    fig.tight_layout(rect=(0.0, 0.05 if footnote else 0.0, 1.0, 0.92))
     return _save_figure(fig, out_dir, "fig7b_helped_vs_hurt", formats=formats, dpi=dpi)
 
 
@@ -1378,12 +1346,11 @@ def plot_accuracy_vs_latency(
     ax.set_yticks([0, 20, 40, 60, 80, 100])
 
     handles, labels = ax.get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.915), ncol=3, frameon=False, fontsize=8.5)
-    fig.suptitle("Accuracy vs Mean Latency (With-RAG)", y=0.975, fontsize=12.5, fontweight="bold")
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.985), ncol=3, frameon=False, fontsize=8.5)
     footnote = _partial_footnote(models_map)
     if footnote:
         fig.text(0.5, 0.01, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
-    fig.tight_layout(rect=(0.0, 0.045 if footnote else 0.0, 1.0, 0.855))
+    fig.tight_layout(rect=(0.0, 0.045 if footnote else 0.0, 1.0, 0.92))
     _annotate_scatter_points(
         fig,
         ax,
@@ -1466,7 +1433,6 @@ def plot_accuracy_vs_cost(
         ax.set_ylabel("Top-1 Strict EM (%)")
         ax.set_ylim(0, 102)
         ax.set_yticks([0, 20, 40, 60, 80, 100])
-        title_str = "Accuracy vs API Cost per 100 Cases (With-RAG)"
         x_key, y_key = "cost_per_100_usd", "top1"
         label_fn = lambda p: f"{p['short']} (${p['cost_per_100_usd']:.2f})"
         plot_pts = points
@@ -1494,14 +1460,12 @@ def plot_accuracy_vs_cost(
         ax.set_ylabel("Top-5 Strict EM (%)")
         ax.set_ylim(0, 102)
         ax.set_yticks([0, 20, 40, 60, 80, 100])
-        title_str = "Top-5 Accuracy vs Mean Latency (With-RAG)"
         x_key, y_key = "latency_ms", "top5"
         label_fn = lambda p: p["short"]
         plot_pts = lat_points
 
     handles, labels = ax.get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.915), ncol=3, frameon=False, fontsize=8.5)
-    fig.suptitle(title_str, y=0.975, fontsize=12.5, fontweight="bold")
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.985), ncol=3, frameon=False, fontsize=8.5)
 
     notes: list[str] = []
     if has_costs:
@@ -1513,7 +1477,7 @@ def plot_accuracy_vs_cost(
     if footer:
         fig.text(0.5, 0.01, footer, ha="center", va="bottom", fontsize=7.8, color="#4b5563")
 
-    fig.tight_layout(rect=(0.0, 0.048 if footer else 0.0, 1.0, 0.855))
+    fig.tight_layout(rect=(0.0, 0.048 if footer else 0.0, 1.0, 0.92))
     _annotate_scatter_points(
         fig,
         ax,
