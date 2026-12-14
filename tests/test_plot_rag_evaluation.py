@@ -259,10 +259,12 @@ def test_generate_all_rag_plots_with_retrieval_and_attribution_generates_fig6_fi
         dpi=150,
         retrieval_input=retrieval_json,
     )
-    assert len(saved) == 16
+    assert len(saved) == 20
     for stem in (
-        "fig6_retrieval_ablation",
-        "fig7_attribution_and_helped_hurt",
+        "fig6a_retrieval_recall_curves",
+        "fig6b_retrieval_ir_metrics",
+        "fig7a_retrieval_attribution",
+        "fig7b_helped_vs_hurt",
     ):
         for ext in ("png", "svg"):
             fpath = plots_dir / f"{stem}.{ext}"
@@ -298,8 +300,10 @@ def test_real_n500_eval_structure_top15_costs_and_latex_congruence():
         "fig4a_single_vs_multi_word",
         "fig4b_corpus_coverage_impact",
         "fig5_by_papyrus",
-        "fig6_retrieval_ablation",
-        "fig7_attribution_and_helped_hurt",
+        "fig6a_retrieval_recall_curves",
+        "fig6b_retrieval_ir_metrics",
+        "fig7a_retrieval_attribution",
+        "fig7b_helped_vs_hurt",
         "fig8a_accuracy_vs_latency",
         "fig8b_accuracy_vs_cost",
     )
@@ -312,6 +316,10 @@ def test_real_n500_eval_structure_top15_costs_and_latex_congruence():
     for obsolete in (
         "fig4_structure_and_attestation.png",
         "fig4_structure_and_attestation.svg",
+        "fig6_retrieval_ablation.png",
+        "fig6_retrieval_ablation.svg",
+        "fig7_attribution_and_helped_hurt.png",
+        "fig7_attribution_and_helped_hurt.svg",
         "fig8_cost_latency_tradeoff.png",
         "fig8_cost_latency_tradeoff.svg",
     ):
