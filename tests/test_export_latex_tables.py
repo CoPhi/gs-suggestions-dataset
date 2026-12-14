@@ -150,13 +150,16 @@ def test_latex_escape_and_synthetic_export(tmp_path: Path):
     assert r"\label{tab:dataset_split}" in tex
     assert r"\label{tab:ir_ablation}" in tex
     assert r"\label{tab:main_results}" in tex
+    assert r"\textbf{Hit@15}" in tex
+    assert r"\textbf{With-RAG Top-15}" in tex
+    assert r"\textbf{Cost/100 (USD)}" in tex
     assert r"Claude Opus 5.5 (pending)" in tex
     assert r"50.00\%" in tex
 
 
 def test_export_real_n500_reports_if_present():
-    local_json = Path("eval/results/rag_test_evaluation.json")
-    llm_json = Path("eval/results/rag_test_llm_evaluation.json")
+    local_json = Path("eval/results/predictions/rag_test_evaluation.json")
+    llm_json = Path("eval/results/predictions/rag_test_llm_evaluation.json")
     if not (local_json.is_file() and llm_json.is_file()):
         return
 
@@ -176,6 +179,6 @@ def test_export_real_n500_reports_if_present():
         "tab:efficiency_cost",
     ):
         assert f"\\label{{{label}}}" in tex
-    # Verifica numeri reali chiave dei 6 modelli N=500 e del retrieval
-    for snippet in (r"46.00\%", r"56.60\%", r"44.40\%", r"39.20\%", r"38.00\%"):
+    # Verifica numeri reali chiave dei modelli N=500, Hit@15, Top-15 e costi Qwen/Llama
+    for snippet in (r"46.00\%", r"55.80\%", r"56.60\%", r"44.40\%", r"39.20\%", r"38.00\%", r"\$0.6546", r"\$0.8669"):
         assert snippet in tex

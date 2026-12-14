@@ -525,10 +525,23 @@ def test_plot_rag_evaluation_with_frontier_upper_bound_and_fig8(tmp_path: Path):
     )
     names = {p.name for p in generated}
     assert "fig1_overall_rag_impact.png" in names
-    assert "fig8_cost_latency_tradeoff.png" in names
-    assert "fig8_cost_latency_tradeoff.svg" in names
+    assert "fig8a_accuracy_vs_latency.png" in names
+    assert "fig8a_accuracy_vs_latency.svg" in names
+    assert "fig8b_accuracy_vs_cost.png" in names
+    assert "fig8b_accuracy_vs_cost.svg" in names
     for p in generated:
         assert p.is_file() and p.stat().st_size > 0
+
+
+def test_estimate_fallback_token_cost_usd_openrouter_rates():
+    from models.rag.lm import estimate_fallback_token_cost_usd
+
+    qwen_cost = estimate_fallback_token_cost_usd("huggingface/Qwen/Qwen2.5-72B-Instruct", 1_000_000, 1_000_000)
+    assert qwen_cost == pytest.approx(0.76, rel=1e-6)
+    llama_cost = estimate_fallback_token_cost_usd("meta-llama/Llama-3.3-70B-Instruct", 1_000_000, 1_000_000)
+    assert llama_cost == pytest.approx(1.38, rel=1e-6)
+    assert estimate_fallback_token_cost_usd("unknown/model", 1000, 500) == 0.0
+    assert estimate_fallback_token_cost_usd("Qwen/Qwen2.5-72B-Instruct", 0, 0) == 0.0
 
 
 def test_signatures_json_schema_has_no_anthropic_unsupported_min_max():
@@ -1031,9 +1044,22 @@ def test_anthropic_max_tokens_preserved_when_reasoning_none(monkeypatch: pytest.
         reasoning_effort="none",
     )
     assert eff_max == 16384
-    assert eff_temp == 0.2
+    # Claude 5+ depreca esplicitamente `temperature` nell'API Anthropic anche senza thinking
+    assert eff_temp is None
     assert extra == {}
     assert norm == "none"
+
+    eff_temp_4, eff_max_4, extra_4, norm_4 = resolve_cloud_lm_kwargs(
+        "anthropic",
+        "claude-opus-4-6",
+        temperature=0.2,
+        max_tokens=None,
+        reasoning_effort="none",
+    )
+    assert eff_max_4 == 16384
+    assert eff_temp_4 == 0.2
+    assert extra_4 == {}
+    assert norm_4 == "none"
 
 
 def test_infilling_only_signature_has_7_dimensions_without_cot_triggers():

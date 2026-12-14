@@ -1,7 +1,8 @@
 """
 Generatore di grafici publication-ready (PNG 300 DPI + SVG vettoriale) per il confronto
 multi-modello No-RAG vs With-RAG (e With-RAG Compiled) sui risultati JSON prodotti da
-`models.rag.evaluation` (`rag_test_evaluation.json`, `rag_test_llm_evaluation.json`).
+`models.rag.evaluation` (`rag_test_evaluation.json`, `rag_test_llm_evaluation.json`,
+`rag_test_frontier_*.json`) e `models.rag.retrieval_evaluation`.
 """
 
 from __future__ import annotations
@@ -17,16 +18,34 @@ import matplotlib
 matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter
+from matplotlib.transforms import Bbox
 import numpy as np
 import seaborn as sns
 
+from models.rag.evaluation import compute_holm_bonferroni
+
 DEFAULT_PLOT_INPUTS: tuple[str, ...] = (
-    "eval/results/rag_test_evaluation.json",
-    "eval/results/rag_test_llm_evaluation.json",
-    "eval/results/rag_test_frontier_evaluation.json",
+    "eval/results/predictions/rag_test_evaluation.json",
+    "eval/results/predictions/rag_test_llm_evaluation.json",
+    "eval/results/predictions/rag_test_frontier_astra.json",
+    "eval/results/predictions/rag_test_frontier_claude.json",
 )
-DEFAULT_RETRIEVAL_INPUT = Path("eval/results/rag_test_retrieval_evaluation.json")
+DEFAULT_RETRIEVAL_INPUT = Path("eval/results/predictions/rag_test_retrieval_evaluation.json")
 DEFAULT_PLOT_DIR = Path("eval/results/plots")
+
+# Ordine canonico allineato con `scripts/export_latex_tables.py`
+CANONICAL_MODEL_ORDER: tuple[str, ...] = (
+    "CNR-ILC/gs-GreBerta",
+    "CNR-ILC/gs-aristoBERTo",
+    "CNR-ILC/gs-Logion",
+    "CNR-ILC/gs-ithaca-tlg",
+    "Qwen/Qwen2.5-72B-Instruct",
+    "meta-llama/Llama-3.3-70B-Instruct",
+    "anthropic/claude-opus-5-5",
+    "openai/gpt-6.2-astra",
+    "gemini/gemini-4-neon",
+)
 
 # Palette colorblind-safe per distinguere No-RAG, With-RAG e With-RAG Compiled
 _MODE_COLORS: dict[str, str] = {
@@ -39,7 +58,6 @@ _MODE_LABELS: dict[str, str] = {
     "with_rag": "With-RAG (k=5)",
     "with_rag_compiled": "With-RAG Compiled",
 }
-
 
 _FRONTIER_PREFIXES: tuple[str, ...] = ("openai/", "anthropic/", "gemini/", "openrouter/")
 
@@ -71,6 +89,65 @@ def _short_model_name(checkpoint: str) -> str:
     return name.replace("-Instruct", "")
 
 
+def _ordered_model_keys(models_map: dict[str, Any]) -> list[str]:
+    """Ordina i checkpoint secondo `CANONICAL_MODEL_ORDER` seguiti da eventuali extra."""
+    ordered = [k for k in CANONICAL_MODEL_ORDER if k in models_map]
+    extras = sorted(k for k in models_map if k not in CANONICAL_MODEL_ORDER)
+    return ordered + extras
+
+
+def _is_partial_model(model_entry: dict[str, Any]) -> tuple[bool, int, int]:
+    """Verifica se la valutazione With-RAG del modello è parziale (`num_completed < num_cases`)."""
+    modes = model_entry.get("modes") or {}
+    ov = (modes.get("with_rag") or next(iter(modes.values()), {})).get("overall") or {}
+    n_comp = int(ov.get("num_completed") or 0)
+    n_cases = int(ov.get("num_cases") or 0)
+    return bool(n_cases > 0 and n_comp < n_cases), n_comp, n_cases
+
+
+def _display_model_name(checkpoint: str, models_map: dict[str, Any]) -> str:
+    """Restituisce il nome compatto del modello con marcatore `†` se il run è parziale."""
+    base = _short_model_name(checkpoint)
+    entry = models_map.get(checkpoint) or {}
+    is_partial, _, _ = _is_partial_model(entry)
+    return f"{base}†" if is_partial else base
+
+
+def _partial_footnote(models_map: dict[str, Any]) -> str:
+    """Genera una nota a piè di figura per eventuali modelli con completamento parziale."""
+    partials: list[str] = []
+    for ckpt, entry in models_map.items():
+        is_part, n_comp, n_cases = _is_partial_model(entry)
+        if is_part:
+            partials.append(f"{_short_model_name(ckpt)}: {n_comp}/{n_cases} With-RAG")
+    if not partials:
+        return ""
+    return "† Partial completion (" + "; ".join(partials) + "); N/A marks slices with 0 completed cases."
+
+
+def _has_metric_key(models_map: dict[str, Any], key: str) -> bool:
+    """Restituisce True se almeno un modello espone `key` nelle metriche `overall`."""
+    for entry in models_map.values():
+        modes = entry.get("modes") or {}
+        for mode_block in modes.values():
+            ov = mode_block.get("overall") or {}
+            if key in ov:
+                return True
+    return False
+
+
+def _bucket_metric_or_nan(bucket: dict[str, Any] | None, key: str) -> float:
+    """
+    Restituisce `float(bucket[key])`, oppure `NaN` se il bucket è assente o ha
+    `num_completed == 0` (evita di disegnare barre `0.0` fuorvianti su run parziali).
+    """
+    if not bucket:
+        return float("nan")
+    if "num_completed" in bucket and float(bucket.get("num_completed") or 0.0) <= 0.0:
+        return float("nan")
+    return float(bucket.get(key, 0.0))
+
+
 def _configure_paper_style() -> None:
     """Imposta uno stile grafico pulito adatto a paper e presentazioni."""
     sns.set_theme(style="whitegrid", context="paper")
@@ -95,12 +172,13 @@ def load_and_merge_evaluation_reports(
     input_paths: Sequence[str | Path],
 ) -> dict[str, Any]:
     """
-    Carica uno o più JSON di valutazione e fonde `models` preservando l'ordine di ingresso.
+    Carica uno o più JSON di valutazione e fonde `models` nell'ordine canonico.
     I file opzionali non ancora esistenti vengono ignorati; solleva `FileNotFoundError` se
     nessuno dei file indicati è disponibile e `ValueError` se i report appartengono a
-    split o dimensioni differenti (es. 250 vs 500 casi).
+    split o dimensioni differenti (es. 250 vs 500 casi). Ricalcola Holm-Bonferroni
+    congiunto sull'intera coorte fusa.
     """
-    merged_models: dict[str, dict[str, Any]] = {}
+    raw_models: dict[str, dict[str, Any]] = {}
     loaded_sources: list[str] = []
     meta_ref: dict[str, Any] = {}
     seen_sizes: dict[int, list[str]] = {}
@@ -129,7 +207,7 @@ def load_and_merge_evaluation_reports(
                 "split_manifest_path": payload.get("split_manifest_path"),
             }
         for ckpt, res in (payload.get("models") or {}).items():
-            merged_models[ckpt] = res
+            raw_models[ckpt] = res
 
     if len(seen_sizes) > 1:
         details = ", ".join(f"{sz} casi in {paths}" for sz, paths in sorted(seen_sizes.items()))
@@ -142,16 +220,33 @@ def load_and_merge_evaluation_reports(
             f"Impossibile fondere report di valutazione provenienti da split diversi: {details}."
         )
 
-    if not loaded_sources or not merged_models:
+    if not loaded_sources or not raw_models:
         raise FileNotFoundError(
             "Nessun file JSON di valutazione valido trovato tra: "
             + ", ".join(str(p) for p in input_paths)
         )
 
+    # Riordina i modelli secondo CANONICAL_MODEL_ORDER per coerenza con le tabelle LaTeX
+    merged_models: dict[str, dict[str, Any]] = {
+        k: raw_models[k] for k in _ordered_model_keys(raw_models)
+    }
+
+    # Ricalcola Holm-Bonferroni congiunto su tutta la coorte fusa
+    joint_holm: dict[str, dict[str, dict[str, Any]]] = {}
+    for metric_key in ("top1", "top5", "plausible_top1", "plausible_top5"):
+        raw_p_map: dict[str, float] = {}
+        for ckpt, entry in merged_models.items():
+            mc = ((entry.get("statistical_analysis") or {}).get("no_rag_vs_with_rag") or {}).get("mcnemar") or {}
+            if metric_key in mc and "mcnemar_p" in mc[metric_key]:
+                raw_p_map[ckpt] = float(mc[metric_key]["mcnemar_p"])
+        if raw_p_map:
+            joint_holm[metric_key] = compute_holm_bonferroni(raw_p_map)
+
     return {
         **meta_ref,
         "sources": loaded_sources,
         "models": merged_models,
+        "joint_holm": joint_holm,
     }
 
 
@@ -190,20 +285,39 @@ def _present_modes(models_map: dict[str, dict[str, Any]]) -> list[str]:
     return modes
 
 
-def _annotate_bars(ax: plt.Axes, bars: Any, fmt: str = "{:.1f}") -> None:
-    """Aggiunge etichette numeriche compatte sopra ogni barra."""
+def _annotate_bars(
+    ax: plt.Axes,
+    bars: Any,
+    fmt: str = "{:.1f}",
+    fontsize: float = 7.5,
+    show_na: bool = False,
+) -> None:
+    """Aggiunge etichette numeriche compatte sopra ogni barra (o `N/A` su slice vuote)."""
     for bar in bars:
         h = bar.get_height()
+        cx = bar.get_x() + bar.get_width() / 2.0
         if np.isnan(h):
+            if show_na:
+                ax.annotate(
+                    "N/A",
+                    xy=(cx, 1.5),
+                    xytext=(0, 1),
+                    textcoords="offset points",
+                    ha="center",
+                    va="bottom",
+                    fontsize=max(5.8, fontsize - 1.0),
+                    color="#6b7280",
+                    style="italic",
+                )
             continue
         ax.annotate(
             fmt.format(h),
-            xy=(bar.get_x() + bar.get_width() / 2.0, h),
-            xytext=(0, 3),
+            xy=(cx, h),
+            xytext=(0, 2.5),
             textcoords="offset points",
             ha="center",
             va="bottom",
-            fontsize=7.5,
+            fontsize=fontsize,
         )
 
 
@@ -213,18 +327,37 @@ def plot_overall_rag_impact(
     formats: Sequence[str] = ("png", "svg"),
     dpi: int = 300,
 ) -> list[Path]:
-    """Figura 1: Confronto globale No-RAG vs With-RAG (e Compiled) su Top-1, Top-5 e MRR."""
+    """Figura 1: Confronto globale No-RAG vs With-RAG (e Compiled) su Top-1, Top-5, Top-15 e MRR."""
     models_map = merged["models"]
     model_names = list(models_map.keys())
-    short_labels = [_short_model_name(m) for m in model_names]
+    short_labels = [_display_model_name(m, models_map) for m in model_names]
     modes = _present_modes(models_map)
+    has_top15 = _has_metric_key(models_map, "top15")
 
-    metrics = [
-        ("top1", "Top-1 Strict EM (%)"),
-        ("top5", "Top-5 Strict EM (%)"),
-        ("mrr", "MRR (%)"),
-    ]
-    fig, axes = plt.subplots(1, 3, figsize=(14.5, 4.4), sharey=False)
+    if has_top15:
+        metrics = [
+            ("top1", "Top-1 Strict EM (%)"),
+            ("top5", "Top-5 Strict EM (%)"),
+            ("top15", "Top-15 Strict EM (%)"),
+            ("mrr", "MRR (%)"),
+        ]
+        fig, axes_grid = plt.subplots(2, 2, figsize=(14.5, 8.6), sharey=True)
+        axes = list(axes_grid.flat)
+        legend_y = 0.935
+        title_y = 0.985
+        rect_top = 0.895
+    else:
+        metrics = [
+            ("top1", "Top-1 Strict EM (%)"),
+            ("top5", "Top-5 Strict EM (%)"),
+            ("mrr", "MRR (%)"),
+        ]
+        fig, axes_row = plt.subplots(1, 3, figsize=(14.5, 4.8), sharey=True)
+        axes = list(axes_row)
+        legend_y = 0.90
+        title_y = 0.98
+        rect_top = 0.84
+
     x = np.arange(len(model_names))
     width = 0.72 / max(1, len(modes))
     frontier_indices = [idx for idx, m in enumerate(model_names) if _is_frontier_model(m)]
@@ -251,7 +384,7 @@ def plot_overall_rag_impact(
                 if s_idx == 0 and ax is axes[0]:
                     ax.text(
                         (start_i + end_i) / 2.0,
-                        97.5,
+                        104.5,
                         "Frontier Upper Bound",
                         ha="center",
                         va="top",
@@ -305,20 +438,25 @@ def plot_overall_rag_impact(
 
         ax.set_title(title)
         ax.set_xticks(x)
-        ax.set_xticklabels(short_labels, rotation=15, ha="right")
-        ax.set_ylim(0, max(100.0, ax.get_ylim()[1] * 1.12))
-        ax.set_ylabel("Score (%)" if ax is axes[0] else "")
+        ax.set_xticklabels(short_labels, rotation=16, ha="right")
+        ax.set_ylim(0, 108)
+        ax.set_yticks([0, 20, 40, 60, 80, 100])
+        if (has_top15 and ax in (axes[0], axes[2])) or (not has_top15 and ax is axes[0]):
+            ax.set_ylabel("Score (%)")
 
     handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", ncol=len(modes), frameon=False, bbox_to_anchor=(0.5, 1.05))
+    fig.legend(handles, labels, loc="upper center", ncol=len(modes), frameon=False, bbox_to_anchor=(0.5, legend_y))
     n_cases = int((merged.get("subset_summary") or {}).get("actual_size", 250))
     fig.suptitle(
         f"Overall RAG Impact Across Models (n={n_cases} cases)",
-        y=1.12,
+        y=title_y,
         fontsize=12.5,
         fontweight="bold",
     )
-    fig.tight_layout()
+    footnote = _partial_footnote(models_map)
+    if footnote:
+        fig.text(0.5, 0.008, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
+    fig.tight_layout(rect=(0.0, 0.03 if footnote else 0.0, 1.0, rect_top))
     return _save_figure(fig, out_dir, "fig1_overall_rag_impact", formats=formats, dpi=dpi)
 
 
@@ -328,28 +466,32 @@ def plot_topk_curves(
     formats: Sequence[str] = ("png", "svg"),
     dpi: int = 300,
 ) -> list[Path]:
-    """Figura 2: Curve Top-K (@1, @5, @10, @20) No-RAG vs With-RAG per tutti i modelli."""
+    """Figura 2: Curve Top-K (@1, @5, @10, @15, @20) No-RAG vs With-RAG per tutti i modelli."""
     models_map = merged["models"]
     model_names = list(models_map.keys())
     palette = sns.color_palette("colorblind", n_colors=max(3, len(model_names)))
-    k_keys = ["top1", "top5", "top10", "top20"]
-    k_labels = ["@1", "@5", "@10", "@20"]
-    x = np.arange(len(k_keys))
+    has_top15 = _has_metric_key(models_map, "top15")
 
-    fig, axes = plt.subplots(1, 2, figsize=(12.0, 4.6), sharey=True)
+    if has_top15:
+        strict_keys = ["top1", "top5", "top10", "top15", "top20"]
+        plaus_keys = ["plausible_top1", "plausible_top5", "plausible_top10", "plausible_top15", "plausible_top20"]
+        k_labels = ["@1", "@5", "@10", "@15", "@20"]
+    else:
+        strict_keys = ["top1", "top5", "top10", "top20"]
+        plaus_keys = ["plausible_top1", "plausible_top5", "plausible_top10", "plausible_top20"]
+        k_labels = ["@1", "@5", "@10", "@20"]
+    x = np.arange(len(k_labels))
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.6, 5.0), sharey=True)
     panels = [
-        (axes[0], "Strict Gold Exact Match (%)", ["top1", "top5", "top10", "top20"]),
-        (
-            axes[1],
-            "Plausible-Aware Match (%)",
-            ["plausible_top1", "plausible_top5", "plausible_top10", "plausible_top20"],
-        ),
+        (axes[0], "Strict Gold Exact Match (%)", strict_keys),
+        (axes[1], "Plausible-Aware Match (%)", plaus_keys),
     ]
 
     for ax, title, keys in panels:
         for m_idx, ckpt in enumerate(model_names):
             color = palette[m_idx]
-            short = _short_model_name(ckpt)
+            short = _display_model_name(ckpt, models_map)
             modes = models_map[ckpt].get("modes") or {}
             if "no_rag" in modes:
                 y_no = [float(modes["no_rag"].get("overall", {}).get(k, 0.0)) for k in keys]
@@ -365,14 +507,18 @@ def plot_topk_curves(
         ax.set_xticks(x)
         ax.set_xticklabels(k_labels)
         ax.set_xlabel("Cutoff K")
-        ax.set_ylim(0, 100)
+        ax.set_ylim(0, 102)
+        ax.set_yticks([0, 20, 40, 60, 80, 100])
         if ax is axes[0]:
             ax.set_ylabel("Accuracy (%)")
 
     handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False)
-    fig.suptitle("Top-K Accuracy Curves: No-RAG (dashed) vs With-RAG (solid)", y=1.02, fontsize=12.5, fontweight="bold")
-    fig.tight_layout()
+    fig.legend(handles, labels, loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False, fontsize=8.5)
+    fig.suptitle("Top-K Accuracy Curves: No-RAG (dashed) vs With-RAG (solid)", y=0.98, fontsize=12.5, fontweight="bold")
+    footnote = _partial_footnote(models_map)
+    if footnote:
+        fig.text(0.45, 0.01, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
+    fig.tight_layout(rect=(0.0, 0.04 if footnote else 0.0, 1.0, 0.92))
     return _save_figure(fig, out_dir, "fig2_topk_curves", formats=formats, dpi=dpi)
 
 
@@ -382,33 +528,37 @@ def plot_by_difficulty(
     formats: Sequence[str] = ("png", "svg"),
     dpi: int = 300,
 ) -> list[Path]:
-    """Figura 3: Confronto per Difficoltà (1, 2, 3) su Top-1 e Top-5 Strict EM."""
+    """Figura 3: Confronto per Difficoltà (1, 2, 3) su Top-1, Top-5 e Top-15 Strict EM."""
     models_map = merged["models"]
     model_names = list(models_map.keys())
     diffs = ["1", "2", "3"]
     modes = _present_modes(models_map)
+    has_top15 = _has_metric_key(models_map, "top15")
 
-    fig, axes = plt.subplots(2, len(diffs), figsize=(13.5, 7.2), sharey="row")
+    metric_rows: list[tuple[str, str]] = [
+        ("top1", "Top-1 Strict EM (%)"),
+        ("top5", "Top-5 Strict EM (%)"),
+    ]
+    if has_top15:
+        metric_rows.append(("top15", "Top-15 Strict EM (%)"))
+
+    fig_h = 11.2 if len(metric_rows) == 3 else 7.4
+    fig, axes = plt.subplots(len(metric_rows), len(diffs), figsize=(16.8, fig_h), sharey="row")
     if len(diffs) == 1:
-        axes = np.array([[axes[0]], [axes[1]]])
+        axes = np.array([[axes[r]] for r in range(len(metric_rows))])
 
     x = np.arange(len(model_names))
-    width = 0.72 / max(1, len(modes))
-    short_labels = [_short_model_name(m) for m in model_names]
+    width = 0.78 / max(1, len(modes))
+    short_labels = [_display_model_name(m, models_map) for m in model_names]
 
-    for row_idx, (metric_key, row_label) in enumerate(
-        (("top1", "Top-1 Strict EM (%)"), ("top5", "Top-5 Strict EM (%)"))
-    ):
+    for row_idx, (metric_key, row_label) in enumerate(metric_rows):
         for col_idx, d_key in enumerate(diffs):
             ax = axes[row_idx, col_idx]
             for m_idx, mode_key in enumerate(modes):
                 vals = [
-                    float(
-                        (models_map[m].get("modes") or {})
-                        .get(mode_key, {})
-                        .get("by_difficulty", {})
-                        .get(d_key, {})
-                        .get(metric_key, 0.0)
+                    _bucket_metric_or_nan(
+                        ((models_map[m].get("modes") or {}).get(mode_key, {}).get("by_difficulty") or {}).get(d_key),
+                        metric_key,
                     )
                     for m in model_names
                 ]
@@ -416,46 +566,49 @@ def plot_by_difficulty(
                 bars = ax.bar(
                     x + offset,
                     vals,
-                    width=width * 0.92,
+                    width=width * 0.88,
                     color=_MODE_COLORS.get(mode_key, "#333333"),
                     label=_MODE_LABELS.get(mode_key, mode_key),
                     edgecolor="white",
                     linewidth=0.6,
                 )
-                _annotate_bars(ax, bars)
+                _annotate_bars(ax, bars, fontsize=5.9, show_na=True)
 
             if row_idx == 0:
                 ax.set_title(f"Difficulty {d_key}")
             ax.set_xticks(x)
-            ax.set_xticklabels(short_labels, rotation=18, ha="right")
-            ax.set_ylim(0, 105)
+            ax.set_xticklabels(short_labels, rotation=20, ha="right", fontsize=8.5)
+            ax.set_ylim(0, 110)
+            ax.set_yticks([0, 20, 40, 60, 80, 100])
             if col_idx == 0:
                 ax.set_ylabel(row_label)
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", ncol=len(modes), frameon=False, bbox_to_anchor=(0.5, 1.03))
-    fig.suptitle("RAG Impact Stratified by Papyrological Difficulty", y=1.08, fontsize=12.5, fontweight="bold")
-    fig.tight_layout()
+    legend_y = 0.945 if len(metric_rows) == 3 else 0.93
+    rect_top = 0.91 if len(metric_rows) == 3 else 0.88
+    fig.legend(handles, labels, loc="upper center", ncol=len(modes), frameon=False, bbox_to_anchor=(0.5, legend_y))
+    fig.suptitle("RAG Impact Stratified by Papyrological Difficulty", y=0.985, fontsize=12.5, fontweight="bold")
+    footnote = _partial_footnote(models_map)
+    if footnote:
+        fig.text(0.5, 0.006, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
+    fig.tight_layout(rect=(0.0, 0.025 if footnote else 0.0, 1.0, rect_top))
     return _save_figure(fig, out_dir, "fig3_by_difficulty", formats=formats, dpi=dpi)
 
 
-def plot_structure_and_attestation(
+def plot_single_vs_multi_word(
     merged: dict[str, Any],
     out_dir: Path,
     formats: Sequence[str] = ("png", "svg"),
     dpi: int = 300,
 ) -> list[Path]:
-    """Figura 4: Single-Word vs Multi-Word e Copertura Corpus (Attested vs Unattested)."""
+    """Figura 4a: Breakdown strutturale Single-Word vs Multi-Word (Top-1 Strict EM %) con legenda esterna."""
     models_map = merged["models"]
     model_names = list(models_map.keys())
-    short_labels = [_short_model_name(m) for m in model_names]
+    short_labels = [_display_model_name(m, models_map) for m in model_names]
     x = np.arange(len(model_names))
-    width = 0.20
+    width = 0.19
 
-    fig, axes = plt.subplots(1, 2, figsize=(13.8, 4.8), sharey=True)
-
-    # Pannello sinistro: Single-Word vs Multi-Word (Top-1 Strict)
-    ax_l = axes[0]
+    fig, ax = plt.subplots(figsize=(11.8, 5.6))
     struct_series = [
         ("single_word", "no_rag", "Single-Word (No-RAG)", "#95a5a6", "//"),
         ("single_word", "with_rag", "Single-Word (With-RAG)", "#1f77b4", None),
@@ -464,35 +617,59 @@ def plot_structure_and_attestation(
     ]
     for idx, (sk, mk, lbl, col, hatch) in enumerate(struct_series):
         vals = [
-            float(
-                (models_map[m].get("modes") or {})
-                .get(mk, {})
-                .get("by_word_structure", {})
-                .get(sk, {})
-                .get("top1", 0.0)
+            _bucket_metric_or_nan(
+                ((models_map[m].get("modes") or {}).get(mk, {}).get("by_word_structure") or {}).get(sk),
+                "top1",
             )
             for m in model_names
         ]
         offset = (idx - 1.5) * width
-        bars = ax_l.bar(
+        bars = ax.bar(
             x + offset,
             vals,
-            width=width * 0.92,
+            width=width * 0.90,
             color=col,
             hatch=hatch,
             edgecolor="white",
             label=lbl,
         )
-        _annotate_bars(ax_l, bars)
-    ax_l.set_title("Single-Word vs Multi-Word (Top-1 Strict %)")
-    ax_l.set_xticks(x)
-    ax_l.set_xticklabels(short_labels, rotation=15, ha="right")
-    ax_l.set_ylabel("Top-1 Strict EM (%)")
-    ax_l.set_ylim(0, 100)
-    ax_l.legend(loc="upper right", frameon=True, fontsize=8)
+        _annotate_bars(ax, bars, fontsize=7.5, show_na=True)
 
-    # Pannello destro: Attested vs Unattested nel Corpus RAG (Top-1 Strict)
-    ax_r = axes[1]
+    ax.set_xticks(x)
+    ax.set_xticklabels(short_labels, rotation=16, ha="right")
+    ax.set_ylabel("Top-1 Strict EM (%)")
+    ax.set_ylim(0, 106)
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
+
+    handles, labels = ax.get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.91), ncol=4, frameon=False)
+    fig.suptitle(
+        "Structural Breakdown: Single-Word vs Multi-Word (Top-1 Strict EM)",
+        y=0.975,
+        fontsize=12.5,
+        fontweight="bold",
+    )
+    footnote = _partial_footnote(models_map)
+    if footnote:
+        fig.text(0.5, 0.01, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
+    fig.tight_layout(rect=(0.0, 0.045 if footnote else 0.0, 1.0, 0.85))
+    return _save_figure(fig, out_dir, "fig4a_single_vs_multi_word", formats=formats, dpi=dpi)
+
+
+def plot_corpus_coverage_impact(
+    merged: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Figura 4b: Copertura nel Corpus RAG (Attested vs Unattested, Top-1 Strict EM %) con legenda esterna."""
+    models_map = merged["models"]
+    model_names = list(models_map.keys())
+    short_labels = [_display_model_name(m, models_map) for m in model_names]
+    x = np.arange(len(model_names))
+    width = 0.19
+
+    fig, ax = plt.subplots(figsize=(11.8, 5.6))
     att_series = [
         ("attested", "no_rag", "Corpus-Attested (No-RAG)", "#95a5a6", "//"),
         ("attested", "with_rag", "Corpus-Attested (With-RAG)", "#2ca02c", None),
@@ -501,33 +678,56 @@ def plot_structure_and_attestation(
     ]
     for idx, (ak, mk, lbl, col, hatch) in enumerate(att_series):
         vals = [
-            float(
-                (models_map[m].get("corpus_attestation_analysis") or {})
-                .get(ak, {})
-                .get(mk, {})
-                .get("top1", 0.0)
+            _bucket_metric_or_nan(
+                ((models_map[m].get("corpus_attestation_analysis") or {}).get(ak, {}) or {}).get(mk),
+                "top1",
             )
             for m in model_names
         ]
         offset = (idx - 1.5) * width
-        bars = ax_r.bar(
+        bars = ax.bar(
             x + offset,
             vals,
-            width=width * 0.92,
+            width=width * 0.90,
             color=col,
             hatch=hatch,
             edgecolor="white",
             label=lbl,
         )
-        _annotate_bars(ax_r, bars)
-    ax_r.set_title("Corpus Coverage Impact: Attested vs Unattested (Top-1 %)")
-    ax_r.set_xticks(x)
-    ax_r.set_xticklabels(short_labels, rotation=15, ha="right")
-    ax_r.legend(loc="upper right", frameon=True, fontsize=8)
+        _annotate_bars(ax, bars, fontsize=7.5, show_na=True)
 
-    fig.suptitle("Structural & Retrieval Coverage Breakdown", y=1.03, fontsize=12.5, fontweight="bold")
-    fig.tight_layout()
-    return _save_figure(fig, out_dir, "fig4_structure_and_attestation", formats=formats, dpi=dpi)
+    ax.set_xticks(x)
+    ax.set_xticklabels(short_labels, rotation=16, ha="right")
+    ax.set_ylabel("Top-1 Strict EM (%)")
+    ax.set_ylim(0, 106)
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
+
+    handles, labels = ax.get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.91), ncol=4, frameon=False)
+    fig.suptitle(
+        "Corpus Coverage Impact: Attested vs Unattested (Top-1 Strict EM)",
+        y=0.975,
+        fontsize=12.5,
+        fontweight="bold",
+    )
+    footnote = _partial_footnote(models_map)
+    if footnote:
+        fig.text(0.5, 0.01, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
+    fig.tight_layout(rect=(0.0, 0.045 if footnote else 0.0, 1.0, 0.85))
+    return _save_figure(fig, out_dir, "fig4b_corpus_coverage_impact", formats=formats, dpi=dpi)
+
+
+def plot_structure_and_attestation(
+    merged: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Wrapper retrocompatibile che genera le due figure separate `fig4a` e `fig4b`."""
+    saved: list[Path] = []
+    saved.extend(plot_single_vs_multi_word(merged, out_dir, formats=formats, dpi=dpi))
+    saved.extend(plot_corpus_coverage_impact(merged, out_dir, formats=formats, dpi=dpi))
+    return saved
 
 
 def plot_by_papyrus(
@@ -536,7 +736,7 @@ def plot_by_papyrus(
     formats: Sequence[str] = ("png", "svg"),
     dpi: int = 300,
 ) -> list[Path]:
-    """Figura 5: Confronto per Papiro Ercolanese (No-RAG vs With-RAG Top-1 e Top-5)."""
+    """Figura 5: Confronto per Papiro Ercolanese (Top-1, Top-5 e Top-15 in pannelli verticali)."""
     models_map = merged["models"]
     model_names = list(models_map.keys())
     papyri = sorted(
@@ -549,33 +749,38 @@ def plot_by_papyrus(
     if not papyri:
         return []
 
+    has_top15 = _has_metric_key(models_map, "top15")
+    metric_rows: list[tuple[str, str]] = [
+        ("top1", "Top-1 Strict EM (%) by Papyrus"),
+        ("top5", "Top-5 Strict EM (%) by Papyrus"),
+    ]
+    if has_top15:
+        metric_rows.append(("top15", "Top-15 Strict EM (%) by Papyrus"))
+
     palette = sns.color_palette("colorblind", n_colors=max(3, len(model_names)))
-    # Scala dinamicamente la larghezza per accomodare i 9 papiri senza sovrapporre barre ed etichette
-    fig_w = max(13.5, len(papyri) * 1.75)
-    fig, axes = plt.subplots(1, 2, figsize=(fig_w, 5.0), sharey=True)
+    fig_w = max(14.5, len(papyri) * 1.65)
+    fig_h = 3.5 * len(metric_rows) + 1.9
+    fig, axes_col = plt.subplots(len(metric_rows), 1, figsize=(fig_w, fig_h), sharex=True, sharey=True)
+    axes = list(axes_col) if len(metric_rows) > 1 else [axes_col]
+
     x = np.arange(len(papyri))
     total_bars = len(model_names) * 2
-    width = 0.78 / max(1, total_bars)
+    width = 0.80 / max(1, total_bars)
 
-    for ax, metric_key, title in (
-        (axes[0], "top1", "Top-1 Strict EM (%) by Papyrus"),
-        (axes[1], "top5", "Top-5 Strict EM (%) by Papyrus"),
-    ):
+    for ax, (metric_key, title) in zip(axes, metric_rows):
         bar_idx = 0
         for m_idx, ckpt in enumerate(model_names):
             col = palette[m_idx]
-            short = _short_model_name(ckpt)
+            short = _display_model_name(ckpt, models_map)
             modes = models_map[ckpt].get("modes") or {}
             for mode_key, alpha, hatch, suffix in (
                 ("no_rag", 0.45, "//", "No-RAG"),
                 ("with_rag", 0.95, None, "With-RAG"),
             ):
                 vals = [
-                    float(
-                        modes.get(mode_key, {})
-                        .get("by_papyrus", {})
-                        .get(pap, {})
-                        .get(metric_key, 0.0)
+                    _bucket_metric_or_nan(
+                        (modes.get(mode_key, {}).get("by_papyrus") or {}).get(pap),
+                        metric_key,
                     )
                     for pap in papyri
                 ]
@@ -593,18 +798,32 @@ def plot_by_papyrus(
                 bar_idx += 1
 
         ax.set_title(title)
-        ax.set_xticks(x)
-        ax.set_xticklabels(papyri, rotation=25, ha="right")
-        ax.set_ylim(0, 100)
-        if ax is axes[0]:
-            ax.set_ylabel("Accuracy (%)")
+        ax.set_ylabel("Accuracy (%)")
+        ax.set_ylim(0, 104)
+        ax.set_yticks([0, 20, 40, 60, 80, 100])
+
+    axes[-1].set_xticks(x)
+    axes[-1].set_xticklabels(papyri, rotation=22, ha="right")
 
     handles, labels = axes[0].get_legend_handles_labels()
-    legend_cols = min(5, len(labels)) if len(model_names) > 6 else min(4, len(labels))
-    title_y = 1.16 if len(model_names) > 6 else 1.14
-    fig.legend(handles, labels, loc="upper center", ncol=legend_cols, frameon=False, bbox_to_anchor=(0.5, 1.08))
-    fig.suptitle("Performance Across Herculaneum Papyri", y=title_y, fontsize=12.5, fontweight="bold")
-    fig.tight_layout()
+    legend_cols = 4
+    n_legend_rows = int(np.ceil(len(labels) / legend_cols))
+    legend_y = 0.955 if len(metric_rows) == 3 else 0.945
+    rect_top = max(0.80, legend_y - 0.022 * n_legend_rows - 0.012)
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        ncol=legend_cols,
+        frameon=False,
+        bbox_to_anchor=(0.5, legend_y),
+        fontsize=8.5,
+    )
+    fig.suptitle("Performance Across Herculaneum Papyri", y=0.985, fontsize=12.5, fontweight="bold")
+    footnote = _partial_footnote(models_map)
+    if footnote:
+        fig.text(0.5, 0.006, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
+    fig.tight_layout(rect=(0.0, 0.025 if footnote else 0.0, 1.0, rect_top))
     return _save_figure(fig, out_dir, "fig5_by_papyrus", formats=formats, dpi=dpi)
 
 
@@ -637,7 +856,7 @@ def plot_retrieval_ablation(
     ks = [int(k) for k in (retrieval_report.get("ks") or [1, 3, 5, 10, 20])]
     ceiling_rate = float(retrieval_report.get("corpus_ceiling_rate", 0.0) or 0.0)
 
-    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.6))
+    fig, axes = plt.subplots(1, 2, figsize=(14.0, 5.2))
 
     # Pannello A: Curve Hit@K vs Corpus Ceiling
     ax0 = axes[0]
@@ -664,17 +883,24 @@ def plot_retrieval_ablation(
     ax0.set_xlabel("Top-K Passages")
     ax0.set_ylabel("Hit Rate (%)")
     ax0.set_xticks(ks)
-    ax0.set_ylim(0, min(100, max(ceiling_rate + 12.0, 60.0)))
-    ax0.legend(frameon=False, loc="lower right")
+    ax0.set_ylim(0, min(100, max(ceiling_rate + 14.0, 60.0)))
+    ax0.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, fontsize=8.5)
 
-    # Pannello B: Metriche IR chiave (Hit@5, MRR@20, nDCG@5, Cond. Recall@5)
+    # Pannello B: Metriche IR chiave (Hit@5, Hit@15 se disponibile, MRR@20, nDCG@5, Cond. Recall@5)
     ax1 = axes[1]
-    metric_specs = [
+    has_hit15 = any("hit@15" in ((cfgs[c].get("overall") or {})) for c in cfg_order)
+    metric_specs: list[tuple[str, str, str]] = [
         ("overall", "hit@5", "Hit@5"),
-        ("overall", "mrr@20", "MRR@20"),
-        ("overall", "ndcg@5", "nDCG@5"),
-        ("on_corpus_ceiling", "hit@5", "Cond. Recall@5"),
     ]
+    if has_hit15:
+        metric_specs.append(("overall", "hit@15", "Hit@15"))
+    metric_specs.extend(
+        [
+            ("overall", "mrr@20", "MRR@20"),
+            ("overall", "ndcg@5", "nDCG@5"),
+            ("on_corpus_ceiling", "hit@5", "Cond. Recall@5"),
+        ]
+    )
     x = np.arange(len(metric_specs))
     width = 0.72 / max(1, len(cfg_order))
     for idx, cfg in enumerate(cfg_order):
@@ -689,7 +915,7 @@ def plot_retrieval_ablation(
         )
         _annotate_bars(ax1, bars, fmt="{:.1f}")
 
-    # Annotazione sintetica dei p-value McNemar su Hit@5
+    # Annotazione sintetica dei p-value McNemar su Hit@5 (spazio superiore libero grazie a legenda esterna)
     mc_comps = retrieval_report.get("mcnemar_comparisons") or {}
     mc_notes: list[str] = []
     for key, lbl in (("hybrid_rrf_vs_bm25_only_hit5", "vs BM25"), ("hybrid_rrf_vs_dense_only_hit5", "vs Dense")):
@@ -712,10 +938,10 @@ def plot_retrieval_ablation(
     ax1.set_xticklabels([lbl for _, _, lbl in metric_specs])
     ax1.set_ylabel("Score (%)")
     ax1.set_ylim(0, 100)
-    ax1.legend(frameon=False, loc="upper right")
+    ax1.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=len(cfg_order), fontsize=8.5)
 
-    fig.suptitle("Isolated Hybrid Retriever Evaluation & Ablation", y=1.03, fontsize=12.5, fontweight="bold")
-    fig.tight_layout()
+    fig.suptitle("Isolated Hybrid Retriever Evaluation & Ablation", y=0.98, fontsize=12.5, fontweight="bold")
+    fig.tight_layout(rect=(0.0, 0.02, 1.0, 0.93))
     return _save_figure(fig, out_dir, "fig6_retrieval_ablation", formats=formats, dpi=dpi)
 
 
@@ -725,7 +951,7 @@ def plot_attribution_and_helped_hurt(
     formats: Sequence[str] = ("png", "svg"),
     dpi: int = 300,
 ) -> list[Path]:
-    """Figura 7: Attribuzione Retrieval x Generazione (3 fasce) e RAG Helped vs Hurt con McNemar."""
+    """Figura 7: Attribuzione Retrieval x Generazione (3 fasce) e RAG Helped vs Hurt con McNemar/Holm."""
     models_map = merged.get("models") or {}
     has_attr = any("retrieval_attribution_analysis" in res for res in models_map.values())
     has_stat = any("statistical_analysis" in res for res in models_map.values())
@@ -733,8 +959,9 @@ def plot_attribution_and_helped_hurt(
         return []
 
     model_names = list(models_map.keys())
-    short_labels = [_short_model_name(m) for m in model_names]
-    fig, axes = plt.subplots(1, 2, figsize=(14.2, 4.8))
+    short_labels = [_display_model_name(m, models_map) for m in model_names]
+    joint_holm_top1 = (merged.get("joint_holm") or {}).get("top1") or {}
+    fig, axes = plt.subplots(1, 2, figsize=(14.8, 5.8))
 
     # Pannello A: Top-1 sulle 3 fasce disgiunte (Gold in Top-5, Solo Indice, Non Attestato)
     ax0 = axes[0]
@@ -747,12 +974,12 @@ def plot_attribution_and_helped_hurt(
         palette = sns.color_palette("colorblind", n_colors=max(3, len(model_names)))
         x = np.arange(len(tiers))
         total_bars = len(model_names) * 2
-        width = 0.76 / max(1, total_bars)
+        width = 0.78 / max(1, total_bars)
         b_idx = 0
         for m_idx, ckpt in enumerate(model_names):
             attr = models_map[ckpt].get("retrieval_attribution_analysis") or {}
             col = palette[m_idx]
-            short = _short_model_name(ckpt)
+            short = _display_model_name(ckpt, models_map)
             for mode_key, alpha, hatch, suffix in (
                 ("no_rag", 0.42, "//", "No-RAG"),
                 ("with_rag", 0.95, None, "With-RAG"),
@@ -777,8 +1004,16 @@ def plot_attribution_and_helped_hurt(
         ax0.set_xticks(x)
         ax0.set_xticklabels([lbl for _, lbl in tiers])
         ax0.set_ylabel("Top-1 Strict EM (%)")
-        ax0.set_ylim(0, 100)
-        ax0.legend(frameon=False, fontsize=7.5, ncol=2, loc="upper right")
+        ax0.set_ylim(0, 104)
+        ax0.set_yticks([0, 20, 40, 60, 80, 100])
+        # Sposta la legenda sotto l'asse X per evitare qualsiasi sovrapposizione con le barre Frontier
+        ax0.legend(
+            frameon=False,
+            fontsize=7.2,
+            ncol=3 if len(model_names) > 4 else 2,
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.14),
+        )
 
     # Pannello B: Barre divergenti RAG Helped (+) vs RAG Hurt (-) su Top-1
     ax1 = axes[1]
@@ -795,7 +1030,11 @@ def plot_attribution_and_helped_hurt(
             u = int(mc.get("rag_hurt", 0))
             helped_vals.append(h)
             hurt_vals.append(-u)
-            sig = str(mc.get("significance_holm") or mc.get("significance", "ns"))
+            sig = str(
+                (joint_holm_top1.get(ckpt) or {}).get("significance_holm")
+                or mc.get("significance_holm")
+                or mc.get("significance", "ns")
+            )
             annotations.append(
                 f"+{h} / -{u} | Δ {ci.get('delta', 0.0):+.1f}% [{ci.get('ci_low', 0.0):+.1f}, {ci.get('ci_high', 0.0):+.1f}] ({sig})"
             )
@@ -804,7 +1043,7 @@ def plot_attribution_and_helped_hurt(
         ax1.barh(y_pos, hurt_vals, color="#e74c3c", height=0.52, label="RAG Hurt (1 → 0)")
         ax1.axvline(0, color="#2c3e50", linewidth=1.0)
         max_abs = max([abs(v) for v in helped_vals + hurt_vals] + [10])
-        ax1.set_xlim(-max_abs * 0.45, max_abs * 2.05)
+        ax1.set_xlim(-max_abs * 0.45, max_abs * 2.45)
         for idx, (h_v, note) in enumerate(zip(helped_vals, annotations)):
             ax1.text(h_v + max(1.0, max_abs * 0.04), idx, note, va="center", ha="left", fontsize=8.0)
 
@@ -813,28 +1052,18 @@ def plot_attribution_and_helped_hurt(
         ax1.invert_yaxis()
         ax1.set_xlabel("Number of Discordant Cases (Top-1)")
         ax1.set_title("Paired Case Transitions: RAG Helped vs Hurt")
-        # Sposta la legenda sotto l'asse X per evitare collisioni con l'annotazione dell'ultima barra.
-        ax1.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2)
+        ax1.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=2, fontsize=8.0)
 
-    fig.suptitle("Retrieval-Generation Attribution & McNemar Significance", y=1.03, fontsize=12.5, fontweight="bold")
-    fig.tight_layout()
+    fig.suptitle("Retrieval-Generation Attribution & McNemar Significance", y=0.98, fontsize=12.5, fontweight="bold")
+    footnote = _partial_footnote(models_map)
+    if footnote:
+        fig.text(0.5, 0.008, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
+    fig.tight_layout(rect=(0.0, 0.04 if footnote else 0.01, 1.0, 0.93))
     return _save_figure(fig, out_dir, "fig7_attribution_and_helped_hurt", formats=formats, dpi=dpi)
 
 
-def plot_cost_latency_tradeoff(
-    merged: dict[str, Any],
-    out_dir: Path,
-    formats: Sequence[str] = ("png", "svg"),
-    dpi: int = 300,
-) -> list[Path]:
-    """
-    Figura 8: Trade-off Accuratezza (With-RAG) vs Latenza Media (ms) e Costo per 100 Casi (USD),
-    evidenziando le famiglie architetturali e la frontiera di Pareto.
-    """
-    models_map = merged.get("models") or {}
-    if not models_map:
-        return []
-
+def _extract_efficiency_points(models_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Estrae i punti `(latenza, costo/100 casi, Top-1, Top-5)` per ogni modello valutato."""
     points: list[dict[str, Any]] = []
     for ckpt, res in models_map.items():
         modes = res.get("modes") or {}
@@ -851,7 +1080,7 @@ def plot_cost_latency_tradeoff(
         points.append(
             {
                 "checkpoint": ckpt,
-                "short": _short_model_name(ckpt),
+                "short": _display_model_name(ckpt, models_map),
                 "family": _model_family(ckpt),
                 "top1": float(overall.get("top1", 0.0) or 0.0),
                 "top5": float(overall.get("top5", 0.0) or 0.0),
@@ -859,214 +1088,374 @@ def plot_cost_latency_tradeoff(
                 "cost_per_100_usd": cost_100,
             }
         )
+    return points
 
-    if not points:
+
+def _compute_pareto_front(pts: list[dict[str, Any]], x_key: str, y_key: str) -> list[dict[str, Any]]:
+    """Calcola la frontiera di Pareto minimizzando `x_key` e massimizzando `y_key`."""
+    ordered = sorted(pts, key=lambda item: (item[x_key], -item[y_key]))
+    front: list[dict[str, Any]] = []
+    best_y = -1.0
+    for item in ordered:
+        if item[y_key] > best_y:
+            front.append(item)
+            best_y = item[y_key]
+    return front
+
+
+def _annotate_scatter_points(
+    fig: plt.Figure,
+    ax: plt.Axes,
+    pts: list[dict[str, Any]],
+    x_key: str,
+    y_key: str,
+    label_fn: Any,
+    fontsize: float = 8.5,
+    pareto_checkpoints: set[str] | None = None,
+) -> None:
+    """
+    Posiziona le etichette dei punti scatter evitando collisioni tra etichette adiacenti,
+    marker, linea di Pareto e bordi dell'area di plot.
+    """
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    ax_bbox = ax.get_window_extent(renderer=renderer)
+    inner_bbox = Bbox.from_extents(
+        ax_bbox.x0 + 4,
+        ax_bbox.y0 + 4,
+        ax_bbox.x1 - 4,
+        ax_bbox.y1 - 4,
+    )
+
+    # Crea bounding box protetti attorno ai marker per non coprire mai i punti dati
+    marker_boxes: list[Bbox] = []
+    for p in pts:
+        disp_x, disp_y = ax.transData.transform((float(p[x_key]), float(p[y_key])))
+        marker_boxes.append(Bbox.from_bounds(disp_x - 6, disp_y - 6, 12, 12))
+
+    placed_boxes: list[Bbox] = []
+    # I punti sulla frontiera di Pareto hanno la linea tratteggiata che sale a destra:
+    # privilegiamo offset sopra / in alto a sinistra per non intersecare la curva.
+    pareto_candidates = [
+        (-10, 12),
+        (-6, 15),
+        (0, 14),
+        (10, -15),
+        (-10, -15),
+        (16, 16),
+    ]
+    default_candidates = [
+        (14, 13),
+        (24, 15),
+        (24, 0),
+        (24, -14),
+        (24, -27),
+        (24, 27),
+        (8, 6),
+        (8, -14),
+        (-8, 6),
+        (-8, -14),
+        (0, 18),
+        (0, -18),
+        (38, 16),
+        (38, -18),
+    ]
+
+    p_set = pareto_checkpoints or set()
+    for p_idx, p in sorted(enumerate(pts), key=lambda pair: (-float(pair[1][y_key]), float(pair[1][x_key]))):
+        px, py = float(p[x_key]), float(p[y_key])
+        lbl = label_fn(p)
+        chosen_ann = None
+        chosen_box = None
+        other_markers = [mb for j, mb in enumerate(marker_boxes) if j != p_idx]
+        cand_list = pareto_candidates + default_candidates if p.get("checkpoint") in p_set else default_candidates
+
+        for dx, dy in cand_list:
+            ha = "left" if dx > 0 else ("right" if dx < 0 else "center")
+            va = "bottom" if dy > 0 else ("top" if dy < 0 else "center")
+            # Calcola il bounding box del solo testo (senza arrowprops) per evitare che
+            # la coda della freccia in `xy` inneschi falsi positivi sui marker adiacenti.
+            probe = ax.annotate(
+                lbl,
+                xy=(px, py),
+                xytext=(dx, dy),
+                textcoords="offset points",
+                ha=ha,
+                va=va,
+                fontsize=fontsize,
+            )
+            box = probe.get_window_extent(renderer=renderer).expanded(1.08, 1.24)
+            probe.remove()
+            inside = (
+                box.x0 >= inner_bbox.x0
+                and box.x1 <= inner_bbox.x1
+                and box.y0 >= inner_bbox.y0
+                and box.y1 <= inner_bbox.y1
+            )
+            overlaps_label = any(box.overlaps(prev) for prev in placed_boxes)
+            overlaps_marker = any(box.overlaps(mb) for mb in other_markers)
+            if inside and not overlaps_label and not overlaps_marker:
+                needs_arrow = abs(dx) > 10 or abs(dy) > 13
+                ann_kwargs: dict[str, Any] = {
+                    "xy": (px, py),
+                    "xytext": (dx, dy),
+                    "textcoords": "offset points",
+                    "ha": ha,
+                    "va": va,
+                    "fontsize": fontsize,
+                }
+                if needs_arrow:
+                    ann_kwargs["arrowprops"] = {
+                        "arrowstyle": "-",
+                        "color": "#9ca3af",
+                        "lw": 0.75,
+                        "shrinkA": 0,
+                        "shrinkB": 4,
+                    }
+                chosen_ann = ax.annotate(lbl, **ann_kwargs)
+                chosen_box = box
+                break
+
+        if chosen_ann is None:
+            dx, dy = cand_list[0]
+            chosen_ann = ax.annotate(
+                lbl,
+                xy=(px, py),
+                xytext=(dx, dy),
+                textcoords="offset points",
+                ha="left",
+                va="bottom",
+                fontsize=fontsize,
+            )
+            chosen_box = chosen_ann.get_window_extent(renderer=renderer).expanded(1.08, 1.24)
+        placed_boxes.append(chosen_box)
+
+
+_FAMILY_STYLES: dict[str, tuple[str, str]] = {
+    "Local BERT + RAG": ("#1f77b4", "o"),
+    "Local Ithaca + RAG": ("#9467bd", "^"),
+    "Open LLM (70B)": ("#2ca02c", "s"),
+    "Frontier API (Upper Bound)": ("#d97706", "D"),
+}
+
+
+def plot_accuracy_vs_latency(
+    merged: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Figura 8a: Trade-off Accuratezza (Top-1 With-RAG) vs Latenza Media per Caso (ms)."""
+    models_map = merged.get("models") or {}
+    if not models_map:
         return []
-    if all(p["latency_ms"] <= 0.0 for p in points) and all(p["cost_per_100_usd"] <= 0.0 for p in points):
+    points = _extract_efficiency_points(models_map)
+    if not points or all(p["latency_ms"] <= 0.0 for p in points):
         return []
 
-    family_styles: dict[str, tuple[str, str]] = {
-        "Local BERT + RAG": ("#1f77b4", "o"),
-        "Local Ithaca + RAG": ("#9467bd", "^"),
-        "Open LLM (70B)": ("#2ca02c", "s"),
-        "Frontier API (Upper Bound)": ("#d97706", "D"),
-    }
-
-    has_costs = any(p["cost_per_100_usd"] > 0.0 for p in points)
-    fig, axes = plt.subplots(1, 2, figsize=(13.8, 4.8))
-
-    def _compute_pareto_front(pts: list[dict[str, Any]], x_key: str, y_key: str) -> list[dict[str, Any]]:
-        ordered = sorted(pts, key=lambda item: (item[x_key], -item[y_key]))
-        front: list[dict[str, Any]] = []
-        best_y = -1.0
-        for item in ordered:
-            if item[y_key] > best_y:
-                front.append(item)
-                best_y = item[y_key]
-        return front
-
-    def _annotate_scatter_points(
-        ax: Any,
-        pts: list[dict[str, Any]],
-        x_key: str,
-        y_key: str,
-        label_fn: Any,
-        log_x: bool = False,
-        fontsize: float = 8.0,
-    ) -> None:
-        # Ordina i punti e sceglie un offset candidato che eviti sovrapposizioni tra etichette vicine
-        # o fuoriuscite dal bordo destro su scala logaritmica (es. gs-Logion/gs-aristoBERTo e Qwen2.5-72B).
-        if log_x:
-            pos_vals = [float(p[x_key]) for p in pts if float(p[x_key]) > 0.0]
-            if pos_vals:
-                ax.set_xscale("log")
-                ax.set_xlim(min(pos_vals) * 0.72, max(pos_vals) * 2.15)
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-        ax_bbox = ax.get_window_extent(renderer=renderer)
-        placed_boxes: list[Any] = []
-        candidates = [(6, 4), (6, -11), (6, 12), (-6, 4), (-6, -11)]
-        for p in sorted(pts, key=lambda item: (float(item[y_key]), float(item[x_key]))):
-            px, py = float(p[x_key]), float(p[y_key])
-            lbl = label_fn(p)
-            chosen_ann = None
-            chosen_box = None
-            for dx, dy in candidates:
-                ha = "left" if dx >= 0 else "right"
-                va = "bottom" if dy >= 0 else "top"
-                ann = ax.annotate(
-                    lbl,
-                    xy=(px, py),
-                    xytext=(dx, dy),
-                    textcoords="offset points",
-                    ha=ha,
-                    va=va,
-                    fontsize=fontsize,
-                )
-                box = ann.get_window_extent(renderer=renderer).expanded(1.04, 1.12)
-                inside = box.x0 >= ax_bbox.x0 and box.x1 <= ax_bbox.x1 and box.y0 >= ax_bbox.y0 and box.y1 <= ax_bbox.y1
-                overlaps = any(box.overlaps(prev) for prev in placed_boxes)
-                if inside and not overlaps:
-                    chosen_ann = ann
-                    chosen_box = box
-                    break
-                ann.remove()
-            if chosen_ann is None:
-                dx, dy = candidates[0]
-                chosen_ann = ax.annotate(
-                    lbl,
-                    xy=(px, py),
-                    xytext=(dx, dy),
-                    textcoords="offset points",
-                    ha="left",
-                    va="bottom",
-                    fontsize=fontsize,
-                )
-                chosen_box = chosen_ann.get_window_extent(renderer=renderer).expanded(1.04, 1.12)
-            placed_boxes.append(chosen_box)
-
-    # Pannello A: Top-1 vs Latenza Media (ms)
-    ax0 = axes[0]
     lat_points = [p for p in points if p["latency_ms"] > 0.0] or points
-    for fam, (col, marker) in family_styles.items():
+    fig, ax = plt.subplots(figsize=(10.2, 6.0))
+
+    for fam, (col, marker) in _FAMILY_STYLES.items():
         sub = [p for p in lat_points if p["family"] == fam]
         if not sub:
             continue
-        ax0.scatter(
+        ax.scatter(
             [p["latency_ms"] for p in sub],
             [p["top1"] for p in sub],
             color=col,
             marker=marker,
-            s=80,
+            s=95,
             edgecolor="white",
-            linewidth=0.8,
+            linewidth=0.9,
             label=fam,
             zorder=3,
         )
+
     pareto_lat = _compute_pareto_front(lat_points, "latency_ms", "top1")
     if len(pareto_lat) >= 2:
-        ax0.plot(
+        ax.plot(
             [p["latency_ms"] for p in pareto_lat],
             [p["top1"] for p in pareto_lat],
             linestyle="--",
             color="#374151",
-            linewidth=1.1,
-            alpha=0.75,
+            linewidth=1.2,
+            alpha=0.8,
             label="Pareto Frontier",
             zorder=2,
         )
-    pos_lats = [p["latency_ms"] for p in lat_points if p["latency_ms"] > 0.0]
-    use_log_x = bool(pos_lats and (max(pos_lats) / max(1e-6, min(pos_lats))) > 5.0)
-    ax0.set_title("Accuracy vs Mean Latency (With-RAG)")
-    ax0.set_xlabel("Mean Latency per Case (ms)")
-    ax0.set_ylabel("Top-1 Strict EM (%)")
-    ax0.set_ylim(0, max(100.0, max((p["top1"] for p in lat_points), default=50.0) * 1.15))
-    ax0.legend(frameon=False, fontsize=8.0, loc="lower right")
-    _annotate_scatter_points(ax0, lat_points, "latency_ms", "top1", lambda p: p["short"], log_x=use_log_x, fontsize=8.0)
 
-    # Pannello B: Top-1 vs Costo per 100 Casi (USD), oppure Top-5 vs Latenza se tutti i costi sono 0
-    ax1 = axes[1]
+    pos_lats = [p["latency_ms"] for p in lat_points if p["latency_ms"] > 0.0]
+    if pos_lats and (max(pos_lats) / max(1e-6, min(pos_lats))) > 5.0:
+        ax.set_xscale("log")
+        ax.set_xlim(min(pos_lats) * 0.65, max(pos_lats) * 2.2)
+
+    ax.set_xlabel("Mean Latency per Case (ms)")
+    ax.set_ylabel("Top-1 Strict EM (%)")
+    ax.set_ylim(0, 102)
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
+
+    handles, labels = ax.get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.915), ncol=3, frameon=False, fontsize=8.5)
+    fig.suptitle("Accuracy vs Mean Latency (With-RAG)", y=0.975, fontsize=12.5, fontweight="bold")
+    footnote = _partial_footnote(models_map)
+    if footnote:
+        fig.text(0.5, 0.01, footnote, ha="center", va="bottom", fontsize=8.0, color="#4b5563")
+    fig.tight_layout(rect=(0.0, 0.045 if footnote else 0.0, 1.0, 0.855))
+    _annotate_scatter_points(
+        fig,
+        ax,
+        lat_points,
+        "latency_ms",
+        "top1",
+        lambda p: p["short"],
+        fontsize=8.5,
+        pareto_checkpoints={p["checkpoint"] for p in pareto_lat},
+    )
+    return _save_figure(fig, out_dir, "fig8a_accuracy_vs_latency", formats=formats, dpi=dpi)
+
+
+def plot_accuracy_vs_cost(
+    merged: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Figura 8b: Trade-off Accuratezza (Top-1 With-RAG) vs Costo API per 100 Casi (USD)."""
+    models_map = merged.get("models") or {}
+    if not models_map:
+        return []
+    points = _extract_efficiency_points(models_map)
+    if not points:
+        return []
+
+    has_costs = any(p["cost_per_100_usd"] > 0.0 for p in points)
+    lat_points = [p for p in points if p["latency_ms"] > 0.0] or points
+    if not has_costs and all(p["latency_ms"] <= 0.0 for p in points):
+        return []
+
+    fig, ax = plt.subplots(figsize=(10.2, 6.0))
+
+    pareto_ckpts: set[str] = set()
     if has_costs:
-        for fam, (col, marker) in family_styles.items():
+        for fam, (col, marker) in _FAMILY_STYLES.items():
             sub = [p for p in points if p["family"] == fam]
             if not sub:
                 continue
-            ax1.scatter(
+            ax.scatter(
                 [p["cost_per_100_usd"] for p in sub],
                 [p["top1"] for p in sub],
                 color=col,
                 marker=marker,
-                s=80,
+                s=95,
                 edgecolor="white",
-                linewidth=0.8,
+                linewidth=0.9,
                 label=fam,
                 zorder=3,
             )
         pareto_cost = _compute_pareto_front(points, "cost_per_100_usd", "top1")
+        pareto_ckpts = {p["checkpoint"] for p in pareto_cost}
         if len(pareto_cost) >= 2:
-            ax1.plot(
+            ax.plot(
                 [p["cost_per_100_usd"] for p in pareto_cost],
                 [p["top1"] for p in pareto_cost],
                 linestyle="--",
                 color="#374151",
-                linewidth=1.1,
-                alpha=0.75,
+                linewidth=1.2,
+                alpha=0.8,
                 label="Pareto Frontier",
                 zorder=2,
             )
+
         max_cost = max((p["cost_per_100_usd"] for p in points), default=1.0)
-        ax1.set_xlim(-max(0.05, max_cost * 0.08), max(0.2, max_cost * 1.28))
-        ax1.set_title("Accuracy vs API Cost (With-RAG)")
-        ax1.set_xlabel("Estimated Cost per 100 Cases (USD)")
-        ax1.set_ylabel("Top-1 Strict EM (%)")
-        ax1.set_ylim(0, max(100.0, max((p["top1"] for p in points), default=50.0) * 1.15))
-        ax1.legend(frameon=False, fontsize=8.0, loc="lower right")
-        _annotate_scatter_points(
-            ax1,
-            points,
-            "cost_per_100_usd",
-            "top1",
-            lambda p: f"{p['short']} (${p['cost_per_100_usd']:.2f})",
-            log_x=False,
-            fontsize=7.8,
-        )
+        if max_cost >= 2.0:
+            # Scala symlog per separare chiaramente local ($0), Open LLM ($0.65-$0.87) e Frontier ($6.87-$13.37)
+            ax.set_xscale("symlog", linthresh=0.5, linscale=0.75)
+            ticks = [t for t in (0.0, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 25.0) if t <= max(16.0, max_cost * 1.25)]
+            ax.set_xticks(ticks)
+            ax.xaxis.set_major_formatter(
+                FuncFormatter(lambda val, _pos: "$0" if val == 0 else (f"${val:.2f}" if val < 1 else f"${val:g}"))
+            )
+            ax.set_xlim(-0.12, max(16.5, max_cost * 1.6))
+        else:
+            ax.set_xlim(-max(0.05, max_cost * 0.12), max(0.3, max_cost * 1.35))
+
+        ax.set_xlabel("Estimated Cost per 100 Completed Cases (USD)")
+        ax.set_ylabel("Top-1 Strict EM (%)")
+        ax.set_ylim(0, 102)
+        ax.set_yticks([0, 20, 40, 60, 80, 100])
+        title_str = "Accuracy vs API Cost per 100 Cases (With-RAG)"
+        x_key, y_key = "cost_per_100_usd", "top1"
+        label_fn = lambda p: f"{p['short']} (${p['cost_per_100_usd']:.2f})"
+        plot_pts = points
     else:
-        for fam, (col, marker) in family_styles.items():
+        for fam, (col, marker) in _FAMILY_STYLES.items():
             sub = [p for p in lat_points if p["family"] == fam]
             if not sub:
                 continue
-            ax1.scatter(
+            ax.scatter(
                 [p["latency_ms"] for p in sub],
                 [p["top5"] for p in sub],
                 color=col,
                 marker=marker,
-                s=80,
+                s=95,
                 edgecolor="white",
-                linewidth=0.8,
+                linewidth=0.9,
                 label=fam,
                 zorder=3,
             )
-        ax1.set_title("Top-5 Accuracy vs Mean Latency (With-RAG)")
-        ax1.set_xlabel("Mean Latency per Case (ms)")
-        ax1.set_ylabel("Top-5 Strict EM (%)")
-        ax1.set_ylim(0, max(100.0, max((p["top5"] for p in lat_points), default=50.0) * 1.15))
-        ax1.legend(frameon=False, fontsize=8.0, loc="lower right")
-        _annotate_scatter_points(ax1, lat_points, "latency_ms", "top5", lambda p: p["short"], log_x=use_log_x, fontsize=8.0)
+        pos_lats = [p["latency_ms"] for p in lat_points if p["latency_ms"] > 0.0]
+        if pos_lats and (max(pos_lats) / max(1e-6, min(pos_lats))) > 5.0:
+            ax.set_xscale("log")
+            ax.set_xlim(min(pos_lats) * 0.65, max(pos_lats) * 2.2)
+        ax.set_xlabel("Mean Latency per Case (ms)")
+        ax.set_ylabel("Top-5 Strict EM (%)")
+        ax.set_ylim(0, 102)
+        ax.set_yticks([0, 20, 40, 60, 80, 100])
+        title_str = "Top-5 Accuracy vs Mean Latency (With-RAG)"
+        x_key, y_key = "latency_ms", "top5"
+        label_fn = lambda p: p["short"]
+        plot_pts = lat_points
 
-    has_frontier = any(p["family"] == "Frontier API (Upper Bound)" for p in points)
-    suptitle = (
-        "Accuracy–Efficiency Trade-Off: Local Models vs Frontier Upper Bound"
-        if has_frontier
-        else "Accuracy–Efficiency Trade-Off Across Model Families"
+    handles, labels = ax.get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.915), ncol=3, frameon=False, fontsize=8.5)
+    fig.suptitle(title_str, y=0.975, fontsize=12.5, fontweight="bold")
+
+    notes: list[str] = []
+    if has_costs:
+        notes.append("Local GPU: $0.00; Open LLM: HF Router / OpenRouter pricing (consistent with Table 11 Cost/100).")
+    part_note = _partial_footnote(models_map)
+    if part_note:
+        notes.append(part_note)
+    footer = "  ".join(notes)
+    if footer:
+        fig.text(0.5, 0.01, footer, ha="center", va="bottom", fontsize=7.8, color="#4b5563")
+
+    fig.tight_layout(rect=(0.0, 0.048 if footer else 0.0, 1.0, 0.855))
+    _annotate_scatter_points(
+        fig,
+        ax,
+        plot_pts,
+        x_key,
+        y_key,
+        label_fn,
+        fontsize=8.3,
+        pareto_checkpoints=pareto_ckpts,
     )
-    fig.suptitle(
-        suptitle,
-        y=1.03,
-        fontsize=12.5,
-        fontweight="bold",
-    )
-    fig.tight_layout()
-    return _save_figure(fig, out_dir, "fig8_cost_latency_tradeoff", formats=formats, dpi=dpi)
+    return _save_figure(fig, out_dir, "fig8b_accuracy_vs_cost", formats=formats, dpi=dpi)
+
+
+def plot_cost_latency_tradeoff(
+    merged: dict[str, Any],
+    out_dir: Path,
+    formats: Sequence[str] = ("png", "svg"),
+    dpi: int = 300,
+) -> list[Path]:
+    """Wrapper retrocompatibile che genera le due figure separate `fig8a` e `fig8b`."""
+    saved: list[Path] = []
+    saved.extend(plot_accuracy_vs_latency(merged, out_dir, formats=formats, dpi=dpi))
+    saved.extend(plot_accuracy_vs_cost(merged, out_dir, formats=formats, dpi=dpi))
+    return saved
 
 
 def generate_all_rag_plots(
@@ -1085,7 +1474,8 @@ def generate_all_rag_plots(
     generated.extend(plot_overall_rag_impact(merged, out_dir, formats=formats, dpi=dpi))
     generated.extend(plot_topk_curves(merged, out_dir, formats=formats, dpi=dpi))
     generated.extend(plot_by_difficulty(merged, out_dir, formats=formats, dpi=dpi))
-    generated.extend(plot_structure_and_attestation(merged, out_dir, formats=formats, dpi=dpi))
+    generated.extend(plot_single_vs_multi_word(merged, out_dir, formats=formats, dpi=dpi))
+    generated.extend(plot_corpus_coverage_impact(merged, out_dir, formats=formats, dpi=dpi))
     generated.extend(plot_by_papyrus(merged, out_dir, formats=formats, dpi=dpi))
 
     if retrieval_input:
@@ -1095,7 +1485,8 @@ def generate_all_rag_plots(
             generated.extend(plot_retrieval_ablation(ret_payload, out_dir, formats=formats, dpi=dpi))
 
     generated.extend(plot_attribution_and_helped_hurt(merged, out_dir, formats=formats, dpi=dpi))
-    generated.extend(plot_cost_latency_tradeoff(merged, out_dir, formats=formats, dpi=dpi))
+    generated.extend(plot_accuracy_vs_latency(merged, out_dir, formats=formats, dpi=dpi))
+    generated.extend(plot_accuracy_vs_cost(merged, out_dir, formats=formats, dpi=dpi))
     return generated
 
 

@@ -16,11 +16,11 @@ from typing import Any
 
 from models.rag.evaluation import compute_holm_bonferroni
 
-DEFAULT_SPLIT_MANIFEST = Path("eval/results/rag_test_split_500.json")
-DEFAULT_RETRIEVAL_JSON = Path("eval/results/rag_test_retrieval_evaluation.json")
-DEFAULT_LOCAL_JSON = Path("eval/results/rag_test_evaluation.json")
-DEFAULT_LLM_JSON = Path("eval/results/rag_test_llm_evaluation.json")
-DEFAULT_OUTPUT_TEX = Path("eval/results/latex_tables.tex")
+DEFAULT_SPLIT_MANIFEST = Path("eval/results/manifests/rag_test_split_500.json")
+DEFAULT_RETRIEVAL_JSON = Path("eval/results/predictions/rag_test_retrieval_evaluation.json")
+DEFAULT_LOCAL_JSON = Path("eval/results/predictions/rag_test_evaluation.json")
+DEFAULT_LLM_JSON = Path("eval/results/predictions/rag_test_llm_evaluation.json")
+DEFAULT_OUTPUT_TEX = Path("eval/results/tables/latex_tables.tex")
 
 # Ordine canonico e nomi compatti publication-ready per i modelli della coorte
 MODEL_DISPLAY_INFO: dict[str, tuple[str, str]] = {
@@ -288,6 +288,7 @@ def build_ir_ablation_table(ret_data: dict[str, Any]) -> str:
                     _fmt_pct(ov.get("hit@3")),
                     _fmt_pct(ov.get("hit@5"), bold=True),
                     _fmt_pct(ov.get("hit@10")),
+                    _fmt_pct(ov.get("hit@15")),
                     _fmt_pct(ov.get("hit@20")),
                     _fmt_pct(ov.get("mrr@20")),
                     _fmt_pct(ov.get("ndcg@5")),
@@ -316,9 +317,9 @@ def build_ir_ablation_table(ret_data: dict[str, Any]) -> str:
     return _wrap_table(
         label="tab:ir_ablation",
         caption="Isolated multi-corpus retrieval ablation on the $N=500$ group-disjoint test split (zero LLM calls).",
-        col_spec="lrrrrrrrrrr",
+        col_spec="lrrrrrrrrrrr",
         header_rows=[
-            r"\textbf{Retriever Configuration} & \textbf{Hit@1} & \textbf{Hit@3} & \textbf{Hit@5} & \textbf{Hit@10} & \textbf{Hit@20} & \textbf{MRR@20} & \textbf{nDCG@5} & \textbf{Cond. Rec.@5} & \textbf{Par. Hit@5} & \textbf{Lat. (ms)} \\"
+            r"\textbf{Retriever Configuration} & \textbf{Hit@1} & \textbf{Hit@3} & \textbf{Hit@5} & \textbf{Hit@10} & \textbf{Hit@15} & \textbf{Hit@20} & \textbf{MRR@20} & \textbf{nDCG@5} & \textbf{Cond. Rec.@5} & \textbf{Par. Hit@5} & \textbf{Lat. (ms)} \\"
         ],
         body_rows=rows,
         notes=mc_notes,
@@ -452,6 +453,7 @@ def build_main_results_table(
                     _fmt_pct(with_ov.get("top1"), bold=True),
                     delta_cell,
                     _fmt_pct(with_ov.get("top5")),
+                    _fmt_pct(with_ov.get("top15")),
                     _fmt_pct(with_ov.get("mrr")),
                     _fmt_pct(with_ov.get("char_accuracy")),
                     p_cell,
@@ -479,6 +481,7 @@ def build_main_results_table(
                             "--",
                             "--",
                             "--",
+                            "--",
                         ]
                     )
                     + r" \\"
@@ -492,9 +495,9 @@ def build_main_results_table(
     return _wrap_table(
         label="tab:main_results",
         caption="Main cross-family benchmark: pure parametric \\texttt{No-RAG} ($k=0$) vs. \\texttt{With-RAG} ($k=5$ hybrid retrieval + TLG/corpus calibration) on the $N=500$ Herculaneum test split.",
-        col_spec="llrrrrrrr",
+        col_spec="llrrrrrrrr",
         header_rows=[
-            r"\textbf{Family} & \textbf{Model} & \textbf{No-RAG Top-1} & \textbf{With-RAG Top-1} & \textbf{$\Delta$ Top-1 [95\% CI]} & \textbf{With-RAG Top-5} & \textbf{MRR} & \textbf{Char Acc} & \textbf{$p_{\text{Holm}}$} \\"
+            r"\textbf{Family} & \textbf{Model} & \textbf{No-RAG Top-1} & \textbf{With-RAG Top-1} & \textbf{$\Delta$ Top-1 [95\% CI]} & \textbf{With-RAG Top-5} & \textbf{With-RAG Top-15} & \textbf{MRR} & \textbf{Char Acc} & \textbf{$p_{\text{Holm}}$} \\"
         ],
         body_rows=rows,
         notes=notes,
@@ -814,6 +817,15 @@ def build_efficiency_table(models_map: dict[str, dict[str, Any]]) -> str:
             ov = (modes.get(m_key) or {}).get("overall")
             if not ov:
                 continue
+            tot_cost = float(ov.get("total_cost_usd") or 0.0)
+            n_comp = float(ov.get("num_completed") or 0.0)
+            raw_c100 = ov.get("cost_per_100_cases_usd")
+            if raw_c100 is not None:
+                cost_100 = float(raw_c100)
+            elif n_comp > 0.0:
+                cost_100 = (tot_cost / n_comp) * 100.0
+            else:
+                cost_100 = 0.0
             rows.append(
                 " & ".join(
                     [
@@ -825,20 +837,28 @@ def build_efficiency_table(models_map: dict[str, dict[str, Any]]) -> str:
                         _fmt_pct(ov.get("top1_grounded_passage_rate"), 1),
                         _fmt_int(ov.get("total_input_tokens")),
                         _fmt_int(ov.get("total_output_tokens")),
-                        f"\\${float(ov.get('total_cost_usd') or 0.0):.4f}",
+                        f"\\${tot_cost:.4f}",
+                        f"\\${cost_100:.4f}",
                     ]
                 )
                 + r" \\"
             )
 
+    notes = [
+        "Local BERT and Ithaca models run on local GPU with \\$0.00 API cost.",
+        "Open LLMs (\\texttt{Qwen2.5-72B}, \\texttt{Llama-3.3-70B}) executed via Hugging Face Inference Router (\\texttt{x-inference-provider: openrouter}, 0\\% markup) are priced at OpenRouter API rates (\\$0.36/\\$0.40 and \\$0.59/\\$0.79 per 1M input/output tokens, respectively).",
+        "\\texttt{Cost/100 (USD)} normalizes expenditure per 100 completed cases (comparable across partial Frontier runs such as GPT Astra 6.2 274/500) and matches Figure~\\ref{fig:accuracy_vs_cost} (\\texttt{fig8b\\_accuracy\\_vs\\_cost}).",
+    ]
+
     return _wrap_table(
         label="tab:efficiency_cost",
-        caption="Inference latency, spatial constraint compliance (\\texttt{Len@1}), passage grounding (\\texttt{Ground@1}), token usage, and API cost across evaluated models.",
-        col_spec="llrrrrrrr",
+        caption="Inference latency, spatial constraint compliance (\\texttt{Len@1}), passage grounding (\\texttt{Ground@1}), token usage, total API expenditure, and normalized cost per 100 completed cases.",
+        col_spec="llrrrrrrrr",
         header_rows=[
-            r"\textbf{Model} & \textbf{Regime} & \textbf{Done} & \textbf{Lat. (ms)} & \textbf{Len@1} & \textbf{Ground@1} & \textbf{In Tokens} & \textbf{Out Tokens} & \textbf{Cost (USD)} \\"
+            r"\textbf{Model} & \textbf{Regime} & \textbf{Done} & \textbf{Lat. (ms)} & \textbf{Len@1} & \textbf{Ground@1} & \textbf{In Tokens} & \textbf{Out Tokens} & \textbf{Total Cost (USD)} & \textbf{Cost/100 (USD)} \\"
         ],
         body_rows=rows,
+        notes=notes,
     )
 
 

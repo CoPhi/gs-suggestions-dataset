@@ -451,7 +451,7 @@ def test_icl_bank_strict_grounding_quality_filter_and_richness_ranking():
 def test_icl_bank_on_real_train_split_filters_missing_reasoning_and_external_citations():
     import json
 
-    split_path = Path("eval/results/rag_test_split_500.json")
+    split_path = Path("eval/results/manifests/rag_test_split_500.json")
     csv_path = Path("rag-test-dataset.csv")
     if not split_path.is_file() or not csv_path.is_file():
         pytest.skip("Dataset o manifest split non presenti nel workspace")
