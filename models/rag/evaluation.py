@@ -60,6 +60,7 @@ from models.rag.inference import (
 from models.rag.lm import (
     LMRefusalError,
     LMTruncatedOutputError,
+    estimate_fallback_token_cost_usd,
     is_cloud_frontier_model,
     is_frontier_execution,
     resolve_dspy_cache_enabled,
@@ -67,6 +68,7 @@ from models.rag.lm import (
 )
 from models.rag.modules import _greek_char_len, extract_lacuna_metadata
 from models.rag.optimizer import (
+    REQUIRED_COT_AXES,
     compute_cer,
     score_dataset_reasoning_alignment,
     score_philological_reasoning,
@@ -81,7 +83,12 @@ from models.rag.rag_test_dataset import (
     sample_balanced_subset,
     save_subset_manifest,
 )
-from models.rag.signatures import PROMPT_PROFILES, PromptProfile, resolve_prompt_profile
+from models.rag.signatures import (
+    PROMPT_PROFILES,
+    GreekCandidate,
+    PromptProfile,
+    resolve_prompt_profile,
+)
 from models.rag.retriever import (
     GreekHybridRetriever,
     get_or_build_default_retriever,
@@ -1105,6 +1112,82 @@ def compute_mcnemar_exact(
     }
 
 
+def compute_wilcoxon_paired(
+    base_values: Sequence[float],
+    target_values: Sequence[float],
+) -> dict[str, Any]:
+    """
+    Test non parametrico di Wilcoxon signed-rank accoppiato a due code su metriche continue.
+    Gestisce in sicurezza il caso degenere con tutte le differenze nulle.
+    """
+    n = min(len(base_values), len(target_values))
+    if n == 0:
+        return {
+            "n_paired": 0,
+            "n_nonzero": 0,
+            "statistic": 0.0,
+            "p_value": 1.0,
+            "significance": "ns",
+            "mean_diff": 0.0,
+        }
+    diffs = np.asarray(
+        [float(target_values[i]) - float(base_values[i]) for i in range(n)],
+        dtype=np.float64,
+    )
+    nonzero = diffs[np.abs(diffs) > 1e-12]
+    mean_diff = float(np.mean(diffs))
+    if len(nonzero) == 0:
+        return {
+            "n_paired": n,
+            "n_nonzero": 0,
+            "statistic": 0.0,
+            "p_value": 1.0,
+            "significance": "ns",
+            "mean_diff": round(mean_diff, 4),
+        }
+
+    try:
+        from scipy.stats import wilcoxon
+
+        res = wilcoxon(nonzero, alternative="two-sided", zero_method="wilcox")
+        stat_val = float(res.statistic)
+        p_val = float(res.pvalue)
+    except Exception:
+        # Fallback asintotico normale sui ranghi con segno se scipy non fosse disponibile
+        abs_d = np.abs(nonzero)
+        order = np.argsort(abs_d)
+        ranks = np.empty_like(abs_d)
+        ranks[order] = np.arange(1, len(abs_d) + 1, dtype=np.float64)
+        w_pos = float(np.sum(ranks[nonzero > 0]))
+        w_neg = float(np.sum(ranks[nonzero < 0]))
+        stat_val = min(w_pos, w_neg)
+        m = float(len(nonzero))
+        mean_w = m * (m + 1.0) / 4.0
+        std_w = math.sqrt(m * (m + 1.0) * (2.0 * m + 1.0) / 24.0)
+        z = abs(stat_val - mean_w) / std_w if std_w > 0 else 0.0
+        p_val = math.erfc(z / math.sqrt(2.0))
+
+    if math.isnan(p_val):
+        p_val = 1.0
+    p_val = max(0.0, min(1.0, p_val))
+    if p_val < 0.001:
+        sig = "***"
+    elif p_val < 0.01:
+        sig = "**"
+    elif p_val < 0.05:
+        sig = "*"
+    else:
+        sig = "ns"
+    return {
+        "n_paired": n,
+        "n_nonzero": int(len(nonzero)),
+        "statistic": round(stat_val, 4),
+        "p_value": round(p_val, 6),
+        "significance": sig,
+        "mean_diff": round(mean_diff, 4),
+    }
+
+
 def compute_holm_bonferroni(
     p_values: Mapping[str, float],
     alpha: float = 0.05,
@@ -1269,11 +1352,56 @@ def compute_paired_bootstrap_ci(
     }
 
 
+def _score_record_reasoning_detail(
+    rec: Mapping[str, Any],
+    case_obj: RagTestCase | None = None,
+) -> tuple[float, float, dict[str, float]]:
+    """
+    Calcola `(reasoning_score_pct, alignment_score_pct, axis_breakdown_pct)` per un record,
+    includendo anche le giustificazioni Top-5 dei candidati (`top_candidate_rationales`).
+    """
+    reasoning_txt = str(
+        rec.get("raw_llm_reasoning")
+        if rec.get("raw_llm_reasoning") is not None
+        else (rec.get("philological_reasoning") or "")
+    )
+    if not reasoning_txt.strip():
+        return 0.0, 0.0, {ax: 0.0 for ax in REQUIRED_COT_AXES}
+
+    raw_preds = [str(c) for c in (rec.get("preds") or []) if str(c).strip()]
+    raw_rats = list(rec.get("top_candidate_rationales") or [])
+    cand_objs = [
+        GreekCandidate(supplement=supp, rationale=str(rat or ""))
+        for supp, rat in zip(raw_preds[:5], raw_rats)
+    ]
+
+    r_score, _ = score_philological_reasoning(
+        reasoning=reasoning_txt,
+        text_categories=case_obj.text_categories if case_obj is not None else None,
+        candidates=cand_objs,
+    )
+    if case_obj is not None:
+        align_score, _, axis_bd = score_dataset_reasoning_alignment(
+            reasoning=reasoning_txt,
+            motivation_tags=case_obj.motivation_tags,
+            reference_reasoning=case_obj.gold_reasoning,
+            reference_parallels=case_obj.gold_parallels,
+            reference_macro_context=case_obj.macro_context_note,
+            space_note=case_obj.space_note,
+            candidates=cand_objs,
+            text_categories=case_obj.text_categories,
+        )
+        axis_pct = {ax: round(float(axis_bd.get(ax, 0.0)) * 100.0, 2) for ax in REQUIRED_COT_AXES}
+        return float(r_score) * 100.0, float(align_score) * 100.0, axis_pct
+    return float(r_score) * 100.0, float(r_score) * 100.0, {ax: 0.0 for ax in REQUIRED_COT_AXES}
+
+
 def compute_paired_statistical_analysis(
     base_records: Sequence[dict[str, Any]],
     target_records: Sequence[dict[str, Any]],
     n_bootstrap: int = 2000,
     seed: int = 42,
+    case_map: Mapping[str, RagTestCase] | None = None,
 ) -> dict[str, Any]:
     """
     Calcola test di McNemar esatto e Bootstrap CI al 95% accoppiati per `case_id`
@@ -1300,9 +1428,36 @@ def compute_paired_statistical_analysis(
         return {
             "n_paired": 0,
             "mcnemar": {k: dict(empty_mc) for k in ("top1", "top5", "plausible_top1", "plausible_top5")},
+            "wilcoxon": {
+                k: compute_wilcoxon_paired([], [])
+                for k in ("reasoning_alignment", "priority_axes_coverage", "mrr", "char_accuracy")
+            },
             "bootstrap_ci_95": {
                 k: dict(empty_ci)
-                for k in ("top1", "top5", "plausible_top1", "plausible_top5", "mrr", "char_accuracy")
+                for k in (
+                    "top1",
+                    "top5",
+                    "plausible_top1",
+                    "plausible_top5",
+                    "mrr",
+                    "char_accuracy",
+                    "reasoning_alignment",
+                )
+            },
+            "reasoning_accuracy_coupling": {
+                "by_mcnemar_cell": {
+                    c: {
+                        "count": 0,
+                        "mean_delta_reasoning_alignment_pp": 0.0,
+                        "mean_delta_priority_axes_pp": 0.0,
+                    }
+                    for c in ("helped", "hurt", "both_right", "both_wrong")
+                },
+                "target_median_alignment_pct": 0.0,
+                "target_top1_high_alignment_pct": 0.0,
+                "target_top1_low_alignment_pct": 0.0,
+                "n_high_alignment": 0,
+                "n_low_alignment": 0,
             },
         }
 
@@ -1334,6 +1489,8 @@ def compute_paired_statistical_analysis(
     b_p5: list[bool] = []
     b_mrr: list[float] = []
     b_cacc: list[float] = []
+    b_align: list[float] = []
+    b_prio_ax: list[float] = []
 
     t_t1: list[bool] = []
     t_t5: list[bool] = []
@@ -1341,16 +1498,35 @@ def compute_paired_statistical_analysis(
     t_p5: list[bool] = []
     t_mrr: list[float] = []
     t_cacc: list[float] = []
+    t_align: list[float] = []
+    t_prio_ax: list[float] = []
 
     for cid in paired_ids:
-        v_b = _extract_case_vectors(base_by_id[cid])
-        v_t = _extract_case_vectors(target_by_id[cid])
+        rec_b = base_by_id[cid]
+        rec_t = target_by_id[cid]
+        v_b = _extract_case_vectors(rec_b)
+        v_t = _extract_case_vectors(rec_t)
+        case_obj = case_map.get(cid) if case_map else None
+        _, align_b, ax_b = _score_record_reasoning_detail(rec_b, case_obj=case_obj)
+        _, align_t, ax_t = _score_record_reasoning_detail(rec_t, case_obj=case_obj)
+
+        tags = (
+            [str(t).strip().lower() for t in (case_obj.motivation_tags or [])]
+            if case_obj is not None
+            else [str(t).strip().lower() for t in (rec_t.get("motivation_tags") or [])]
+        )
+        valid_tags = [t for t in tags if t in ax_t]
+        prio_b = float(np.mean([ax_b[t] for t in valid_tags])) if valid_tags else float(np.mean(list(ax_b.values())))
+        prio_t = float(np.mean([ax_t[t] for t in valid_tags])) if valid_tags else float(np.mean(list(ax_t.values())))
+
         b_t1.append(v_b[0])
         b_t5.append(v_b[1])
         b_p1.append(v_b[2])
         b_p5.append(v_b[3])
         b_mrr.append(v_b[4])
         b_cacc.append(v_b[5])
+        b_align.append(align_b / 100.0)
+        b_prio_ax.append(prio_b / 100.0)
 
         t_t1.append(v_t[0])
         t_t5.append(v_t[1])
@@ -1358,6 +1534,57 @@ def compute_paired_statistical_analysis(
         t_p5.append(v_t[3])
         t_mrr.append(v_t[4])
         t_cacc.append(v_t[5])
+        t_align.append(align_t / 100.0)
+        t_prio_ax.append(prio_t / 100.0)
+
+    # Diagnostica Reasoning-Accuracy Coupling per quadrante McNemar e mediana target
+    cells: dict[str, list[int]] = {"helped": [], "hurt": [], "both_right": [], "both_wrong": []}
+    for idx in range(len(paired_ids)):
+        if not b_t1[idx] and t_t1[idx]:
+            cells["helped"].append(idx)
+        elif b_t1[idx] and not t_t1[idx]:
+            cells["hurt"].append(idx)
+        elif b_t1[idx] and t_t1[idx]:
+            cells["both_right"].append(idx)
+        else:
+            cells["both_wrong"].append(idx)
+
+    coupling_by_cell: dict[str, dict[str, Any]] = {}
+    for cell_name, idxs in cells.items():
+        if idxs:
+            d_align = [round((t_align[i] - b_align[i]) * 100.0, 2) for i in idxs]
+            d_prio = [round((t_prio_ax[i] - b_prio_ax[i]) * 100.0, 2) for i in idxs]
+            coupling_by_cell[cell_name] = {
+                "count": len(idxs),
+                "mean_delta_reasoning_alignment_pp": round(float(np.mean(d_align)), 2),
+                "mean_delta_priority_axes_pp": round(float(np.mean(d_prio)), 2),
+            }
+        else:
+            coupling_by_cell[cell_name] = {
+                "count": 0,
+                "mean_delta_reasoning_alignment_pp": 0.0,
+                "mean_delta_priority_axes_pp": 0.0,
+            }
+
+    median_target_align = float(np.median(t_align)) if t_align else 0.0
+    high_idxs = [i for i, val in enumerate(t_align) if val >= median_target_align]
+    low_idxs = [i for i, val in enumerate(t_align) if val < median_target_align]
+    coupling = {
+        "by_mcnemar_cell": coupling_by_cell,
+        "target_median_alignment_pct": round(median_target_align * 100.0, 2),
+        "target_top1_high_alignment_pct": (
+            round(float(np.mean([1.0 if t_t1[i] else 0.0 for i in high_idxs])) * 100.0, 2)
+            if high_idxs
+            else 0.0
+        ),
+        "target_top1_low_alignment_pct": (
+            round(float(np.mean([1.0 if t_t1[i] else 0.0 for i in low_idxs])) * 100.0, 2)
+            if low_idxs
+            else 0.0
+        ),
+        "n_high_alignment": len(high_idxs),
+        "n_low_alignment": len(low_idxs),
+    }
 
     return {
         "n_paired": len(paired_ids),
@@ -1366,6 +1593,20 @@ def compute_paired_statistical_analysis(
             "top5": compute_mcnemar_exact(b_t5, t_t5),
             "plausible_top1": compute_mcnemar_exact(b_p1, t_p1),
             "plausible_top5": compute_mcnemar_exact(b_p5, t_p5),
+        },
+        "wilcoxon": {
+            "reasoning_alignment": compute_wilcoxon_paired(
+                [x * 100.0 for x in b_align], [x * 100.0 for x in t_align]
+            ),
+            "priority_axes_coverage": compute_wilcoxon_paired(
+                [x * 100.0 for x in b_prio_ax], [x * 100.0 for x in t_prio_ax]
+            ),
+            "mrr": compute_wilcoxon_paired(
+                [x * 100.0 for x in b_mrr], [x * 100.0 for x in t_mrr]
+            ),
+            "char_accuracy": compute_wilcoxon_paired(
+                [x * 100.0 for x in b_cacc], [x * 100.0 for x in t_cacc]
+            ),
         },
         "bootstrap_ci_95": {
             "top1": compute_paired_bootstrap_ci(
@@ -1396,7 +1637,11 @@ def compute_paired_statistical_analysis(
             "char_accuracy": compute_paired_bootstrap_ci(
                 b_cacc, t_cacc, n_bootstrap=n_bootstrap, seed=seed
             ),
+            "reasoning_alignment": compute_paired_bootstrap_ci(
+                b_align, t_align, n_bootstrap=n_bootstrap, seed=seed
+            ),
         },
+        "reasoning_accuracy_coupling": coupling,
     }
 
 
@@ -1421,6 +1666,7 @@ def _compute_rag_test_bucket_metrics(
             "top1": 0.0,
             "top5": 0.0,
             "top10": 0.0,
+            "top15": 0.0,
             "top20": 0.0,
             "cer": 1.0,
             "char_accuracy": 0.0,
@@ -1428,6 +1674,7 @@ def _compute_rag_test_bucket_metrics(
             "plausible_top1": 0.0,
             "plausible_top5": 0.0,
             "plausible_top10": 0.0,
+            "plausible_top15": 0.0,
             "plausible_top20": 0.0,
             "plausible_mrr": 0.0,
             "length_compliance_top1": 0.0,
@@ -1436,6 +1683,7 @@ def _compute_rag_test_bucket_metrics(
             "top1_grounded_corpus_rate": 0.0,
             "mean_reasoning_score": 0.0,
             "mean_reasoning_alignment_score": 0.0,
+            **{f"axis_{ax}": 0.0 for ax in REQUIRED_COT_AXES},
             "mean_latency_ms": 0.0,
             "fallback_rate": 0.0,
             "total_input_tokens": 0.0,
@@ -1448,8 +1696,8 @@ def _compute_rag_test_bucket_metrics(
             "cache_hit_rate": 0.0,
         }
 
-    strict_hits = {1: 0, 5: 0, 10: 0, 20: 0}
-    plaus_hits = {1: 0, 5: 0, 10: 0, 20: 0}
+    strict_hits = {1: 0, 5: 0, 10: 0, 15: 0, 20: 0}
+    plaus_hits = {1: 0, 5: 0, 10: 0, 15: 0, 20: 0}
     cers: list[float] = []
     mrrs: list[float] = []
     plaus_mrrs: list[float] = []
@@ -1459,6 +1707,7 @@ def _compute_rag_test_bucket_metrics(
     grounded_corpus_hits = 0
     reasoning_scores: list[float] = []
     alignment_scores: list[float] = []
+    axis_scores_by_name: dict[str, list[float]] = {ax: [] for ax in REQUIRED_COT_AXES}
     latencies: list[float] = []
     fallbacks = 0
     total_input_tokens = 0
@@ -1495,7 +1744,7 @@ def _compute_rag_test_bucket_metrics(
                 break
         plaus_mrrs.append(1.0 / plaus_rank if plaus_rank > 0 else 0.0)
 
-        for k_val in (1, 5, 10, 20):
+        for k_val in (1, 5, 10, 15, 20):
             top_slice = preds[:k_val]
             if any(c in gold_norms for c in top_slice):
                 strict_hits[k_val] += 1
@@ -1529,29 +1778,11 @@ def _compute_rag_test_bucket_metrics(
             if any(str(a.get("source_type", "")) == "retrieved_passage" for a in top1_atts):
                 grounded_passage_hits += 1
 
-        reasoning_txt = str(rec.get("philological_reasoning") or "")
-        if reasoning_txt.strip():
-            r_score, _ = score_philological_reasoning(
-                reasoning=reasoning_txt,
-                text_categories=case_obj.text_categories if case_obj is not None else None,
-            )
-            reasoning_scores.append(float(r_score) * 100.0)
-            if case_obj is not None:
-                align_score, _, _ = score_dataset_reasoning_alignment(
-                    reasoning=reasoning_txt,
-                    motivation_tags=case_obj.motivation_tags,
-                    reference_reasoning=case_obj.gold_reasoning,
-                    reference_parallels=case_obj.gold_parallels,
-                    reference_macro_context=case_obj.macro_context_note,
-                    space_note=case_obj.space_note,
-                    text_categories=case_obj.text_categories,
-                )
-                alignment_scores.append(float(align_score) * 100.0)
-            else:
-                alignment_scores.append(float(r_score) * 100.0)
-        else:
-            reasoning_scores.append(0.0)
-            alignment_scores.append(0.0)
+        r_score_pct, align_score_pct, axis_pct = _score_record_reasoning_detail(rec, case_obj=case_obj)
+        reasoning_scores.append(r_score_pct)
+        alignment_scores.append(align_score_pct)
+        for ax in REQUIRED_COT_AXES:
+            axis_scores_by_name[ax].append(float(axis_pct.get(ax, 0.0)))
 
         latencies.append(float(rec.get("latency_ms", 0.0) or 0.0))
         if rec.get("fallback_triggered"):
@@ -1562,7 +1793,17 @@ def _compute_rag_test_bucket_metrics(
         total_input_tokens += in_tok
         total_output_tokens += out_tok
         total_tokens += tot_tok
-        total_cost_usd += float(rec.get("cost_usd", 0.0) or 0.0)
+        # Se il checkpoint ha cost_usd=0.0 ma token > 0 (es. Open LLM via HF Router senza
+        # listino in litellm), ricava il costo reale dal listino di fallback verificato.
+        rec_cost = float(rec.get("cost_usd", 0.0) or 0.0)
+        eff_backend = str(rec.get("effective_backend") or "").strip().lower()
+        if rec_cost <= 0.0 and (in_tok > 0 or out_tok > 0) and eff_backend not in ("local", "ollama"):
+            rec_cost = estimate_fallback_token_cost_usd(
+                str(rec.get("effective_model") or rec.get("checkpoint") or ""),
+                in_tok,
+                out_tok,
+            )
+        total_cost_usd += rec_cost
         total_lm_calls += int(rec.get("lm_calls", 0) or 0)
         total_cache_hits += int(rec.get("cache_hits", 0) or 0)
 
@@ -1576,6 +1817,7 @@ def _compute_rag_test_bucket_metrics(
         "top1": round((strict_hits[1] / n_ok) * 100.0, 2),
         "top5": round((strict_hits[5] / n_ok) * 100.0, 2),
         "top10": round((strict_hits[10] / n_ok) * 100.0, 2),
+        "top15": round((strict_hits[15] / n_ok) * 100.0, 2),
         "top20": round((strict_hits[20] / n_ok) * 100.0, 2),
         "cer": round(mean_cer, 4),
         "char_accuracy": round(max(0.0, (1.0 - mean_cer) * 100.0), 2),
@@ -1583,6 +1825,7 @@ def _compute_rag_test_bucket_metrics(
         "plausible_top1": round((plaus_hits[1] / n_ok) * 100.0, 2),
         "plausible_top5": round((plaus_hits[5] / n_ok) * 100.0, 2),
         "plausible_top10": round((plaus_hits[10] / n_ok) * 100.0, 2),
+        "plausible_top15": round((plaus_hits[15] / n_ok) * 100.0, 2),
         "plausible_top20": round((plaus_hits[20] / n_ok) * 100.0, 2),
         "plausible_mrr": round(float(np.mean(plaus_mrrs)) * 100.0, 2),
         "length_compliance_top1": round((len_comp_top1 / n_ok) * 100.0, 2),
@@ -1591,6 +1834,10 @@ def _compute_rag_test_bucket_metrics(
         "top1_grounded_corpus_rate": round((grounded_corpus_hits / n_ok) * 100.0, 2),
         "mean_reasoning_score": round(float(np.mean(reasoning_scores)), 2),
         "mean_reasoning_alignment_score": round(float(np.mean(alignment_scores)), 2),
+        **{
+            f"axis_{ax}": round(float(np.mean(axis_scores_by_name[ax])), 2)
+            for ax in REQUIRED_COT_AXES
+        },
         "mean_latency_ms": round(float(np.mean(latencies)), 1),
         "fallback_rate": round((fallbacks / n_ok) * 100.0, 2),
         "total_input_tokens": float(total_input_tokens),
@@ -1619,6 +1866,7 @@ def _compute_extended_delta(base_m: dict[str, float], target_m: dict[str, float]
         "top1",
         "top5",
         "top10",
+        "top15",
         "top20",
         "cer",
         "char_accuracy",
@@ -1626,6 +1874,7 @@ def _compute_extended_delta(base_m: dict[str, float], target_m: dict[str, float]
         "plausible_top1",
         "plausible_top5",
         "plausible_top10",
+        "plausible_top15",
         "plausible_top20",
         "plausible_mrr",
         "length_compliance_top1",
@@ -1882,7 +2131,11 @@ def _run_case_for_mode(
         "retriever": retriever if is_rag else None,
         "use_default_retriever": bool(is_rag and (retriever is not None or top_k_passages > 0)),
         "top_k_passages": top_k_passages if is_rag else 0,
-        "compiled_program_path": compiled_program_path if mode_name == "with_rag_compiled" else None,
+        "compiled_program_path": (
+            compiled_program_path
+            if (compiled_program_path is not None and (mode_name == "with_rag_compiled" or is_rag))
+            else None
+        ),
         "n_chars": n_chars,
         "char_tolerance": char_tol,
         "K": K,
@@ -1961,6 +2214,12 @@ def _run_case_for_mode(
 
             cand_atts_map = details.get("candidate_attestations") or {}
             top1_atts = cand_atts_map.get(preds_list[0], []) if preds_list else []
+            raw_cand_rats = (
+                details.get("raw_candidate_rationales")
+                or details.get("candidate_rationales")
+                or {}
+            )
+            top_candidate_rationales = [str(raw_cand_rats.get(p, "") or "") for p in preds_list[:5]]
 
             return {
                 "case_id": case.case_id,
@@ -1993,6 +2252,12 @@ def _run_case_for_mode(
                 "gold_attestations": gold_atts,
                 "top1_attestations": top1_atts,
                 "philological_reasoning": str(details.get("philological_reasoning") or ""),
+                "raw_llm_reasoning": str(
+                    details.get("raw_llm_reasoning")
+                    if details.get("raw_llm_reasoning") is not None
+                    else (details.get("philological_reasoning") or "")
+                ),
+                "top_candidate_rationales": top_candidate_rationales,
                 "retrieved_passages": retrieved_passages,
                 "error": case_error,
                 "run_signature": run_signature,
@@ -2856,16 +3121,16 @@ def evaluate_models_on_rag_test_dataset(
     top_k_passages: int = RAG_TOP_K_PASSAGES,
     subset_size: int = 500,
     subset_seed: int = 42,
-    subset_manifest_path: str | Path | None = "eval/results/rag_test_subset_500.json",
+    subset_manifest_path: str | Path | None = "eval/results/manifests/rag_test_subset_500.json",
     split_manifest_path: str | Path | None = None,
     eval_split: Literal["test", "train"] = "test",
     include_no_rag: bool = True,
-    audit_md_path: str | Path | None = "eval/results/rag_test_dataset_audit.md",
+    audit_md_path: str | Path | None = "eval/results/manifests/rag_test_dataset_audit.md",
     gap_len_mode: Literal["dots_adaptive", "dots_strict", "gold_oracle"] = "dots_adaptive",
     use_tlg_categories: bool = True,
     allow_local_fallback: bool | None = None,
     include_quarantined: bool = False,
-    checkpoint_dir: str | Path | None = "eval/results/rag_test_checkpoints",
+    checkpoint_dir: str | Path | None = "eval/results/checkpoints/legacy_250",
     resume: bool = True,
     K: int = 20,
     audit_only: bool = False,
@@ -3170,8 +3435,8 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
         "",
         "## 1. Confronto Comparativo Multi-Modello (No-RAG vs With-RAG / Compiled)",
         "",
-        "| Modello | Configurazione | Casi | Top-1 Strict (%) | Top-5 Strict (%) | Top-20 Strict (%) | Top-1 Plaus. (%) | Top-5 Plaus. (%) | Char Acc (%) | MRR (%) | Len@1 (%) | Ground@1 (%) | Reason. Align (%) | Fallback (%) |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Modello | Configurazione | Casi | Top-1 Strict (%) | Top-5 Strict (%) | Top-15 Strict (%) | Top-20 Strict (%) | Top-1 Plaus. (%) | Top-5 Plaus. (%) | Char Acc (%) | MRR (%) | Len@1 (%) | Ground@1 (%) | Reason. Align (%) | Fallback (%) |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     for ckpt, res in models_map.items():
@@ -3193,7 +3458,7 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
             m = modes[mode_key].get("overall", {})
             lines.append(
                 f"| `{ckpt}` | {label} | {int(m.get('num_completed', 0))} "
-                f"| {m.get('top1', 0.0):.2f}% | {m.get('top5', 0.0):.2f}% | {m.get('top20', 0.0):.2f}% "
+                f"| {m.get('top1', 0.0):.2f}% | {m.get('top5', 0.0):.2f}% | {m.get('top15', 0.0):.2f}% | {m.get('top20', 0.0):.2f}% "
                 f"| {m.get('plausible_top1', 0.0):.2f}% | {m.get('plausible_top5', 0.0):.2f}% "
                 f"| {m.get('char_accuracy', 0.0):.2f}% | {m.get('mrr', 0.0):.2f}% "
                 f"| {m.get('length_compliance_top1', 0.0):.1f}% | {m.get('top1_grounded_passage_rate', 0.0):.1f}% "
@@ -3221,7 +3486,7 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
             )
             lines.append(
                 f"| `{ckpt}` | *Delta ($\\Delta$ RAG)* | {delta_cases} "
-                f"| {delta.get('top1', 0.0):+.2f}%{t1_sfx} | {delta.get('top5', 0.0):+.2f}%{t5_sfx} | {delta.get('top20', 0.0):+.2f}% "
+                f"| {delta.get('top1', 0.0):+.2f}%{t1_sfx} | {delta.get('top5', 0.0):+.2f}%{t5_sfx} | {delta.get('top15', 0.0):+.2f}% | {delta.get('top20', 0.0):+.2f}% "
                 f"| {delta.get('plausible_top1', 0.0):+.2f}%{p1_sfx} | {delta.get('plausible_top5', 0.0):+.2f}%{p5_sfx} "
                 f"| {delta.get('char_accuracy', 0.0):+.2f}% | {delta.get('mrr', 0.0):+.2f}% "
                 f"| {delta.get('length_compliance_top1', 0.0):+.1f}% | {delta.get('top1_grounded_passage_rate', 0.0):+.1f}% "
@@ -3247,6 +3512,7 @@ def format_rag_test_evaluation_markdown(report: dict[str, Any]) -> str:
                 f"| `{ckpt}` | *Delta ($\\Delta$ Compiled vs RAG)* | {delta_comp_cases} "
                 f"| {delta_comp.get('top1', 0.0):+.2f}%{f' ({ct1})' if ct1 else ''} "
                 f"| {delta_comp.get('top5', 0.0):+.2f}%{f' ({ct5})' if ct5 else ''} "
+                f"| {delta_comp.get('top15', 0.0):+.2f}% "
                 f"| {delta_comp.get('top20', 0.0):+.2f}% "
                 f"| {delta_comp.get('plausible_top1', 0.0):+.2f}%{f' ({cp1})' if cp1 and cp1 != 'ns' else ''} "
                 f"| {delta_comp.get('plausible_top5', 0.0):+.2f}%{f' ({cp5})' if cp5 and cp5 != 'ns' else ''} "
@@ -3718,7 +3984,7 @@ def main() -> None:
     parser.add_argument(
         "--subset-manifest",
         type=str,
-        default="eval/results/rag_test_subset_500.json",
+        default="eval/results/manifests/rag_test_subset_500.json",
         help="Percorso al manifest JSON fisso del subset campionato",
     )
     parser.add_argument(
@@ -3742,7 +4008,7 @@ def main() -> None:
     parser.add_argument(
         "--audit-md",
         type=str,
-        default="eval/results/rag_test_dataset_audit.md",
+        default="eval/results/manifests/rag_test_dataset_audit.md",
         help="Percorso dove salvare il report Markdown dell'audit e dei casi quarantenati",
     )
     parser.add_argument(
@@ -3782,7 +4048,7 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint-dir",
         type=str,
-        default="eval/results/rag_test_checkpoints",
+        default="eval/results/checkpoints/legacy_250",
         help="Directory per il salvataggio incrementale JSONL caso-per-caso (resume automatico)",
     )
     parser.add_argument(
@@ -3961,7 +4227,7 @@ def main() -> None:
 
         # In modalità recompute-only preserva `corpus_size` da un JSON esistente se il retriever non è stato caricato
         if args.recompute_only and not report.get("corpus_size"):
-            for candidate_json in (args.output_json, "eval/results/rag_test_retrieval_evaluation.json"):
+            for candidate_json in (args.output_json, "eval/results/predictions/rag_test_retrieval_evaluation.json"):
                 if candidate_json and Path(candidate_json).is_file():
                     try:
                         prev = json.loads(Path(candidate_json).read_text(encoding="utf-8"))

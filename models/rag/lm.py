@@ -351,6 +351,15 @@ DEFAULT_FRONTIER_REASONING_EFFORT: str = "medium"
 _OPENAI_REASONING_MODEL_RE = re.compile(
     r"^(?:o[1345](?:-(?:mini|nano|pro))?(?:-\d{4}-\d{2}-\d{2})?|gpt-(?:[5-9](?:\.\d+)*|astra)(?!-chat)(?:-.*)?)$"
 )
+_ANTHROPIC_NO_TEMP_MODEL_RE = re.compile(
+    r"^claude-(?:opus|sonnet|haiku)-5(?:[.-]|$)|^claude-5(?:[.-]|$)"
+)
+
+
+def is_anthropic_no_temperature_model_name(model_id: str) -> bool:
+    """Riconosce i modelli Anthropic serie 5+ in cui il parametro `temperature` è deprecato dall'API."""
+    model_family = model_id.split("/")[-1].lower() if "/" in model_id else model_id.lower()
+    return bool(_ANTHROPIC_NO_TEMP_MODEL_RE.match(model_family))
 
 
 def parse_cloud_provider(checkpoint: str) -> tuple[str | None, str]:
@@ -494,9 +503,13 @@ def resolve_cloud_lm_kwargs(
         eff_max_tokens = default_cloud_max
 
     eff_temp = temperature
-    if provider == "anthropic" and eff_reasoning in ("low", "medium", "high"):
-        # Con extended thinking attivo, Anthropic richiede temperature=1.0 oppure omessa
-        eff_temp = 1.0 if temperature == 1.0 else None
+    if provider == "anthropic":
+        if is_anthropic_no_temperature_model_name(model_name):
+            # I modelli Anthropic 5+ rifiutano il parametro `temperature` anche senza extended thinking
+            eff_temp = None
+        elif eff_reasoning in ("low", "medium", "high"):
+            # Con extended thinking attivo, Anthropic richiede temperature=1.0 oppure omessa
+            eff_temp = 1.0 if temperature == 1.0 else None
 
     if eff_reasoning in ("minimal", "low", "medium", "high"):
         extra_kwargs["reasoning_effort"] = eff_reasoning
@@ -504,6 +517,48 @@ def resolve_cloud_lm_kwargs(
         extra_kwargs["reasoning_effort"] = "disable"
 
     return eff_temp, eff_max_tokens, extra_kwargs, eff_reasoning
+
+
+# Listino di fallback (USD per 1M token input/output) per modelli Open LLM instradati
+# tramite Hugging Face Inference Router (`x-inference-provider: openrouter`, 0% markup HF),
+# assenti dalla tabella `litellm.model_cost` con prefisso `huggingface/`.
+# Tariffe verificate su API OpenRouter (`https://openrouter.ai/api/v1/models`).
+FALLBACK_TOKEN_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    "qwen/qwen2.5-72b-instruct": (0.36, 0.40),
+    "qwen/qwen-2.5-72b-instruct": (0.36, 0.40),
+    "meta-llama/llama-3.3-70b-instruct": (0.59, 0.79),
+}
+
+
+def estimate_fallback_token_cost_usd(
+    model_name: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> float:
+    """
+    Stima il costo API in USD usando il listino di fallback per modelli Open LLM
+    non censiti in `litellm.model_cost` (es. prefissi `huggingface/` via HF Router).
+    """
+    in_tok = max(0, int(input_tokens or 0))
+    out_tok = max(0, int(output_tokens or 0))
+    if in_tok == 0 and out_tok == 0:
+        return 0.0
+
+    norm = (model_name or "").strip().lower()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("huggingface/", "openrouter/", "openai/"):
+            if norm.startswith(prefix):
+                norm = norm[len(prefix) :]
+                changed = True
+
+    pricing = FALLBACK_TOKEN_PRICING_USD_PER_1M.get(norm)
+    if pricing is None:
+        return 0.0
+    in_per_1m, out_per_1m = pricing
+    return (in_tok * in_per_1m + out_tok * out_per_1m) / 1_000_000.0
+
 
 # Circuit-breaker di sessione: se `HF_TOKEN` è presente ma privo dei permessi
 # "Make calls to Inference Providers" (es. token fine-grained solo per repo Hub),

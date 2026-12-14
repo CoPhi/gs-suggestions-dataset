@@ -269,7 +269,7 @@ def _compute_dcg_at_k(relevances: Sequence[int], k: int) -> float:
 
 def compute_retrieval_bucket_metrics(
     records: Sequence[dict[str, Any]],
-    ks: Sequence[int] = (1, 3, 5, 10, 20),
+    ks: Sequence[int] = (1, 3, 5, 10, 15, 20),
 ) -> dict[str, float]:
     """Calcola le metriche IR aggregate (`Hit@K`, `Plausible Hit@K`, `MRR@20`, `nDCG@5/10`, latenza)."""
     n = len(records)
@@ -380,7 +380,7 @@ def _compute_parallel_bucket_metrics(records: Sequence[dict[str, Any]]) -> dict[
 def evaluate_retriever_ablation(
     cases: Sequence[RagTestCase],
     retriever: GreekHybridRetriever,
-    ks: Sequence[int] = (1, 3, 5, 10, 20),
+    ks: Sequence[int] = (1, 3, 5, 10, 15, 20),
     configs: Sequence[tuple[str, float, float]] = DEFAULT_ABLATION_CONFIGS,
 ) -> dict[str, Any]:
     """
@@ -699,8 +699,8 @@ def format_retrieval_evaluation_markdown(report: dict[str, Any]) -> str:
         "",
         "## 1. Ablation Study: BM25-Only vs Dense-Only vs Hybrid RRF",
         "",
-        "| Configurazione | Hit@1 (%) | Hit@3 (%) | Hit@5 (%) | Hit@10 (%) | Hit@20 (%) | MRR@20 (%) | nDCG@5 (%) | Cond. Recall@5 (%) | Author/Parallel Hit@5 (%) | Latenza (ms) |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Configurazione | Hit@1 (%) | Hit@3 (%) | Hit@5 (%) | Hit@10 (%) | Hit@15 (%) | Hit@20 (%) | MRR@20 (%) | nDCG@5 (%) | Cond. Recall@5 (%) | Author/Parallel Hit@5 (%) | Latenza (ms) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     labels = {
         "bm25_only": "BM25-only (1.0 / 0.0)",
@@ -713,7 +713,7 @@ def format_retrieval_evaluation_markdown(report: dict[str, Any]) -> str:
         par_m = res.get("author_parallel") or {}
         lines.append(
             f"| {labels.get(cfg_key, cfg_key)} | {ov.get('hit@1', 0.0):.2f}% | {ov.get('hit@3', 0.0):.2f}% "
-            f"| **{ov.get('hit@5', 0.0):.2f}%** | {ov.get('hit@10', 0.0):.2f}% | {ov.get('hit@20', 0.0):.2f}% "
+            f"| **{ov.get('hit@5', 0.0):.2f}%** | {ov.get('hit@10', 0.0):.2f}% | {ov.get('hit@15', 0.0):.2f}% | {ov.get('hit@20', 0.0):.2f}% "
             f"| {ov.get('mrr@20', 0.0):.2f}% | {ov.get('ndcg@5', 0.0):.2f}% "
             f"| {ceil_m.get('hit@5', 0.0):.2f}% | {par_m.get('author_parallel_hit@5', 0.0):.2f}% "
             f"| {ov.get('mean_latency_ms', 0.0):.1f} |"
@@ -783,7 +783,7 @@ def main() -> None:
     parser.add_argument(
         "--subset-manifest",
         type=str,
-        default="eval/results/rag_test_subset_500.json",
+        default="eval/results/manifests/rag_test_subset_500.json",
         help="Percorso al manifest JSON fisso del subset",
     )
     parser.add_argument(
@@ -802,13 +802,13 @@ def main() -> None:
     parser.add_argument(
         "--output-md",
         type=str,
-        default="eval/results/rag_test_retrieval_evaluation.md",
+        default="eval/results/predictions/rag_test_retrieval_evaluation.md",
         help="Percorso report Markdown per la valutazione IR",
     )
     parser.add_argument(
         "--output-json",
         type=str,
-        default="eval/results/rag_test_retrieval_evaluation.json",
+        default="eval/results/predictions/rag_test_retrieval_evaluation.json",
         help="Percorso output JSON per la valutazione IR",
     )
     args = parser.parse_args()

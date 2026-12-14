@@ -59,6 +59,8 @@ from models.rag.conversation_logging import (
 )
 from models.rag.icl import (
     _ALLOWED_DEMO_FIELDS,
+    _ALLOWED_EDITORIAL_DEMO_FIELDS,
+    _ALLOWED_UNSTEERED_DEMO_FIELDS,
     load_manual_demos_from_json,
     normalize_manual_demos,
 )
@@ -73,6 +75,7 @@ from models.rag.lm import (
     LMRefusalError,
     LMTruncatedOutputError,
     build_dspy_lm,
+    estimate_fallback_token_cost_usd,
     get_fallback_dspy_lms,
     is_frontier_execution,
     is_hf_api_unavailable,
@@ -495,10 +498,18 @@ class _InvocationUsageCollector(BaseCallback):
                         completion_tokens=out_tok,
                     )
                     est = float(prompt_cost or 0.0) + float(completion_cost or 0.0)
-                    if est >= 0:
+                    if est > 0:
                         call_cost = est
                 except Exception:
                     call_cost = 0.0
+                if call_cost <= 0.0:
+                    low_model = str(pending["model"] or "").strip().lower()
+                    if not low_model.startswith(("ollama", "local/")):
+                        call_cost = estimate_fallback_token_cost_usd(
+                            pending["model"],
+                            in_tok,
+                            out_tok,
+                        )
 
         with self._lock:
             self.lm_calls += 1
@@ -1462,8 +1473,13 @@ def fill_mask_rag(
                 for d in demos
             )
             if already_formatted:
+                allowed_union = (
+                    _ALLOWED_DEMO_FIELDS
+                    | _ALLOWED_EDITORIAL_DEMO_FIELDS
+                    | _ALLOWED_UNSTEERED_DEMO_FIELDS
+                )
                 effective_demos = [
-                    {k: v for k, v in d.items() if k in _ALLOWED_DEMO_FIELDS}
+                    {k: v for k, v in d.items() if k in allowed_union}
                     for d in demos
                 ]
             else:
@@ -1747,6 +1763,9 @@ def fill_mask_rag(
         if resolved_prompt_profile == "infilling_only"
         else str(getattr(pred, "philological_reasoning", "") or "").strip()
     )
+    # Preserva la nota critica grezza prodotta dal modello prima dell'arricchimento post-hoc con le citazioni del corpus
+    raw_llm_reasoning = raw_reasoning
+    raw_candidate_rationales: dict[str, str] = {}
 
     # Calibriamo gli score in base alle attestazioni (TLG + Retriever) solo quando la modalità RAG
     # (o `enable_lexicon_calibration=True`) è attiva, mantenendo il ranking puramente parametrico in No-RAG.
@@ -1880,6 +1899,8 @@ def fill_mask_rag(
                 continue
 
             base_rationale = raw_rationales_by_norm.get(cand_supp, "").strip()
+            if base_rationale and cand_supp not in raw_candidate_rationales:
+                raw_candidate_rationales[cand_supp] = base_rationale
             supp_len = _greek_char_len(cand_supp)
             reconstructed_word = f"{word_prefix}{cand_supp}{word_suffix}"
             if not base_rationale:
@@ -1966,10 +1987,12 @@ def fill_mask_rag(
 
         details = {
             "philological_reasoning": raw_reasoning,
+            "raw_llm_reasoning": raw_llm_reasoning,
             "retrieved_passages": retrieved_passages_list,
             "all_retrieved_passages": all_retrieved_passages_list,
             "candidate_attestations": candidate_attestations,
             "candidate_rationales": candidate_rationales,
+            "raw_candidate_rationales": raw_candidate_rationales,
             "tlg_attestations": tlg_attestations,
             "gap_constraints": getattr(pred, "gap_constraints", ""),
             "text_category": text_category_prompt,
