@@ -878,6 +878,11 @@ RAG_STEERING_SMOKE_COST_USD ?= 2.0
 RAG_STEERING_OUTPUT_MD ?= eval/results/predictions/steering_study/claude_steering_study.md
 RAG_STEERING_OUTPUT_JSON ?= eval/results/predictions/steering_study/claude_steering_study.json
 RAG_STEERING_OUTPUT_CSV ?= eval/results/predictions/steering_study/claude_steering_study_cases.csv
+RAG_STEERING_LATEX_OUTPUT ?= eval/results/tables/steering_study_tables.tex
+RAG_STEERING_PAPER_MD ?= eval/results/tables/steering_study_paper_summary.md
+RAG_STEERING_PLOT_DIR ?= eval/results/plots/steering_study
+RAG_STEERING_PLOT_DPI ?= 300
+RAG_STEERING_TABLE_ENV ?= table
 
 rag:
 	@echo "=========================================================================="
@@ -912,7 +917,7 @@ rag:
 	@echo "   make rag-eval-split [RAG_LM=$(RAG_LM) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST) RAG_COMPILED_ICL_PATH=$(RAG_COMPILED_ICL_PATH)]"
 	@echo "   make rag-plot-dataset [RAG_PLOT_DIR=$(RAG_PLOT_DIR)]"
 	@echo "   make rag-export-latex [RAG_LATEX_OUTPUT=$(RAG_LATEX_OUTPUT)]"
-	@echo "   make rag-steering-subset | rag-steering-smoke | rag-steering-compile | rag-steering-eval | rag-steering-recompute"
+	@echo "   make rag-steering-subset | rag-steering-smoke | rag-steering-compile | rag-steering-eval | rag-steering-recompute | rag-steering-paper-assets"
 	@echo ""
 	@echo "4. Test di inferenza interattiva da terminale:"
 	@echo "   make rag-predict RAG_TEXT=\"$(RAG_TEXT)\" [RAG_LM=$(RAG_LM)]"
@@ -1412,3 +1417,13 @@ rag-steering-recompute:
 		--output-md "$(RAG_STEERING_OUTPUT_MD)" \
 		--output-json "$(RAG_STEERING_OUTPUT_JSON)" \
 		--output-csv "$(RAG_STEERING_OUTPUT_CSV)"
+
+rag-steering-paper-assets:
+	@echo "=== Esportazione Tabelle LaTeX, Markdown e Grafici (PNG 300 DPI + SVG) Studio Steering ==="
+	uv run --no-sync python -m scripts.export_steering_paper_assets \
+		--input-json "$(RAG_STEERING_OUTPUT_JSON)" \
+		--output-tex "$(RAG_STEERING_LATEX_OUTPUT)" \
+		--output-md "$(RAG_STEERING_PAPER_MD)" \
+		--output-plot-dir "$(RAG_STEERING_PLOT_DIR)" \
+		--table-env "$(RAG_STEERING_TABLE_ENV)" \
+		--dpi $(RAG_STEERING_PLOT_DPI)
