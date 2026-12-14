@@ -2,7 +2,7 @@
 
 Questa directory raccoglie i report di valutazione, le predizioni per-caso, i grafici publication-ready, le tabelle LaTeX, i manifest di split bloccati, i checkpoint di ripresa (`--resume`) e gli script storici di analisi del progetto.
 
-## Alberatura
+## Struttura della cartella 
 
 ```text
 eval/
