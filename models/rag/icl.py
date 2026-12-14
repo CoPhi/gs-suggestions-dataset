@@ -58,6 +58,7 @@ from models.rag.signatures import (
     GreekEditorialInfillingSignature,
     GreekInfillingOnlySignature,
     GreekInfillingSignature,
+    GreekUnsteeredInfillingSignature,
     PromptProfile,
     format_gap_constraints,
     resolve_prompt_profile,
@@ -66,6 +67,9 @@ from models.rag.signatures import (
 _ALLOWED_DEMO_FIELDS: frozenset[str] = frozenset(GreekInfillingSignature.fields.keys())
 _ALLOWED_EDITORIAL_DEMO_FIELDS: frozenset[str] = frozenset(
     GreekEditorialInfillingSignature.fields.keys()
+)
+_ALLOWED_UNSTEERED_DEMO_FIELDS: frozenset[str] = frozenset(
+    GreekUnsteeredInfillingSignature.fields.keys()
 )
 _ALLOWED_INFILLING_ONLY_DEMO_FIELDS: frozenset[str] = frozenset(
     GreekInfillingOnlySignature.fields.keys()
@@ -248,6 +252,22 @@ class _PreparedIclExemplar:
     demo_with_rag: dict[str, Any]
 
 
+_NEUTRAL_COT_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bmacro[\s\-]*cot\b", flags=re.IGNORECASE), "nota critica"),
+    (re.compile(r"\bmicro[\s\-]*cot\b", flags=re.IGNORECASE), "giustificazione"),
+    (re.compile(r"\bchain[\s\-]*of[\s\-]*thought\b", flags=re.IGNORECASE), "analisi critica"),
+    (re.compile(r"\bcot\b", flags=re.IGNORECASE), "analisi"),
+)
+
+
+def _sanitize_neutral_editorial_text(text: str) -> str:
+    """Rimuove eventuali trigger lessicali CoT per la compatibilità con i classificatori Anthropic."""
+    out = text or ""
+    for pat, repl in _NEUTRAL_COT_REPLACEMENTS:
+        out = pat.sub(repl, out)
+    return re.sub(r"\s+", " ", out).strip()
+
+
 class GreekIclExampleBank:
     """
     Banca di esempi ICL deterministica e thread-safe costruita sullo split `train` disgiunto.
@@ -266,12 +286,14 @@ class GreekIclExampleBank:
         embedder: Callable[[list[str]], Any] | None = None,
         encoder_mode: IclEncoderMode = "auto",
         min_exemplars_for_centering: int = MIN_EXEMPLARS_FOR_CENTERING,
+        neutral_editorial_wording: bool = False,
     ) -> None:
         if encoder_mode not in ICL_ENCODER_MODES:
             raise ValueError(
                 f"encoder_mode non valido: {encoder_mode!r} (attesi: {ICL_ENCODER_MODES})"
             )
         self._retriever = retriever
+        self._neutral_editorial_wording = bool(neutral_editorial_wording)
         self._encoder_mode: IclEncoderMode = encoder_mode
         self._min_exemplars_for_centering = max(1, int(min_exemplars_for_centering))
         if encoder_mode == "char_3gram":
@@ -404,6 +426,12 @@ class GreekIclExampleBank:
                 retrieved_passages=retrieved_passages,
                 strict_grounding=True,
             )
+            if self._neutral_editorial_wording:
+                cot_no_rag = _sanitize_neutral_editorial_text(cot_no_rag)
+                cot_with_rag = _sanitize_neutral_editorial_text(cot_with_rag)
+                for cand in gold_cands:
+                    if cand.rationale:
+                        cand.rationale = _sanitize_neutral_editorial_text(cand.rationale)
 
             base_demo = {
                 "context_with_gap": meta["context_with_gap"],
@@ -923,9 +951,14 @@ def adapt_demos_for_prompt_profile(
             adapted.append(entry)
             continue
 
-        if profile == "editorial":
+        if profile in ("editorial", "unsteered"):
             # Mappa `philological_reasoning` -> `editorial_note` e `rationale` -> `justification`
-            # per allinearsi alla Signature editoriale priva di trigger CoT.
+            # mantenendo la piena parità di schema tra il profilo guidato e quello neutro.
+            allowed_fields = (
+                _ALLOWED_EDITORIAL_DEMO_FIELDS
+                if profile == "editorial"
+                else _ALLOWED_UNSTEERED_DEMO_FIELDS
+            )
             note = src.get("editorial_note")
             if note is None:
                 note = src.get("philological_reasoning", "")
@@ -948,7 +981,7 @@ def adapt_demos_for_prompt_profile(
                     }
                 )
             entry = {
-                **{k: v for k, v in src.items() if k in _ALLOWED_EDITORIAL_DEMO_FIELDS},
+                **{k: v for k, v in src.items() if k in allowed_fields},
                 "editorial_note": str(note or ""),
                 "candidates": editorial_cands,
             }

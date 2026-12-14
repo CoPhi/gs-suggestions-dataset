@@ -43,6 +43,7 @@ from models.rag.signatures import (
     GreekInfillingSignature,
     InfillingOnlyCandidate,
     PromptProfile,
+    UnsteeredGreekCandidate,
     format_gap_constraints,
     get_infilling_signature,
     resolve_prompt_profile,
@@ -235,7 +236,7 @@ def coerce_dspy_candidates(raw_candidates: typing.Any) -> list[GreekCandidate]:
             default_conf = max(0.05, 1.0 - idx * 0.04)
             if isinstance(item, GreekCandidate):
                 coerced.append(item)
-            elif isinstance(item, EditorialGreekCandidate):
+            elif isinstance(item, (EditorialGreekCandidate, UnsteeredGreekCandidate)):
                 coerced.append(
                     GreekCandidate(
                         supplement=item.supplement,
@@ -620,6 +621,8 @@ class GreekRAGInfiller(dspy.Module):
         enable_refinement: bool = True,
         default_exclude_query_overlap: bool = False,
         prompt_profile: PromptProfile = "default",
+        icl_bank: typing.Any | None = None,
+        icl_k_demos: int = 0,
     ) -> None:
         super().__init__()
         self.retriever = retriever
@@ -627,11 +630,31 @@ class GreekRAGInfiller(dspy.Module):
         self.enable_refinement = enable_refinement
         self.default_exclude_query_overlap = default_exclude_query_overlap
         self.prompt_profile: PromptProfile = resolve_prompt_profile(prompt_profile)
+        self.icl_bank = icl_bank
+        self.icl_k_demos = max(0, int(icl_k_demos))
 
         # Seleziona la Signature coerente con il profilo prompt richiesto (`default`, `editorial`,
-        # `infilling_only`), mantenendo invariato `ConstraintRefinementSignature` (solo candidati).
+        # `infilling_only`, `unsteered`), mantenendo invariato `ConstraintRefinementSignature`.
         self.generate_infill = dspy.Predict(get_infilling_signature(self.prompt_profile))
         self.refine_infill = dspy.Predict(ConstraintRefinementSignature)
+
+    def __deepcopy__(self, memo: dict[int, typing.Any]) -> GreekRAGInfiller:
+        # Preserva `retriever` e `icl_bank` come riferimenti read-only condivisi per evitare
+        # duplicazioni in RAM/VRAM di indici ed embedding gs-GreBerta durante `GEPA` / `MIPROv2`.
+        import copy
+
+        copied = GreekRAGInfiller(
+            retriever=self.retriever,
+            top_k_passages=self.top_k_passages,
+            enable_refinement=self.enable_refinement,
+            default_exclude_query_overlap=self.default_exclude_query_overlap,
+            prompt_profile=self.prompt_profile,
+            icl_bank=self.icl_bank,
+            icl_k_demos=self.icl_k_demos,
+        )
+        copied.generate_infill = copy.deepcopy(self.generate_infill, memo)
+        copied.refine_infill = copy.deepcopy(self.refine_infill, memo)
+        return copied
 
     def forward(
         self,
@@ -646,6 +669,9 @@ class GreekRAGInfiller(dspy.Module):
         rejected_candidates: list[str] | None = None,
         text_category: str | typing.Sequence[str] | None = None,
         demos: list[dict[str, typing.Any]] | None = None,
+        case_id: str | None = None,
+        papyrus: str | None = None,
+        location: str | None = None,
     ) -> dspy.Prediction:
         # 1. Estrazione automatica dei vincoli se non specificati esplicitamente
         meta = extract_lacuna_metadata(context_with_gap)
@@ -718,9 +744,9 @@ class GreekRAGInfiller(dspy.Module):
             )
             retrieved_multi_spans = list(getattr(ret_pred, "multi_word_spans", []) or [])
 
-        # 3. Generazione Chain-of-Thought tramite GreekInfillingSignature
-        # Passa `demos` per singola chiamata (quando forniti dall'Example Bank k-NN)
-        # senza mutare lo stato condiviso del predittore durante l'esecuzione parallela.
+        # 3. Generazione Chain-of-Thought tramite la Signature attiva
+        # Passa `demos` per singola chiamata (espliciti o estratti dinamicamente via k-NN
+        # dall'Example Bank durante compilazione/valutazione) senza mutare lo stato condiviso.
         predict_kwargs: dict[str, typing.Any] = {
             "context_with_gap": clean_context,
             "text_category": text_category_prompt,
@@ -728,14 +754,28 @@ class GreekRAGInfiller(dspy.Module):
             "retrieved_passages": retrieved_passages,
             "num_candidates": num_candidates,
         }
-        if demos is not None:
+        eff_demos = demos
+        if eff_demos is None and self.icl_bank is not None and self.icl_k_demos > 0:
+            eff_demos, _ = self.icl_bank.select_demos(
+                query_text=clean_context,
+                min_chars=req_min,
+                max_chars=req_max,
+                word_prefix=w_prefix,
+                word_suffix=w_suffix,
+                text_categories=normalized_categories or None,
+                k_demos=self.icl_k_demos,
+                with_rag=bool(self.retriever is not None and self.top_k_passages > 0),
+                exclude_case_ids={case_id} if case_id else None,
+                exclude_papyrus_location=(papyrus, location) if (papyrus and location) else None,
+            )
+        if eff_demos is not None:
             if self.prompt_profile != "default":
                 # Import lazy per evitare dipendenza circolare con `models.rag.icl`
                 from models.rag.icl import adapt_demos_for_prompt_profile
 
-                predict_kwargs["demos"] = adapt_demos_for_prompt_profile(demos, self.prompt_profile)
+                predict_kwargs["demos"] = adapt_demos_for_prompt_profile(eff_demos, self.prompt_profile)
             else:
-                predict_kwargs["demos"] = demos
+                predict_kwargs["demos"] = eff_demos
         gen_pred = self.generate_infill(**predict_kwargs)
 
         raw_candidates = coerce_dspy_candidates(getattr(gen_pred, "candidates", []))

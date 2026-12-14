@@ -43,7 +43,12 @@ from models.rag.categories import (
     load_tlg_work_categories_from_canon,
     normalize_text_categories,
 )
-from models.rag.lm import build_dspy_lm
+from models.rag.lm import (
+    build_dspy_lm,
+    is_frontier_execution,
+    resolve_dspy_cache_enabled,
+    resolve_frontier_reasoning_effort,
+)
 from models.rag.modules import (
     GreekRAGInfiller,
     _greek_char_len,
@@ -52,6 +57,7 @@ from models.rag.modules import (
 )
 from models.rag.rag_test_dataset import (
     RagTestCase,
+    build_case_context_clusters,
     load_rag_test_dataset,
     load_split_manifest,
     save_split_manifest,
@@ -64,7 +70,12 @@ from models.rag.retriever import (
     load_rag_extra_blocks,
     parse_passage_metadata,
 )
-from models.rag.signatures import GreekCandidate, format_gap_constraints
+from models.rag.signatures import (
+    GreekCandidate,
+    PromptProfile,
+    format_gap_constraints,
+    resolve_prompt_profile,
+)
 
 DEFAULT_CANON_XML_PATH = (
     Path(__file__).resolve().parent.parent.parent.parent
@@ -1241,6 +1252,61 @@ def rag_test_cases_to_dspy_examples(
     return examples
 
 
+def split_train_val_cases_cluster_disjoint(
+    train_cases: Sequence[RagTestCase],
+    val_ratio: float = 0.25,
+    max_val_cases: int | None = None,
+    seed: int = 42,
+) -> tuple[list[RagTestCase], list[RagTestCase]]:
+    """
+    Suddivide il training set in `(inner_train, inner_val)` a livello di cluster Union-Find
+    (zero colonne e zero sottostringhe >= 25 caratteri condivise), prevenendo overfitting
+    intra-colonna durante l'ottimizzazione DSPy (`GEPA` / `MIPROv2`).
+    """
+    ordered = sorted(train_cases, key=lambda c: (c.difficulty or 99, c.case_id))
+    if len(ordered) < 8 or val_ratio <= 0.0:
+        return ordered, []
+
+    clusters = build_case_context_clusters(ordered)
+    if len(clusters) < 2:
+        return split_train_val_cases(ordered, val_ratio=val_ratio, seed=seed)
+
+    target_val = max(1, int(round(len(ordered) * max(0.05, min(0.5, float(val_ratio))))))
+    if max_val_cases is not None and int(max_val_cases) > 0:
+        target_val = min(target_val, int(max_val_cases))
+
+    rng = random.Random(seed + 101)
+    # Ordina i cluster in modo deterministico con preferenza per quelli di taglia moderata,
+    # così da avvicinarsi al target di validazione coprendo tutte e 3 le difficoltà.
+    shuffled = list(clusters)
+    rng.shuffle(shuffled)
+    shuffled.sort(key=lambda cl: (abs(len(cl) - max(3, target_val // 3)), len(cl)))
+
+    val_clusters: list[list[RagTestCase]] = []
+    val_count = 0
+    for cl in shuffled:
+        if len(clusters) - len(val_clusters) <= 1:
+            break
+        if val_count >= target_val:
+            break
+        # Evita di spostare un cluster gigante che svuoterebbe inner_train
+        if val_count > 0 and (val_count + len(cl)) > int(target_val * 1.45):
+            continue
+        if len(cl) > int(len(ordered) * 0.45):
+            continue
+        val_clusters.append(cl)
+        val_count += len(cl)
+
+    if not val_clusters:
+        smallest = min(clusters, key=len)
+        val_clusters = [smallest]
+
+    val_ids = {c.case_id for cl in val_clusters for c in cl}
+    inner_val = [c for c in ordered if c.case_id in val_ids]
+    inner_train = [c for c in ordered if c.case_id not in val_ids]
+    return inner_train, inner_val
+
+
 def _extract_reference_keywords(
     reference_reasoning: str,
     reference_parallels: str,
@@ -1288,7 +1354,7 @@ def _score_micro_cot_quality(
     too_short_found = False
 
     for c in top_slice:
-        rat = str(getattr(c, "rationale", "") or "").strip()
+        rat = str(getattr(c, "rationale", None) or getattr(c, "justification", "") or "").strip()
         if not rat:
             per_cand_scores.append(0.0)
             continue
@@ -1317,14 +1383,21 @@ def _score_micro_cot_quality(
         score = 0.60 + (0.20 if has_greek else 0.0) + (0.20 if has_phil_cue else 0.0)
         per_cand_scores.append(min(1.0, score))
 
-    if any(not str(getattr(c, "rationale", "") or "").strip() for c in top_slice):
-        notes.append("Alcuni candidati Top-3 sono privi di `rationale` (Micro CoT).")
+    if any(
+        not str(getattr(c, "rationale", None) or getattr(c, "justification", "") or "").strip()
+        for c in top_slice
+    ):
+        notes.append("Alcuni candidati Top-3 sono privi di giustificazione specifica (`justification`).")
     if boilerplate_found:
-        notes.append("Rilevate frasi fatte generiche nella Micro CoT (`rationale`).")
+        notes.append("Rilevate frasi fatte generiche nella giustificazione dei candidati.")
     if too_short_found:
-        notes.append("Micro CoT troppo sintetica (<25 caratteri) su alcuni candidati.")
-    if len(seen_rationales) < sum(1 for c in top_slice if str(getattr(c, "rationale", "") or "").strip()) and not boilerplate_found:
-        notes.append("Micro CoT duplicata tra candidati distinti: rendi il confronto differenziale.")
+        notes.append("Giustificazione troppo sintetica (<25 caratteri) su alcuni candidati.")
+    if len(seen_rationales) < sum(
+        1
+        for c in top_slice
+        if str(getattr(c, "rationale", None) or getattr(c, "justification", "") or "").strip()
+    ) and not boilerplate_found:
+        notes.append("Giustificazione duplicata tra candidati distinti: rendi il confronto differenziale.")
 
     return sum(per_cand_scores) / len(top_slice), notes
 
@@ -1338,14 +1411,15 @@ def score_dataset_reasoning_alignment(
     space_note: str = "",
     candidates: Sequence[Any] = (),
     text_categories: Sequence[str] | str | None = None,
+    neutral_editorial_wording: bool = False,
 ) -> tuple[float, list[str], dict[str, float]]:
     """
-    Valuta in modo deterministico l'allineamento di Macro CoT (`philological_reasoning`) e
-    Micro CoT (`rationale` Top-3) rispetto a tutte le 7 categorie filologiche del dataset:
-    - Sostanza e articolazione della Macro CoT (peso 0.15)
+    Valuta in modo deterministico l'allineamento di Macro CoT (`philological_reasoning` / `editorial_note`)
+    e Micro CoT (`rationale` / `justification` Top-3) rispetto a tutte le 7 categorie filologiche del dataset:
+    - Sostanza e articolazione della nota critica (peso 0.15)
     - Copertura di TUTTE le categorie richieste in `REQUIRED_COT_AXES` con peso 1.5x sugli assi prioritari (peso 0.40)
     - Ancoraggio lessicale/filologico alle annotazioni di riferimento (peso 0.25)
-    - Qualità specifica e anti-boilerplate della Micro CoT nei Top-3 candidati (peso 0.20)
+    - Qualità specifica e anti-boilerplate della giustificazione nei Top-3 candidati (peso 0.20)
     Restituisce `(score in [0.0, 1.0], note_di_feedback, axis_breakdown)`.
     """
     clean_reasoning = (reasoning or "").strip()
@@ -1353,9 +1427,9 @@ def score_dataset_reasoning_alignment(
     feedback_notes: list[str] = []
 
     rationale_texts = [
-        str(getattr(c, "rationale", "") or "").strip()
+        str(getattr(c, "rationale", None) or getattr(c, "justification", "") or "").strip()
         for c in (candidates or ())[:3]
-        if str(getattr(c, "rationale", "") or "").strip()
+        if str(getattr(c, "rationale", None) or getattr(c, "justification", "") or "").strip()
     ]
     combined_lower = f"{lower_reasoning} {' '.join(rationale_texts).lower()}".strip()
     combined_greek_norm = normalize_greek(
@@ -1365,6 +1439,7 @@ def score_dataset_reasoning_alignment(
     )
 
     # 1. Sostanza (peso 0.15)
+    note_label = "nota critica (`editorial_note`)" if neutral_editorial_wording else "Macro CoT (`philological_reasoning`)"
     if len(clean_reasoning) >= 120:
         substance_score = 0.15
     elif len(clean_reasoning) >= 60:
@@ -1372,12 +1447,12 @@ def score_dataset_reasoning_alignment(
     elif len(clean_reasoning) >= 25:
         substance_score = 0.06
         feedback_notes.append(
-            "La Macro CoT (`philological_reasoning`) è troppo sintetica rispetto alle 7 categorie."
+            f"La {note_label} è troppo sintetica rispetto alle 7 categorie."
         )
     else:
         substance_score = 0.0
         feedback_notes.append(
-            "Manca una Macro CoT articolata lungo le categorie filologiche richieste."
+            f"Manca una {note_label} articolata lungo le categorie filologiche richieste."
         )
 
     # 2. Copertura di TUTTE le categorie richieste (peso 0.40; 1.5x sugli assi attivi in motivation_tags)
@@ -1406,8 +1481,9 @@ def score_dataset_reasoning_alignment(
 
     axis_coverage_score = 0.40 * (weighted_sum / max(1e-6, total_weight))
     if missed_axes:
+        axes_subj = "nella nota critica" if neutral_editorial_wording else "nella CoT"
         feedback_notes.append(
-            f"Assi di ragionamento trascurati nella CoT: {', '.join(missed_axes)}."
+            f"Assi di ragionamento trascurati {axes_subj}: {', '.join(missed_axes)}."
         )
 
     # 3. Ancoraggio alle note filologiche di riferimento (peso 0.25)
@@ -1438,8 +1514,9 @@ def score_dataset_reasoning_alignment(
             ref_grounding_score = 0.10
         else:
             ref_grounding_score = 0.0
+            note_subj = "La nota critica" if neutral_editorial_wording else "La CoT"
             feedback_notes.append(
-                "La CoT non richiama i vincoli grammaticali, sintattici o i paralleli specifici del passo."
+                f"{note_subj} non richiama i vincoli grammaticali, sintattici o i paralleli specifici del passo."
             )
     else:
         base_score, _ = score_philological_reasoning(
@@ -1546,12 +1623,14 @@ class GuidedReasoningTeacher(GreekRAGInfiller):
         top_k_passages: int = 5,
         enable_refinement: bool = True,
         default_exclude_query_overlap: bool = True,
+        prompt_profile: PromptProfile = "default",
     ) -> None:
         super().__init__(
             retriever=retriever,
             top_k_passages=top_k_passages,
             enable_refinement=enable_refinement,
             default_exclude_query_overlap=default_exclude_query_overlap,
+            prompt_profile=prompt_profile,
         )
         self._guidance_by_context: dict[str, dict[str, Any]] = dict(guidance_by_context or {})
         self._sig_lock = threading.Lock()
@@ -1564,6 +1643,7 @@ class GuidedReasoningTeacher(GreekRAGInfiller):
         top_k_passages: int = 5,
         enable_refinement: bool = True,
         default_exclude_query_overlap: bool = True,
+        prompt_profile: PromptProfile = "default",
     ) -> GuidedReasoningTeacher:
         """Indicizza esclusivamente gli esempi del `trainset` per fornire steering solo in training."""
         guidance_map: dict[str, dict[str, Any]] = {}
@@ -1586,10 +1666,11 @@ class GuidedReasoningTeacher(GreekRAGInfiller):
             top_k_passages=top_k_passages,
             enable_refinement=enable_refinement,
             default_exclude_query_overlap=default_exclude_query_overlap,
+            prompt_profile=prompt_profile,
         )
 
     def _build_steering_addendum(self, guidance: dict[str, Any]) -> str:
-        """Costruisce un addendum di steering che impone tutte le 7 categorie nella Macro CoT e Micro CoT specifiche."""
+        """Costruisce un addendum di steering che impone tutte le 7 categorie nella nota critica e nelle giustificazioni."""
         priority_set = set(guidance.get("motivation_tags") or ())
         axis_lines = [
             (
@@ -1610,16 +1691,29 @@ class GuidedReasoningTeacher(GreekRAGInfiller):
         if guidance.get("macro_context_note"):
             cues_parts.append(f"Contesto dell'opera: {guidance['macro_context_note'][:180]}")
 
-        lines = [
-            "GUIDA DI RAGIONAMENTO PER QUESTO ESEMPIO DI TRAINING (scrivi la Macro CoT `philological_reasoning` "
-            "come un unico discorso filologico continuo e fluido in prosa, SENZA etichette chiave-valore né elenchi puntati, "
-            "integrando organicamente TUTTI i 7 assi seguenti e una Micro CoT specifica per ciascun candidato, giustificandole solo "
-            "con evidenze osservabili nel frammento, nei vincoli di lacuna e nei passi paralleli, senza citare "
-            "note esterne né codici diplomatici di tracce; VIETA frasi fatte generiche nei `rationale`):",
-            *axis_lines,
-        ]
+        is_editorial = self.prompt_profile in ("editorial", "unsteered")
+        if is_editorial:
+            header = (
+                "GUIDA EDITORIALE PER QUESTO ESEMPIO DI TRAINING (redigi `editorial_note` "
+                "come un unico discorso filologico continuo e fluido in prosa, SENZA etichette chiave-valore né elenchi puntati, "
+                "integrando organicamente TUTTI i 7 assi seguenti e una `justification` specifica per ciascun candidato, giustificandole solo "
+                "con evidenze osservabili nel frammento, nei vincoli di lacuna e nei passi paralleli, senza citare "
+                "note esterne né codici diplomatici di tracce; VIETA frasi fatte generiche nelle `justification`):"
+            )
+            cues_header = "Elementi filologici chiave da verificare ed esplicitare nell'apparato:"
+        else:
+            header = (
+                "GUIDA DI RAGIONAMENTO PER QUESTO ESEMPIO DI TRAINING (scrivi la Macro CoT `philological_reasoning` "
+                "come un unico discorso filologico continuo e fluido in prosa, SENZA etichette chiave-valore né elenchi puntati, "
+                "integrando organicamente TUTTI i 7 assi seguenti e una Micro CoT specifica per ciascun candidato, giustificandole solo "
+                "con evidenze osservabili nel frammento, nei vincoli di lacuna e nei passi paralleli, senza citare "
+                "note esterne né codici diplomatici di tracce; VIETA frasi fatte generiche nei `rationale`):"
+            )
+            cues_header = "Elementi filologici chiave da verificare ed esplicitare nella Macro e Micro CoT:"
+
+        lines = [header, *axis_lines]
         if cues_parts:
-            lines.append("Elementi filologici chiave da verificare ed esplicitare nella Macro e Micro CoT:")
+            lines.append(cues_header)
             lines.extend(f"  * {p}" for p in cues_parts)
         return "\n".join(lines)
 
@@ -1792,6 +1886,7 @@ def _evaluate_prediction_components(
     pred: dspy.Prediction,
     use_llm_judge: bool = False,
     judge_lm: dspy.BaseLM | None = None,
+    neutral_editorial_wording: bool = False,
 ) -> dict[str, Any]:
     """Calcola tutte le sotto-metriche filologiche e di ragionamento per `example`/`pred`."""
     raw_targets = getattr(example, "gold_targets", None) or []
@@ -1856,7 +1951,11 @@ def _evaluate_prediction_components(
     char_acc = max(0.0, 1.0 - cer_top1)
     valid_len_ratio = valid_len_count / len(norm_supps)
 
-    reasoning_text = str(getattr(pred, "philological_reasoning", "") or "")
+    reasoning_text = str(
+        getattr(pred, "philological_reasoning", None)
+        or getattr(pred, "editorial_note", None)
+        or ""
+    )
     example_cats = normalize_text_categories(getattr(example, "text_category", None))
 
     motivation_tags = _normalize_motivation_tag_list(getattr(example, "motivation_tags", None))
@@ -1877,6 +1976,7 @@ def _evaluate_prediction_components(
             space_note=space_note,
             candidates=raw_cands,
             text_categories=example_cats,
+            neutral_editorial_wording=neutral_editorial_wording,
         )
         if use_llm_judge:
             judge_score, judge_critique = score_reasoning_with_llm_judge(
@@ -2009,6 +2109,7 @@ def greek_infilling_gepa_metric(
     *,
     use_llm_judge: bool = False,
     judge_lm: dspy.BaseLM | None = None,
+    neutral_editorial_wording: bool = False,
 ) -> dspy.Prediction:
     """
     Metrica con feedback testuale strutturato per `dspy.GEPA`, pensata per raffinare
@@ -2019,6 +2120,7 @@ def greek_infilling_gepa_metric(
         pred,
         use_llm_judge=use_llm_judge,
         judge_lm=judge_lm,
+        neutral_editorial_wording=neutral_editorial_wording,
     )
     if not comp["valid"]:
         reason = (
@@ -2061,14 +2163,16 @@ def greek_infilling_gepa_metric(
         feedback_parts.extend(comp["reasoning_notes"])
     elif comp.get("has_dataset_reasoning") and comp.get("motivation_tags"):
         labels = [DATASET_REASONING_AXES[t]["label"] for t in comp["motivation_tags"] if t in DATASET_REASONING_AXES]
+        subj = "Nota critica" if neutral_editorial_wording else "Ragionamento"
         feedback_parts.append(
-            f"Ragionamento ben allineato agli assi '{', '.join(labels)}' "
+            f"{subj} ben allineata agli assi '{', '.join(labels)}' "
             f"(score={comp['reasoning_score']:.2f})."
         )
     elif comp["example_cats"]:
         profile = get_reasoning_profile(comp["example_cats"])
+        subj = "Nota critica" if neutral_editorial_wording else "Ragionamento"
         feedback_parts.append(
-            f"Ragionamento ben allineato alla categoria '{', '.join(profile['labels'])}' "
+            f"{subj} ben allineata alla categoria '{', '.join(profile['labels'])}' "
             f"(score={comp['reasoning_score']:.2f})."
         )
 
@@ -2081,9 +2185,10 @@ def greek_infilling_gepa_metric(
 def make_reasoning_gepa_metric(
     use_llm_judge: bool = False,
     judge_lm: dspy.BaseLM | None = None,
+    neutral_editorial_wording: bool = False,
 ):
-    """Restituisce una metrica `GEPA` configurata per l'eventuale LLM judge."""
-    if not use_llm_judge:
+    """Restituisce una metrica `GEPA` configurata per l'eventuale LLM judge e wording editoriale."""
+    if not use_llm_judge and not neutral_editorial_wording:
         return greek_infilling_gepa_metric
 
     def _gepa_metric(
@@ -2099,8 +2204,9 @@ def make_reasoning_gepa_metric(
             trace=trace,
             pred_name=pred_name,
             pred_trace=pred_trace,
-            use_llm_judge=True,
+            use_llm_judge=use_llm_judge,
             judge_lm=judge_lm,
+            neutral_editorial_wording=neutral_editorial_wording,
         )
 
     return _gepa_metric
@@ -2160,23 +2266,42 @@ def compile_greek_rag_infiller(
     judge_lm: dspy.BaseLM | None = None,
     mipro_num_trials: int | None = None,
     mipro_num_candidates: int | None = None,
+    prompt_profile: PromptProfile = "default",
+    icl_bank: Any | None = None,
+    icl_k_demos: int = 0,
+    gepa_max_metric_calls: int | None = None,
+    gepa_reflection_minibatch_size: int = 3,
+    num_threads: int = 1,
+    enable_refinement: bool = True,
+    metadata_out_path: str | Path | None = None,
+    seed: int = 42,
 ) -> GreekRAGInfiller:
     """
     Compila `GreekRAGInfiller` ottimizzando istruzioni di ragionamento filologico e/o
-    esempi few-shot CoT (`miprov2`, `copro`, `gepa`, `bootstrap`) e salva su disco il JSON
-    sanitizzato (privo di campi solo-training nei `demos`).
+    esempi few-shot (`miprov2`, `copro`, `gepa`, `bootstrap`) e salva su disco il JSON
+    sanitizzato (e l'eventuale sidecar `.meta.json` con metriche, costi e diff istruzioni).
     """
     if not trainset:
         raise ValueError("Il trainset per la compilazione DSPy non può essere vuoto.")
+
+    import json
+
+    resolved_profile = resolve_prompt_profile(prompt_profile)
+    eff_icl_k = max(0, int(icl_k_demos)) if icl_bank is not None else 0
+    neutral_wording = resolved_profile in ("editorial", "unsteered")
 
     # Attiva sempre il filtro anti-data-leakage durante la compilazione per impedire che
     # eventuali lacune sintetiche o passi paralleli recuperino la soluzione non mascherata.
     student = GreekRAGInfiller(
         retriever=retriever,
         top_k_passages=top_k_passages,
-        enable_refinement=True,
+        enable_refinement=enable_refinement,
         default_exclude_query_overlap=True,
+        prompt_profile=resolved_profile,
+        icl_bank=icl_bank,
+        icl_k_demos=eff_icl_k,
     )
+    initial_instructions = str(getattr(student.generate_infill.signature, "instructions", "") or "")
 
     effective_teacher = teacher
     if (
@@ -2188,16 +2313,35 @@ def compile_greek_rag_infiller(
             trainset,
             retriever=retriever,
             top_k_passages=top_k_passages,
-            enable_refinement=True,
+            enable_refinement=enable_refinement,
             default_exclude_query_overlap=True,
+            prompt_profile=resolved_profile,
         )
 
     dspy_metric = make_reasoning_dspy_metric(use_llm_judge=use_llm_judge, judge_lm=judge_lm)
-    gepa_metric = make_reasoning_gepa_metric(use_llm_judge=use_llm_judge, judge_lm=judge_lm)
+    gepa_metric = make_reasoning_gepa_metric(
+        use_llm_judge=use_llm_judge,
+        judge_lm=judge_lm,
+        neutral_editorial_wording=neutral_wording,
+    )
     val_list = list(valset) if valset else None
 
     instruction_lm = prompt_lm or lm
-    with dspy.context(lm=lm):
+    lm_hist_start = len(getattr(lm, "history", []) or [])
+    inst_hist_start = (
+        len(getattr(instruction_lm, "history", []) or [])
+        if instruction_lm is not lm
+        else lm_hist_start
+    )
+
+    from models.rag.inference import SafeGreekChatAdapter, _InvocationUsageCollector
+
+    compile_collector = _InvocationUsageCollector()
+    with dspy.context(
+        lm=lm,
+        callbacks=[compile_collector],
+        adapter=SafeGreekChatAdapter(compile_collector),
+    ):
         if optimizer_type == "miprov2":
             zeroshot_only = (max_bootstrapped_demos == 0 and max_labeled_demos == 0)
             # In DSPy 3.4 `auto` e `num_trials`/`num_candidates` sono mutuamente esclusivi
@@ -2211,6 +2355,7 @@ def compile_greek_rag_infiller(
                 "auto": None if use_explicit_budget else mipro_auto,
                 "max_bootstrapped_demos": max_bootstrapped_demos,
                 "max_labeled_demos": max_labeled_demos,
+                "num_threads": max(1, int(num_threads)),
             }
             if mipro_num_candidates is not None:
                 mipro_init_kwargs["num_candidates"] = int(mipro_num_candidates)
@@ -2232,7 +2377,7 @@ def compile_greek_rag_infiller(
                 compile_kwargs["num_trials"] = int(mipro_num_trials)
 
             compiled_program = teleprompter.compile(student, **compile_kwargs)
-            if zeroshot_only:
+            if zeroshot_only or eff_icl_k > 0:
                 _clear_predictor_demos(compiled_program)
             else:
                 _sanitize_predictor_demos(compiled_program)
@@ -2246,15 +2391,27 @@ def compile_greek_rag_infiller(
             compiled_program = teleprompter.compile(
                 student,
                 trainset=list(trainset),
-                eval_kwargs={"num_threads": 1, "display_progress": False},
+                eval_kwargs={"num_threads": max(1, int(num_threads)), "display_progress": False},
             )
             _clear_predictor_demos(compiled_program)
         elif optimizer_type == "gepa":
-            teleprompter = dspy.GEPA(
-                metric=gepa_metric,
-                auto=mipro_auto,
-                reflection_lm=instruction_lm,
-            )
+            # In DSPy 3.4 `auto` e `max_metric_calls` sono mutuamente esclusivi su GEPA
+            gepa_init_kwargs: dict[str, Any] = {
+                "metric": gepa_metric,
+                "reflection_lm": instruction_lm,
+                "reflection_minibatch_size": max(1, int(gepa_reflection_minibatch_size)),
+                "num_threads": max(1, int(num_threads)),
+                "track_stats": True,
+                "add_format_failure_as_feedback": True,
+                "seed": int(seed),
+            }
+            if gepa_max_metric_calls is not None:
+                gepa_init_kwargs["auto"] = None
+                gepa_init_kwargs["max_metric_calls"] = int(gepa_max_metric_calls)
+            else:
+                gepa_init_kwargs["auto"] = mipro_auto
+
+            teleprompter = dspy.GEPA(**gepa_init_kwargs)
             gepa_compile_kwargs: dict[str, Any] = {"trainset": list(trainset)}
             gepa_sig = inspect.signature(teleprompter.compile)
             accepts_valset = (
@@ -2278,12 +2435,101 @@ def compile_greek_rag_infiller(
             if effective_teacher is not None:
                 boot_kwargs["teacher"] = effective_teacher
             compiled_program = teleprompter.compile(student, **boot_kwargs)
-            _sanitize_predictor_demos(compiled_program)
+            if eff_icl_k > 0:
+                _clear_predictor_demos(compiled_program)
+            else:
+                _sanitize_predictor_demos(compiled_program)
 
     if output_path is not None:
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         compiled_program.save(str(out))
+
+        # Calcola costi cumulati dalle entry aggiunte a `history` durante la compilazione
+        def _sum_history_usage(target_lm: dspy.BaseLM, start_idx: int) -> dict[str, Any]:
+            hist = list(getattr(target_lm, "history", []) or [])[start_idx:]
+            calls = len(hist)
+            cost_usd = 0.0
+            in_tok = 0
+            out_tok = 0
+            for item in hist:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("cost") is not None:
+                    try:
+                        cost_usd += float(item["cost"])
+                    except (TypeError, ValueError):
+                        pass
+                usage = item.get("usage") or {}
+                if isinstance(usage, dict):
+                    in_tok += int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+                    out_tok += int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+            return {
+                "calls": calls,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "cost_usd": round(cost_usd, 6),
+            }
+
+        lm_usage = _sum_history_usage(lm, lm_hist_start)
+        inst_usage = (
+            _sum_history_usage(instruction_lm, inst_hist_start)
+            if instruction_lm is not lm
+            else {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+        )
+        collector_summary = compile_collector.summary()
+        if int(collector_summary.get("lm_calls", 0) or 0) > 0 and float(
+            collector_summary.get("cost_usd", 0.0) or 0.0
+        ) > 0.0:
+            total_compile_cost = round(float(collector_summary["cost_usd"]), 6)
+        else:
+            total_compile_cost = round(
+                float(lm_usage["cost_usd"]) + float(inst_usage["cost_usd"]), 6
+            )
+        optimized_instructions = str(
+            getattr(compiled_program.generate_infill.signature, "instructions", "") or ""
+        )
+        detailed_res = getattr(compiled_program, "detailed_results", None)
+        gepa_stats: dict[str, Any] | None = None
+        if detailed_res is not None:
+            subscores = list(getattr(detailed_res, "val_aggregate_subscores", []) or [])
+            best_idx = getattr(detailed_res, "best_idx", None)
+            gepa_stats = {
+                "best_idx": best_idx,
+                "best_val_score": (
+                    round(float(subscores[best_idx]), 6)
+                    if isinstance(best_idx, int) and 0 <= best_idx < len(subscores)
+                    else (round(max(float(s) for s in subscores), 6) if subscores else None)
+                ),
+                "val_aggregate_subscores": [round(float(s), 6) for s in subscores],
+                "total_metric_calls": getattr(detailed_res, "total_metric_calls", None),
+                "num_full_val_evals": getattr(detailed_res, "num_full_val_evals", None),
+            }
+
+        meta_path = (
+            Path(metadata_out_path)
+            if metadata_out_path is not None
+            else out.with_suffix(".meta.json")
+        )
+        meta_payload = {
+            "optimizer_type": optimizer_type,
+            "prompt_profile": resolved_profile,
+            "icl_k_demos": eff_icl_k,
+            "icl_encoder": getattr(icl_bank, "encoder_descriptor", None) if icl_bank is not None else None,
+            "num_train": len(trainset),
+            "num_val": len(val_list or []),
+            "gepa_max_metric_calls": gepa_max_metric_calls,
+            "mipro_auto": mipro_auto,
+            "initial_instructions": initial_instructions,
+            "optimized_instructions": optimized_instructions,
+            "instructions_changed": optimized_instructions.strip() != initial_instructions.strip(),
+            "gepa_results": gepa_stats,
+            "lm_usage": lm_usage,
+            "instruction_lm_usage": inst_usage,
+            "collector_usage": collector_summary,
+            "total_cost_usd": total_compile_cost,
+        }
+        meta_path.write_text(json.dumps(meta_payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return compiled_program
 
@@ -2364,7 +2610,7 @@ def main() -> None:
     parser.add_argument(
         "--split-manifest",
         type=str,
-        default="eval/results/rag_test_split_500.json",
+        default="eval/results/manifests/rag_test_split_500.json",
         help="Percorso al manifest JSON dello split train/test disgiunto (creato se assente)",
     )
     parser.add_argument(
@@ -2456,6 +2702,69 @@ def main() -> None:
         default=0.15,
         help="Quota (0.0-1.0) di esempi senza categoria specificata per mantenere robustezza neutra (default: 0.15)",
     )
+    parser.add_argument(
+        "--prompt-profile",
+        type=str,
+        default="default",
+        choices=["default", "editorial", "unsteered"],
+        help="Profilo Signature di partenza per l'ottimizzazione DSPy (default: 'default'; usare 'unsteered' o 'editorial' su Anthropic)",
+    )
+    parser.add_argument(
+        "--icl-demos",
+        type=int,
+        default=0,
+        help="Numero m di demo k-NN dinamici iniettati durante la compilazione DSPy (0 = disattivato; es. 4 per dynamic k-NN)",
+    )
+    parser.add_argument(
+        "--icl-encoder",
+        type=str,
+        default="auto",
+        choices=["auto", "dense_centered", "dense_raw", "char_3gram"],
+        help="Encoder per la selezione k-NN in compilazione (default: auto)",
+    )
+    parser.add_argument(
+        "--gepa-max-metric-calls",
+        type=int,
+        default=None,
+        help="Budget esplicito di chiamate alla metrica per GEPA (sovrascrive --mipro-auto)",
+    )
+    parser.add_argument(
+        "--max-val-cases",
+        type=int,
+        default=None,
+        help="Numero massimo opzionale di casi in inner_val (utile su modelli cloud per contenere il budget GEPA)",
+    )
+    parser.add_argument(
+        "--num-threads",
+        type=int,
+        default=1,
+        help="Numero di thread in compilazione DSPy (default: 1, raccomandato per Anthropic)",
+    )
+    parser.add_argument(
+        "--no-refinement",
+        action="store_true",
+        help="Disattiva il passo di self-refinement in compilazione per risparmiare chiamate API",
+    )
+    parser.add_argument(
+        "--prompt-lm",
+        type=str,
+        default=None,
+        help="Modello opzionale dedicato alla reflection/proposizione istruzioni (default: stesso di --lm)",
+    )
+    cache_group = parser.add_mutually_exclusive_group()
+    cache_group.add_argument(
+        "--cache",
+        dest="use_cache",
+        action="store_true",
+        default=None,
+        help="Abilita la cache DSPy durante la compilazione",
+    )
+    cache_group.add_argument(
+        "--no-cache",
+        dest="use_cache",
+        action="store_false",
+        help="Disabilita la cache DSPy durante la compilazione",
+    )
     args = parser.parse_args()
 
     slug = re.sub(r"[^a-zA-Z0-9_]+", "_", args.lm.split("/")[-1]).lower()
@@ -2463,17 +2772,49 @@ def main() -> None:
         index_dir=RAG_INDEX_DIR,
         embedder_checkpoint=RAG_DEFAULT_EMBEDDER,
     )
-    lm_kwargs: dict[str, Any] = {"checkpoint": args.lm, "backend": args.backend}
-    if args.reasoning_effort is not None:
-        lm_kwargs["reasoning_effort"] = args.reasoning_effort
-    eff_max_tokens = args.max_tokens if args.max_tokens is not None else (3072 if args.rag_test_csv else None)
-    if eff_max_tokens is not None:
-        lm_kwargs["max_tokens"] = eff_max_tokens
+    is_frontier = is_frontier_execution(args.lm, args.backend)
+    eff_reasoning = resolve_frontier_reasoning_effort(
+        checkpoint=args.lm,
+        backend=args.backend,
+        reasoning_effort=args.reasoning_effort,
+    )
+    eff_cache = resolve_dspy_cache_enabled(args.use_cache, default=not is_frontier)
+    lm_kwargs: dict[str, Any] = {
+        "checkpoint": args.lm,
+        "backend": args.backend,
+        "cache": eff_cache,
+    }
+    if eff_reasoning is not None:
+        lm_kwargs["reasoning_effort"] = eff_reasoning
+    if args.max_tokens is not None:
+        lm_kwargs["max_tokens"] = args.max_tokens
+    elif args.rag_test_csv and not is_frontier:
+        lm_kwargs["max_tokens"] = 3072
     lm = build_dspy_lm(**lm_kwargs)
 
+    prompt_lm_obj: dspy.BaseLM | None = None
+    if args.prompt_lm:
+        p_kwargs: dict[str, Any] = {
+            "checkpoint": args.prompt_lm,
+            "backend": args.backend,
+            "cache": eff_cache,
+        }
+        p_effort = resolve_frontier_reasoning_effort(args.prompt_lm, args.backend, args.reasoning_effort)
+        if p_effort is not None:
+            p_kwargs["reasoning_effort"] = p_effort
+        prompt_lm_obj = build_dspy_lm(**p_kwargs)
+
     if args.rag_test_csv:
-        boot_demos = 3 if args.max_bootstrapped_demos is None else int(args.max_bootstrapped_demos)
-        label_demos = 2 if args.max_labeled_demos is None else int(args.max_labeled_demos)
+        boot_demos = (
+            0
+            if int(args.icl_demos or 0) > 0
+            else (3 if args.max_bootstrapped_demos is None else int(args.max_bootstrapped_demos))
+        )
+        label_demos = (
+            0
+            if int(args.icl_demos or 0) > 0
+            else (2 if args.max_labeled_demos is None else int(args.max_labeled_demos))
+        )
         out_path = (
             Path(args.output)
             if args.output
@@ -2527,11 +2868,28 @@ def main() -> None:
             rng.shuffle(selected_train)
             selected_train = selected_train[: int(args.max_train_cases)]
 
-        inner_train_cases, inner_val_cases = split_train_val_cases(
+        inner_train_cases, inner_val_cases = split_train_val_cases_cluster_disjoint(
             selected_train,
             val_ratio=args.val_ratio,
+            max_val_cases=args.max_val_cases,
             seed=args.seed,
         )
+        icl_bank_obj = None
+        if int(args.icl_demos or 0) > 0:
+            from models.rag.icl import GreekIclExampleBank
+
+            # Costruisce la banca k-NN solo su `inner_train_cases` per evitare qualsiasi leakage con `inner_val`
+            icl_bank_obj = GreekIclExampleBank(
+                inner_train_cases,
+                retriever=retriever,
+                top_k_passages=RAG_TOP_K_PASSAGES,
+                gap_len_mode=args.gap_len_mode,
+                use_tlg_categories=not args.no_tlg_categories,
+                require_gold_reasoning=True,
+                encoder_mode=args.icl_encoder,
+                neutral_editorial_wording=args.prompt_profile in ("editorial", "unsteered"),
+            )
+
         print("[DSPy Optimizer] Conversione split di training con retrieval controllato (anti-leakage)...")
         trainset = rag_test_cases_to_dspy_examples(
             inner_train_cases,
@@ -2558,9 +2916,10 @@ def main() -> None:
             for tag in (getattr(ex, "motivation_tags", None) or [])
         )
         print(
-            f"[DSPy Optimizer] Avvio compilazione ({args.optimizer}, auto={args.mipro_auto}, "
+            f"[DSPy Optimizer] Avvio compilazione ({args.optimizer}, profile={args.prompt_profile}, "
+            f"auto={args.mipro_auto}, gepa_max_calls={args.gepa_max_metric_calls}, "
             f"inner_train={len(trainset)}, inner_val={len(valset)}, "
-            f"bootstrapped_demos={boot_demos}, labeled_demos={label_demos}, "
+            f"dynamic_knn={int(args.icl_demos or 0)}, bootstrapped_demos={boot_demos}, labeled_demos={label_demos}, "
             f"guided_teacher={not args.no_guided_teacher}, llm_judge={args.llm_judge}) "
             f"per '{args.lm}' (tag_ragionamento={dict(mot_dist)})."
         )
@@ -2568,6 +2927,7 @@ def main() -> None:
             trainset=trainset,
             valset=valset or None,
             lm=lm,
+            prompt_lm=prompt_lm_obj,
             retriever=retriever,
             optimizer_type=args.optimizer,
             max_bootstrapped_demos=boot_demos,
@@ -2576,6 +2936,13 @@ def main() -> None:
             mipro_auto=args.mipro_auto,
             use_guided_teacher=not args.no_guided_teacher,
             use_llm_judge=args.llm_judge,
+            prompt_profile=args.prompt_profile,
+            icl_bank=icl_bank_obj,
+            icl_k_demos=int(args.icl_demos or 0),
+            gepa_max_metric_calls=args.gepa_max_metric_calls,
+            num_threads=args.num_threads,
+            enable_refinement=not args.no_refinement,
+            seed=args.seed,
         )
         print(f"[DSPy Optimizer] Programma compilato salvato in '{out_path}'.")
         print(

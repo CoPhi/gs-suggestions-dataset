@@ -15,8 +15,8 @@ from typing import Literal
 import dspy
 from pydantic import BaseModel, Field, field_validator
 
-PromptProfile = Literal["default", "editorial", "infilling_only"]
-PROMPT_PROFILES: tuple[str, ...] = ("default", "editorial", "infilling_only")
+PromptProfile = Literal["default", "editorial", "infilling_only", "unsteered"]
+PROMPT_PROFILES: tuple[str, ...] = ("default", "editorial", "infilling_only", "unsteered")
 
 
 class CorpusAttestation(BaseModel):
@@ -347,6 +347,74 @@ class GreekInfillingOnlySignature(dspy.Signature):
     )
 
 
+class UnsteeredGreekCandidate(BaseModel):
+    """Singolo supplemento candidato per il profilo neutro non guidato (stesso schema dell'apparato editoriale)."""
+
+    supplement: str = Field(
+        description=(
+            "Solo le lettere greche che colmano la lacuna [...], "
+            "senza parentesi quadre, senza punteggiatura e senza ripetere prefisso o suffisso."
+        )
+    )
+    # Vincolo [0.0, 1.0] applicato via field_validator per compatibilità con structured output Anthropic
+    confidence: float = Field(
+        default=0.5,
+        description="Grado di confidenza filologica tra 0.0 e 1.0.",
+    )
+
+    @field_validator("confidence")
+    @classmethod
+    def _clamp_confidence(cls, value: float) -> float:
+        return max(0.0, min(1.0, float(value)))
+
+    justification: str = Field(
+        default="",
+        description="Breve giustificazione per questo candidato.",
+    )
+    attestations: list[CorpusAttestation] = Field(
+        default_factory=list,
+        description="Lista opzionale dei documenti del corpus che attestano direttamente il supplemento.",
+    )
+
+
+class GreekUnsteeredInfillingSignature(dspy.Signature):
+    """Sei un esperto di papirologia greca antica e filologia classica.
+    Proponi K integrazioni candidate in greco antico, ordinate dalla più probabile alla meno probabile,
+    per colmare la lacuna `[...]` nel frammento fornito rispettando i vincoli di lunghezza e gli affissi.
+    Accompagna le proposte con una nota critica in `editorial_note` che esponga liberamente
+    il tuo ragionamento filologico e con una breve `justification` per ciascun candidato.
+    Restituisci in `supplement` esclusivamente i caratteri greci che sostituiscono `[...]`."""
+
+    context_with_gap: str = dspy.InputField(
+        desc="Frammento di testo in greco antico contenente la lacuna target indicata da `[...]`."
+    )
+    text_category: str = dspy.InputField(
+        desc=(
+            "Categoria/genere letterario TLG (<cla>) del testo lacunoso (es. 'Filosofia (phil.)', "
+            "'Epica (epic.)', oppure 'Non specificata' se ignota)."
+        )
+    )
+    gap_constraints: str = dspy.InputField(
+        desc=(
+            "Vincoli papirologici: lunghezza attesa della lacuna in caratteri greci "
+            "ed eventuale prefisso (word_prefix) e/o suffisso (word_suffix) intra-parola."
+        )
+    )
+    retrieved_passages: list[str] = dspy.InputField(
+        desc="Passi paralleli (loci similes) recuperati dal Thesaurus Linguae Graecae (TLG) e dai blocchi anonimi MAAT."
+    )
+    num_candidates: int = dspy.InputField(
+        desc="Numero K di supplementi candidati distinti da generare, ordinati dal più probabile al meno probabile."
+    )
+
+    editorial_note: str = dspy.OutputField(
+        desc="Nota critica libera che espone le valutazioni filologiche alla base delle proposte."
+    )
+    candidates: list[UnsteeredGreekCandidate] = dspy.OutputField(
+        desc="Lista ordinata di K supplementi candidati in greco antico conformi ai vincoli di lunghezza."
+    )
+
+
 def _parse_optional_bool_env(name: str) -> bool | None:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -389,9 +457,9 @@ def resolve_prompt_profile(
             f"Profilo prompt non valido: {eff_profile!r}. Valori ammessi: {PROMPT_PROFILES}."
         )
     if eff_generate_cot is False:
-        if raw_profile == "editorial":
+        if raw_profile in ("editorial", "unsteered"):
             raise ValueError(
-                "Parametri incompatibili: generate_cot=False (--no-cot) non può essere combinato con prompt_profile='editorial'."
+                f"Parametri incompatibili: generate_cot=False (--no-cot) non può essere combinato con prompt_profile={raw_profile!r}."
             )
         return "infilling_only"
     if eff_generate_cot is True and raw_profile == "infilling_only":
@@ -406,6 +474,8 @@ def get_infilling_signature(prompt_profile: PromptProfile = "default") -> type[d
     resolved = resolve_prompt_profile(prompt_profile)
     if resolved == "editorial":
         return GreekEditorialInfillingSignature
+    if resolved == "unsteered":
+        return GreekUnsteeredInfillingSignature
     if resolved == "infilling_only":
         return GreekInfillingOnlySignature
     return GreekInfillingSignature
