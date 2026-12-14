@@ -28,3 +28,9 @@ Ogni volta che viene completata un'implementazione (codice, test, configurazioni
 2. **Raggruppare le modifiche in commit atomici** per layer architetturale (es. `frontend`, `api`, `core`, `docs`), seguendo la skill [`conventional-commits`](./.agents/skills/conventional-commits/SKILL.md).
 3. **Usare i Conventional Commits** con messaggi in inglese e scope coerente col repository (es. `feat(frontend): ...`, `fix(api): ...`, `docs(agents): ...`).
 4. **Includere nel commit pertinente** il codice, i test e l'aggiornamento di [`CHANGELOG.md`](./CHANGELOG.md).
+
+### Tagging e Rilascio Versioni su GitHub
+Ogni volta che viene rilasciata una nuova versione del progetto (bump di versione in [`pyproject.toml`](./pyproject.toml) / [`frontend/package.json`](./frontend/package.json), promozione di una sezione in [`CHANGELOG.md`](./CHANGELOG.md) o pubblicazione su Docker Hub con `make publish` / `make release`):
+1. **Creare sempre un tag Git annotato** in formato SemVer `v<X.Y.Z>` sul commit di rilascio (es. `v0.13.0`), seguendo la skill [`github-release-tags`](./.agents/skills/github-release-tags/SKILL.md).
+2. **Allineare GitHub e Docker Hub**: il tag Git `v<X.Y.Z>` deve puntare esattamente al commit da cui sono state costruite le immagini `gabrielegiannessi/gs-api:<X.Y.Z>` e `gabrielegiannessi/gs-frontend:<X.Y.Z>`.
+3. **Richiedere conferma esplicita prima del push su GitHub (`origin`)**: creare il tag localmente e chiedere sempre conferma esplicita all'utente prima di eseguire `git push origin v<X.Y.Z>` (a meno che l'utente non abbia già richiesto esplicitamente il push nel messaggio corrente). Gestire solo il tag Git (senza creare GitHub Release) e non usare mai `--force` su tag già pubblicati senza consenso esplicito.
