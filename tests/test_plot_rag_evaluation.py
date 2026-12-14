@@ -348,7 +348,7 @@ def test_real_n500_eval_structure_top15_costs_and_latex_congruence():
 
     tex_text = tex_path.read_text(encoding="utf-8")
     tab11_match = re.search(
-        r"\\begin\{table\*\}.*?\\label\{tab:efficiency_cost\}.*?\\end\{table\*\}",
+        r"\\begin\{table\*?\}.*?\\label\{tab:efficiency_cost\}.*?\\end\{table\*?\}",
         tex_text,
         flags=re.DOTALL,
     )

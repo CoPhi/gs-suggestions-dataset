@@ -1,9 +1,9 @@
 """
-Esportatore automatico delle tabelle di valutazione RAG (`N=500`) in formato LaTeX `booktabs`.
+Esportatore automatico delle tabelle di valutazione RAG (`N=500`) in formato LaTeX CEUR-WS (`ceurart` / `booktabs`).
 
 Legge i report JSON generati da `rag-split-dataset`, `rag-eval-retrieval`,
 `rag-eval-dataset`, `rag-eval-dataset-llm` (ed eventuali report Frontier completi)
-e produce un file `.tex` publication-ready (`eval/results/latex_tables.tex`) con
+e produce un file `.tex` publication-ready (`eval/results/tables/latex_tables.tex`) con
 correzione congiunta di Holm-Bonferroni sui modelli completi.
 """
 
@@ -21,6 +21,8 @@ DEFAULT_RETRIEVAL_JSON = Path("eval/results/predictions/rag_test_retrieval_evalu
 DEFAULT_LOCAL_JSON = Path("eval/results/predictions/rag_test_evaluation.json")
 DEFAULT_LLM_JSON = Path("eval/results/predictions/rag_test_llm_evaluation.json")
 DEFAULT_OUTPUT_TEX = Path("eval/results/tables/latex_tables.tex")
+DEFAULT_TABLE_ENV = "table"
+VALID_TABLE_ENVS: tuple[str, ...] = ("table", "table*")
 
 # Ordine canonico e nomi compatti publication-ready per i modelli della coorte
 MODEL_DISPLAY_INFO: dict[str, tuple[str, str]] = {
@@ -136,30 +138,47 @@ def _wrap_table(
     body_rows: list[str],
     notes: list[str] | None = None,
     resize: bool = True,
+    table_env: str = DEFAULT_TABLE_ENV,
+    placement: str = "tbp",
 ) -> str:
-    """Costruisce un blocco `table*` LaTeX con `booktabs`, opzionale `\\resizebox` e note."""
+    """Costruisce un blocco tabella LaTeX conforme alle convenzioni CEUR-WS (`ceurart` + `booktabs`)."""
+    if table_env not in VALID_TABLE_ENVS:
+        raise ValueError(
+            f"Ambiente tabella LaTeX non valido: '{table_env}'. Valori ammessi: {VALID_TABLE_ENVS}."
+        )
+
+    # In `ceurart.cls` didascalia e label precedono `\small` e `\begin{tabular}` per
+    # preservare tipografia e spaziatura nativa del template CEUR-WS.
     lines: list[str] = [
-        r"\begin{table*}[t]",
-        r"\centering",
-        r"\small",
+        f"\\begin{{{table_env}}}[{placement}]",
+        r"  \centering",
+        f"  \\caption{{{caption}}}",
+        f"  \\label{{{label}}}",
+        r"  \small",
     ]
     if resize:
-        lines.append(r"\resizebox{\textwidth}{!}{%")
-    lines.append(f"\\begin{{tabular}}{{{col_spec}}}")
-    lines.append(r"\toprule")
-    lines.extend(header_rows)
-    lines.append(r"\midrule")
-    lines.extend(body_rows)
-    lines.append(r"\bottomrule")
-    lines.append(r"\end{tabular}")
+        # `\linewidth` si adatta automaticamente sia al layout a 1 colonna (`table`) sia a `table*`.
+        lines.append(r"  \resizebox{\linewidth}{!}{%")
+    lines.append(f"  \\begin{{tabular}}{{{col_spec}}}")
+    lines.append(r"    \toprule")
+    for row in header_rows:
+        lines.append(f"    {row}")
+    lines.append(r"    \midrule")
+    for row in body_rows:
+        lines.append(f"    {row}")
+    lines.append(r"    \bottomrule")
     if resize:
-        lines.append(r"}")
-    lines.append(f"\\caption{{{caption}}}")
-    lines.append(f"\\label{{{label}}}")
+        # Il `%` finale evita uno spazio orizzontale spurio all'interno del box `\resizebox`.
+        lines.append(r"  \end{tabular}%")
+        lines.append(r"  }")
+    else:
+        lines.append(r"  \end{tabular}")
     if notes:
         joined = " ".join(notes)
-        lines.append(f"\\par\\vspace{{2pt}}\\raggedright\\footnotesize\\textit{{Note:}} {joined}")
-    lines.append(r"\end{table*}")
+        # Gruppo esplicito con `\par` finale per applicare il `\baselineskip` di `\footnotesize` senza leak.
+        lines.append(r"  \par\vspace{4pt}")
+        lines.append(f"  {{\\footnotesize\\raggedright\\textit{{Note:}} {joined}\\par}}")
+    lines.append(f"\\end{{{table_env}}}")
     return "\n".join(lines)
 
 
@@ -196,7 +215,11 @@ def merge_model_reports(report_paths: list[Path]) -> tuple[dict[str, dict[str, A
     return merged_models, joint_holm
 
 
-def build_dataset_split_table(split_data: dict[str, Any]) -> str:
+def build_dataset_split_table(
+    split_data: dict[str, Any],
+    *,
+    table_env: str = DEFAULT_TABLE_ENV,
+) -> str:
     """Tabella 1: Igiene del dataset e partizione group-disjoint Train vs Held-Out Test."""
     ss = split_data.get("split_summary") or {}
     train = ss.get("train") or {}
@@ -262,10 +285,15 @@ def build_dataset_split_table(split_data: dict[str, Any]) -> str:
             r"\textbf{Split} & \textbf{Clusters} & \textbf{Cases} & \textbf{Diff. 1} & \textbf{Diff. 2} & \textbf{Diff. 3} & \textbf{Multi-Word} & \textbf{Shared Cols} & \textbf{$\ge 25$-ch Overlap} \\"
         ],
         body_rows=rows,
+        table_env=table_env,
     )
 
 
-def build_ir_ablation_table(ret_data: dict[str, Any]) -> str:
+def build_ir_ablation_table(
+    ret_data: dict[str, Any],
+    *,
+    table_env: str = DEFAULT_TABLE_ENV,
+) -> str:
     """Tabella 2: Valutazione IR isolata (BM25 vs Dense vs Hybrid RRF) e McNemar Hit@5."""
     configs = ret_data.get("configs") or {}
     cfg_labels = (
@@ -323,10 +351,15 @@ def build_ir_ablation_table(ret_data: dict[str, Any]) -> str:
         ],
         body_rows=rows,
         notes=mc_notes,
+        table_env=table_env,
     )
 
 
-def build_ir_breakdown_table(ret_data: dict[str, Any]) -> str:
+def build_ir_breakdown_table(
+    ret_data: dict[str, Any],
+    *,
+    table_env: str = DEFAULT_TABLE_ENV,
+) -> str:
     """Tabella 3: Breakdown di Hybrid RRF per difficoltà, struttura e papiro."""
     hyb = (ret_data.get("configs") or {}).get("hybrid_rrf") or {}
     rows: list[str] = []
@@ -405,6 +438,7 @@ def build_ir_breakdown_table(ret_data: dict[str, Any]) -> str:
             r"\textbf{Axis} & \textbf{Segment} & \textbf{Cases} & \textbf{Hit@1} & \textbf{Hit@5} & \textbf{Hit@20} & \textbf{MRR@20} & \textbf{nDCG@5} \\"
         ],
         body_rows=rows,
+        table_env=table_env,
     )
 
 
@@ -413,6 +447,7 @@ def build_main_results_table(
     joint_holm: dict[str, dict[str, dict[str, Any]]],
     *,
     include_frontier_placeholders: bool = True,
+    table_env: str = DEFAULT_TABLE_ENV,
 ) -> str:
     """Tabella 4: Impatto comparativo principale No-RAG vs With-RAG con CI 95% e p_Holm congiunto."""
     rows: list[str] = []
@@ -501,10 +536,15 @@ def build_main_results_table(
         ],
         body_rows=rows,
         notes=notes,
+        table_env=table_env,
     )
 
 
-def build_lexicon_decomposition_table(models_map: dict[str, dict[str, Any]]) -> str:
+def build_lexicon_decomposition_table(
+    models_map: dict[str, dict[str, Any]],
+    *,
+    table_env: str = DEFAULT_TABLE_ENV,
+) -> str:
     """Tabella 5: Scomposizione Pure No-RAG -> +TLG Lexicon -> +Full RAG."""
     rows: list[str] = []
     for ckpt in _ordered_model_keys(models_map):
@@ -543,10 +583,15 @@ def build_lexicon_decomposition_table(models_map: dict[str, dict[str, Any]]) -> 
             r"\textbf{Model} & \textbf{Pure No-RAG T1} & \textbf{+TLG Lex. T1} & \textbf{Full RAG T1} & \textbf{$\Delta_{\text{Lex}}$ T1} & \textbf{$\Delta_{\text{Ctx}}$ T1} & \textbf{Pure No-RAG T5} & \textbf{+TLG Lex. T5} & \textbf{Full RAG T5} \\"
         ],
         body_rows=rows,
+        table_env=table_env,
     )
 
 
-def build_three_tier_attribution_table(models_map: dict[str, dict[str, Any]]) -> str:
+def build_three_tier_attribution_table(
+    models_map: dict[str, dict[str, Any]],
+    *,
+    table_env: str = DEFAULT_TABLE_ENV,
+) -> str:
     """Tabella 6: Matrice causale di attribuzione a 3 fasce disgiunte."""
     tiers = (
         ("in_top_k_passages", "Gold in Top-5 Passages"),
@@ -595,10 +640,15 @@ def build_three_tier_attribution_table(models_map: dict[str, dict[str, Any]]) ->
             r"\textbf{Model} & \textbf{Retrieval Tier} & \textbf{Cases (Share)} & \textbf{No-RAG T1} & \textbf{With-RAG T1} & \textbf{$\Delta$ T1} & \textbf{No-RAG T5} & \textbf{With-RAG T5} & \textbf{$\Delta$ T5} \\"
         ],
         body_rows=rows,
+        table_env=table_env,
     )
 
 
-def build_difficulty_structure_table(models_map: dict[str, dict[str, Any]]) -> str:
+def build_difficulty_structure_table(
+    models_map: dict[str, dict[str, Any]],
+    *,
+    table_env: str = DEFAULT_TABLE_ENV,
+) -> str:
     """Tabella 7: Breakdown per difficoltà (1/2/3) e struttura (single_word vs multi_word)."""
     rows: list[str] = []
     ordered_keys = _ordered_model_keys(models_map)
@@ -650,10 +700,15 @@ def build_difficulty_structure_table(models_map: dict[str, dict[str, Any]]) -> s
             r"\textbf{Model} & \textbf{Segment} & \textbf{Cases} & \textbf{No-RAG T1} & \textbf{With-RAG T1} & \textbf{$\Delta$ T1} & \textbf{With-RAG T5} & \textbf{Plaus. T5} & \textbf{Char Acc} \\"
         ],
         body_rows=rows,
+        table_env=table_env,
     )
 
 
-def build_papyrus_breakdown_table(models_map: dict[str, dict[str, Any]]) -> str:
+def build_papyrus_breakdown_table(
+    models_map: dict[str, dict[str, Any]],
+    *,
+    table_env: str = DEFAULT_TABLE_ENV,
+) -> str:
     """Tabella 8: Matrice Top-1 With-RAG (e No-RAG) per ciascuno dei 9 papiri ercolanesi."""
     ordered_keys = _ordered_model_keys(models_map)
     short_headers = [latex_escape(_model_family_and_label(k)[1]) for k in ordered_keys]
@@ -684,10 +739,15 @@ def build_papyrus_breakdown_table(models_map: dict[str, dict[str, Any]]) -> str:
         col_spec=col_spec,
         header_rows=[header],
         body_rows=rows,
+        table_env=table_env,
     )
 
 
-def build_icl_2x2_table(models_map: dict[str, dict[str, Any]]) -> str:
+def build_icl_2x2_table(
+    models_map: dict[str, dict[str, Any]],
+    *,
+    table_env: str = DEFAULT_TABLE_ENV,
+) -> str:
     """Tabella 9: Ablation fattoriale 2x2 ({Zero-Shot, ICL} x {No-RAG, With-RAG}) sugli Open LLM."""
     rows: list[str] = []
     for ckpt in _ordered_model_keys(models_map):
@@ -734,12 +794,15 @@ def build_icl_2x2_table(models_map: dict[str, dict[str, Any]]) -> str:
             r"\textbf{Model} & \textbf{0-shot No-RAG} & \textbf{0-shot With-RAG} & \textbf{$\Delta\text{RAG}_{\text{0-shot}}$} & \textbf{ICL No-RAG} & \textbf{ICL With-RAG} & \textbf{$\Delta\text{RAG}_{\text{ICL}}$} & \textbf{$\Delta\text{ICL}_{\text{No-RAG}}$} & \textbf{$\Delta\text{ICL}_{\text{With-RAG}}$} \\"
         ],
         body_rows=rows,
+        table_env=table_env,
     )
 
 
 def build_paired_stats_table(
     models_map: dict[str, dict[str, Any]],
     joint_holm: dict[str, dict[str, dict[str, Any]]],
+    *,
+    table_env: str = DEFAULT_TABLE_ENV,
 ) -> str:
     """Tabella 10: Dettaglio statistico accoppiato (Helped, Hurt, McNemar esatto, Holm-Bonferroni)."""
     rows: list[str] = []
@@ -797,10 +860,15 @@ def build_paired_stats_table(
             r"\textbf{Model} & \textbf{Metric} & \textbf{$N$} & \textbf{Both Right} & \textbf{Helped ($b$)} & \textbf{Hurt ($c$)} & \textbf{Both Wrong} & \textbf{$\Delta$ [95\% CI]} & \textbf{McNemar $p$} & \textbf{$p_{\text{Holm}}$} \\"
         ],
         body_rows=rows,
+        table_env=table_env,
     )
 
 
-def build_efficiency_table(models_map: dict[str, dict[str, Any]]) -> str:
+def build_efficiency_table(
+    models_map: dict[str, dict[str, Any]],
+    *,
+    table_env: str = DEFAULT_TABLE_ENV,
+) -> str:
     """Tabella 11: Latenza media, consumo token, costi API e compliance di lunghezza."""
     rows: list[str] = []
     mode_labels = (
@@ -859,6 +927,7 @@ def build_efficiency_table(models_map: dict[str, dict[str, Any]]) -> str:
         ],
         body_rows=rows,
         notes=notes,
+        table_env=table_env,
     )
 
 
@@ -870,27 +939,33 @@ def export_all_latex_tables(
     llm_json_path: Path | None = DEFAULT_LLM_JSON,
     frontier_json_paths: list[Path] | None = None,
     include_frontier_placeholders: bool = True,
+    table_env: str = DEFAULT_TABLE_ENV,
 ) -> str:
-    """Genera tutte le tabelle LaTeX `booktabs` disponibili dai report JSON e restituisce il testo `.tex`."""
+    """Genera tutte le tabelle LaTeX CEUR-WS (`ceurart` / `booktabs`) disponibili dai report JSON e restituisce il testo `.tex`."""
+    if table_env not in VALID_TABLE_ENVS:
+        raise ValueError(
+            f"Ambiente tabella LaTeX non valido: '{table_env}'. Valori ammessi: {VALID_TABLE_ENVS}."
+        )
     sections: list[str] = [
         "% Auto-generated by scripts/export_latex_tables.py (`make rag-export-latex`).",
-        r"% Required LaTeX packages: \usepackage{booktabs,graphicx,amsmath}",
+        r"% Formatted for CEUR-WS (`\documentclass{ceurart}`): captions above tables, booktabs rules, no vertical lines.",
+        r"% Note: `ceurart.cls` natively loads `booktabs`, `graphicx`, and `amsmath`; for standalone classes add `\usepackage{booktabs,graphicx,amsmath}`.",
         "",
     ]
 
     split_data = _load_json(split_manifest_path)
     if split_data:
         sections.append("% --- Table 1: Dataset Hygiene & Group-Disjoint Split ---")
-        sections.append(build_dataset_split_table(split_data))
+        sections.append(build_dataset_split_table(split_data, table_env=table_env))
         sections.append("")
 
     ret_data = _load_json(retrieval_json_path)
     if ret_data:
         sections.append("% --- Table 2: Isolated IR Retrieval Ablation ---")
-        sections.append(build_ir_ablation_table(ret_data))
+        sections.append(build_ir_ablation_table(ret_data, table_env=table_env))
         sections.append("")
         sections.append("% --- Table 3: Hybrid RRF Retrieval Breakdown ---")
-        sections.append(build_ir_breakdown_table(ret_data))
+        sections.append(build_ir_breakdown_table(ret_data, table_env=table_env))
         sections.append("")
 
     report_paths = [
@@ -906,47 +981,48 @@ def export_all_latex_tables(
                 models_map,
                 joint_holm,
                 include_frontier_placeholders=include_frontier_placeholders,
+                table_env=table_env,
             )
         )
         sections.append("")
 
-        lex_tex = build_lexicon_decomposition_table(models_map)
+        lex_tex = build_lexicon_decomposition_table(models_map, table_env=table_env)
         if lex_tex:
             sections.append("% --- Table 5: Static Lexicon vs. Contextual RAG Decomposition ---")
             sections.append(lex_tex)
             sections.append("")
 
-        attr_tex = build_three_tier_attribution_table(models_map)
+        attr_tex = build_three_tier_attribution_table(models_map, table_env=table_env)
         if attr_tex:
             sections.append("% --- Table 6: Three-Tier Causal Attribution Matrix ---")
             sections.append(attr_tex)
             sections.append("")
 
-        diff_tex = build_difficulty_structure_table(models_map)
+        diff_tex = build_difficulty_structure_table(models_map, table_env=table_env)
         if diff_tex:
             sections.append("% --- Table 7: Breakdown by Difficulty & Word Structure ---")
             sections.append(diff_tex)
             sections.append("")
 
-        pap_tex = build_papyrus_breakdown_table(models_map)
+        pap_tex = build_papyrus_breakdown_table(models_map, table_env=table_env)
         if pap_tex:
             sections.append("% --- Table 8: Per-Papyrus Progression ---")
             sections.append(pap_tex)
             sections.append("")
 
-        icl_tex = build_icl_2x2_table(models_map)
+        icl_tex = build_icl_2x2_table(models_map, table_env=table_env)
         if icl_tex:
             sections.append("% --- Table 9: 2x2 Factorial ICL x RAG Ablation ---")
             sections.append(icl_tex)
             sections.append("")
 
-        stats_tex = build_paired_stats_table(models_map, joint_holm)
+        stats_tex = build_paired_stats_table(models_map, joint_holm, table_env=table_env)
         if stats_tex:
             sections.append("% --- Table 10: Paired Statistical Summary ---")
             sections.append(stats_tex)
             sections.append("")
 
-        eff_tex = build_efficiency_table(models_map)
+        eff_tex = build_efficiency_table(models_map, table_env=table_env)
         if eff_tex:
             sections.append("% --- Table 11: Efficiency, Token Usage & Cost ---")
             sections.append(eff_tex)
@@ -957,7 +1033,7 @@ def export_all_latex_tables(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Esporta in formato LaTeX booktabs le tabelle dei benchmark RAG N=500."
+        description="Esporta in formato LaTeX CEUR-WS (ceurart/booktabs) le tabelle dei benchmark RAG N=500."
     )
     parser.add_argument(
         "--split-manifest",
@@ -995,6 +1071,12 @@ def main() -> None:
         help="Non inserire le righe segnaposto per i modelli Frontier ancora pending",
     )
     parser.add_argument(
+        "--table-env",
+        choices=VALID_TABLE_ENVS,
+        default=DEFAULT_TABLE_ENV,
+        help=f"Ambiente float LaTeX: 'table' (1 colonna CEUR-WS) o 'table*' (2 colonne) (default: {DEFAULT_TABLE_ENV})",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=DEFAULT_OUTPUT_TEX,
@@ -1014,6 +1096,7 @@ def main() -> None:
         llm_json_path=args.llm_json,
         frontier_json_paths=frontier_paths,
         include_frontier_placeholders=not args.no_frontier_placeholders,
+        table_env=args.table_env,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(tex, encoding="utf-8")

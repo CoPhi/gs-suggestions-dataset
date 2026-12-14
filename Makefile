@@ -851,6 +851,7 @@ RAG_TEST_RETRIEVAL_OUTPUT_JSON ?= eval/results/predictions/rag_test_retrieval_ev
 RAG_PLOT_INPUTS ?= eval/results/predictions/rag_test_evaluation.json,eval/results/predictions/rag_test_llm_evaluation.json,$(RAG_TEST_FRONTIER_ASTRA_OUTPUT_JSON),$(RAG_TEST_FRONTIER_CLAUDE_OUTPUT_JSON)
 RAG_PLOT_DIR ?= eval/results/plots
 RAG_LATEX_OUTPUT ?= eval/results/tables/latex_tables.tex
+RAG_LATEX_TABLE_ENV ?= table
 RAG_LATEX_FRONTIER_JSONS ?= $(RAG_TEST_FRONTIER_ASTRA_OUTPUT_JSON),$(RAG_TEST_FRONTIER_CLAUDE_OUTPUT_JSON)
 RAG_TEXT ?= Ἆρες Ἆρες βροτολοιγὲ μιαιφόνε τειχεσιβ[....]
 RAG_LOG_FILE ?= logs/dspy_conversations.jsonl
@@ -1295,6 +1296,7 @@ rag-export-latex:
 		--local-json "$(RAG_TEST_OUTPUT_JSON)" \
 		--llm-json "$(RAG_TEST_LLM_OUTPUT_JSON)" \
 		$(if $(strip $(RAG_LATEX_FRONTIER_JSONS)),--frontier-jsons "$(RAG_LATEX_FRONTIER_JSONS)",) \
+		--table-env "$(RAG_LATEX_TABLE_ENV)" \
 		--output "$(RAG_LATEX_OUTPUT)"
 
 rag-predict:

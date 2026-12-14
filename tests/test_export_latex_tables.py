@@ -5,7 +5,10 @@ Test unitari per l'esportatore LaTeX `scripts/export_latex_tables.py`.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
+
+import pytest
 
 from scripts.export_latex_tables import (
     export_all_latex_tables,
@@ -13,11 +16,30 @@ from scripts.export_latex_tables import (
 )
 
 
-def _assert_balanced_latex(tex: str) -> None:
-    assert tex.count(r"\begin{table*}") == tex.count(r"\end{table*}")
+def _assert_balanced_latex(tex: str, table_env: str = "table") -> None:
+    begin_tok = f"\\begin{{{table_env}}}"
+    end_tok = f"\\end{{{table_env}}}"
+    assert tex.count(begin_tok) == tex.count(end_tok)
     assert tex.count(r"\begin{tabular}") == tex.count(r"\end{tabular}")
     assert tex.count(r"\toprule") == tex.count(r"\bottomrule")
-    assert tex.count(r"\begin{table*}") > 0
+    assert tex.count(begin_tok) > 0
+
+    # Verifica convenzione CEUR-WS (ceurart): \caption e \label sopra \begin{tabular}, note sotto
+    blocks = re.findall(
+        re.escape(begin_tok) + r"(.*?)" + re.escape(end_tok),
+        tex,
+        flags=re.DOTALL,
+    )
+    assert len(blocks) == tex.count(begin_tok)
+    for blk in blocks:
+        cap_idx = blk.find(r"\caption{")
+        lbl_idx = blk.find(r"\label{")
+        tab_idx = blk.find(r"\begin{tabular}")
+        end_tab_idx = blk.find(r"\end{tabular}")
+        assert 0 <= cap_idx < lbl_idx < tab_idx < end_tab_idx
+        note_idx = blk.find(r"\textit{Note:}")
+        if note_idx != -1:
+            assert note_idx > end_tab_idx
 
 
 def test_latex_escape_and_synthetic_export(tmp_path: Path):
@@ -182,3 +204,44 @@ def test_export_real_n500_reports_if_present():
     # Verifica numeri reali chiave dei modelli N=500, Hit@15, Top-15 e costi Qwen/Llama
     for snippet in (r"46.00\%", r"55.80\%", r"56.60\%", r"44.40\%", r"39.20\%", r"38.00\%", r"\$0.6546", r"\$0.8669"):
         assert snippet in tex
+
+
+def test_table_env_two_col_and_validation(tmp_path: Path):
+    split_path = tmp_path / "split.json"
+    split_path.write_text(
+        json.dumps(
+            {
+                "split_summary": {
+                    "total_valid_cases": 10,
+                    "num_clusters": 2,
+                    "train_clusters": 1,
+                    "test_clusters": 1,
+                    "shared_locations_count": 0,
+                    "context_substring_leak_count": 0,
+                    "train_ratio": 0.2,
+                    "train": {"size": 2, "counts_by_difficulty": {"1": 2}, "multi_word_count": 0},
+                    "test": {"size": 8, "counts_by_difficulty": {"1": 8}, "multi_word_count": 1},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tex_2col = export_all_latex_tables(
+        split_manifest_path=split_path,
+        retrieval_json_path=None,
+        local_json_path=None,
+        llm_json_path=None,
+        include_frontier_placeholders=False,
+        table_env="table*",
+    )
+    _assert_balanced_latex(tex_2col, table_env="table*")
+
+    with pytest.raises(ValueError, match="Ambiente tabella LaTeX non valido"):
+        export_all_latex_tables(
+            split_manifest_path=split_path,
+            retrieval_json_path=None,
+            local_json_path=None,
+            llm_json_path=None,
+            table_env="sidewaystable",
+        )
