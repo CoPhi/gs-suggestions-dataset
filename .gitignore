@@ -40,8 +40,9 @@ requirements.txt
 packages/ithaca_engine/
 checkpoints/
 models/rag/index/
-models/rag/checkpoints/
+models/rag/checkpoints/*
+!models/rag/checkpoints/compiled_steering_*.json
 models/ngrams/checkpoints/*.sqlite
-eval/results/rag_test_checkpoints/
-eval/results/rag_test_checkpoints_500/
-eval/results/plots/
+eval/results/checkpoints/
+eval/results/steering_study_checkpoints/
+eval/results/logs/

@@ -6,7 +6,7 @@ set -euo pipefail
 ACTION=""
 REMOTE_HOST="giannessi@ampere-1.unipi.it"
 REMOTE_DIR="~/gs-suggestions-dataset"
-CHECKPOINT_DIR="eval/results/rag_test_checkpoints_500"
+CHECKPOINT_DIR="eval/results/checkpoints/rag_test_500"
 TMUX_SESSION="gs_frontier_eval"
 TARGET="all"
 WAIT_FOR_COMPLETION="true"
@@ -31,7 +31,7 @@ Opzioni principali:
   --action <val>              Azione richiesta: pull | status | run | wait | update-remote
   --host <user@host>          Host SSH remoto (default: giannessi@ampere-1.unipi.it)
   --remote-dir <path>         Directory repository remota (default: ~/gs-suggestions-dataset)
-  --checkpoint-dir <path>     Directory relativa checkpoint (default: eval/results/rag_test_checkpoints_500)
+  --checkpoint-dir <path>     Directory relativa checkpoint (default: eval/results/checkpoints/rag_test_500)
   --tmux-session <name>       Nome sessione tmux remota (default: gs_frontier_eval)
   --target <all|astra|claude> Modello/target remoto (default: all)
   --wait <true|false>         Attende il completamento dopo --action run (default: true)
@@ -182,13 +182,13 @@ do_pull() {
   # Sync rigorosamente additivo (senza --delete) per non toccare i checkpoint locali BERT/Ithaca/Qwen/Llama.
   local ckpt_src="${REMOTE_HOST}:${REMOTE_DIR}/${CHECKPOINT_DIR}/"
   local ckpt_dst="${CHECKPOINT_DIR}/"
-  local res_src="${REMOTE_HOST}:${REMOTE_DIR}/eval/results/"
-  local res_dst="eval/results/"
+  local res_src="${REMOTE_HOST}:${REMOTE_DIR}/eval/results/predictions/"
+  local res_dst="eval/results/predictions/"
   local log_src="${REMOTE_HOST}:${REMOTE_DIR}/logs/"
   local log_dst="logs/"
 
   if [[ "${DRY_RUN}" == "true" ]]; then
-    echo "[DRY-RUN] mkdir -p eval/results \"${CHECKPOINT_DIR}\""
+    echo "[DRY-RUN] mkdir -p eval/results/predictions \"${CHECKPOINT_DIR}\""
     echo "[DRY-RUN] rsync -avz --partial --progress -e \"${RSYNC_SSH}\" --include='openai_*.jsonl' --include='anthropic_*.jsonl' --include='gemini_*.jsonl' --exclude='*' \"${ckpt_src}\" \"${ckpt_dst}\""
     echo "[DRY-RUN] rsync -avz --partial --progress -e \"${RSYNC_SSH}\" --include='rag_test_frontier_*.json' --include='rag_test_frontier_*.md' --include='rag_test_frontier_*.csv' --exclude='*' \"${res_src}\" \"${res_dst}\""
     if [[ "${SYNC_LOGS}" == "true" ]]; then
@@ -198,7 +198,7 @@ do_pull() {
     return 0
   fi
 
-  mkdir -p eval/results "${CHECKPOINT_DIR}"
+  mkdir -p eval/results/predictions "${CHECKPOINT_DIR}"
 
   rsync -avz --partial --progress -e "${RSYNC_SSH}" \
     --include='openai_*.jsonl' \
@@ -232,7 +232,7 @@ if tmux has-session -t '${TMUX_SESSION}' 2>/dev/null; then echo \"TMUX=${TMUX_SE
 echo '--- Checkpoint Frontier su remoto ---' && \
 (wc -l \"${CHECKPOINT_DIR}\"/openai_*.jsonl \"${CHECKPOINT_DIR}\"/anthropic_*.jsonl \"${CHECKPOINT_DIR}\"/gemini_*.jsonl 2>/dev/null || echo '(nessun checkpoint frontier attivo)') && \
 echo '--- Report Frontier su remoto ---' && \
-(ls -lh eval/results/rag_test_frontier_*.json 2>/dev/null || echo '(nessun report frontier JSON)') && \
+(ls -lh eval/results/predictions/rag_test_frontier_*.json 2>/dev/null || echo '(nessun report frontier JSON)') && \
 if [ -f logs/.frontier_remote.exit ]; then echo \"LAST_EXIT=\$(cat logs/.frontier_remote.exit)\"; fi"
 
   if [[ "${DRY_RUN}" == "true" ]]; then

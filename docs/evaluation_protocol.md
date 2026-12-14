@@ -37,7 +37,7 @@ Deterministic ingestion in [`models/rag/rag_test_dataset.py`](../models/rag/rag_
    - Removal of stray editorial brackets (`[`, `]`) outside the target gap and disambiguation of slash-separated multi-gold annotations (`/`).
    - **Intra-token Latin Homoglyph Sanitization** (`_fix_latin_homoglyphs_in_greek_text`): repairs keyboard homoglyphs (e.g., ASCII `c, o, M, i` inside Greek tokens such as `Mέντωρ` $\rightarrow$ `Μέντωρ`, `λέγουcιν` $\rightarrow$ `λέγουσιν`, `*.......*oδε` $\rightarrow$ `*.......*οδε`) across `Frammento Testuale`, `Supplemento Caretteri`, and `Supplemento Parole` while strictly preserving control tokens (`<UNK>`, `UNK`). This eliminates tokenization corruption in BERT/Ithaca/BM25 and recovers false-positive quarantines (e.g., `gs-0398`).
 3. **Consistency Quarantine (`74` records excluded)**:
-   - Missing canonical gold / open alternatives / missing difficulty (`6` cases) and genuine editorial inconsistencies between `Supplemento Caretteri`, `Supplemento Parole`, and flanking word affixes (`68` cases, e.g., prefix/suffix boundary duplications or character-count mismatches such as `gs-0391`). Quarantined items are logged in [`eval/results/rag_test_dataset_audit.md`](../eval/results/rag_test_dataset_audit.md) for human philological review rather than patched programmatically.
+   - Missing canonical gold / open alternatives / missing difficulty (`6` cases) and genuine editorial inconsistencies between `Supplemento Caretteri`, `Supplemento Parole`, and flanking word affixes (`68` cases, e.g., prefix/suffix boundary duplications or character-count mismatches such as `gs-0391`). Quarantined items are logged in [`eval/results/manifests/rag_test_dataset_audit.md`](../eval/results/manifests/rag_test_dataset_audit.md) for human philological review rather than patched programmatically.
 4. **Final Valid Pool**: **`846` valid cases** (`Diff. 1: 287`, `Diff. 2: 309`, `Diff. 3: 250`; `247` multi-word lacunae; `118` with annotated plausible alternatives; `304` with `Fenomeni Paleografici` notes).
 
 ### 2.3 Cross-Papyrus Union-Find Group-Disjoint Split (`20%` ICL/Dev vs. `N=500` Stratified Held-Out Test)
@@ -55,7 +55,7 @@ To guarantee zero leakage, `build_case_context_clusters` and `split_rag_test_dat
 | **Stratified Held-Out Test (`test`, `N=500`)** | 79 (pool) | **500** (from 670 pool) | 173 | 186 | 141 | 139 | **0** | **0** |
 | **Total Valid Pool** | **102** | **846** (100.0%) | **287** | **309** | **250** | **247** | **0** | **0** |
 
-*Test distribution by papyrus (`N=500`)*: `PHerc. 1032` (`116`), `PHerc. 1021` (`115`), `PHerc. 1004` (`105`), `PHerc. 1020` (`59`), `PHerc. 1506` (`43`), `PHerc. 1390` (`23`), `PHerc. 1014` (`21`), `PHerc. 1018` (`14`), `PHerc. 164` (`4`, unseen-scroll OOD). The deterministic manifest with source CSV SHA-256 checksum is locked at [`eval/results/rag_test_split_500.json`](../eval/results/rag_test_split_500.json).
+*Test distribution by papyrus (`N=500`)*: `PHerc. 1032` (`116`), `PHerc. 1021` (`115`), `PHerc. 1004` (`105`), `PHerc. 1020` (`59`), `PHerc. 1506` (`43`), `PHerc. 1390` (`23`), `PHerc. 1014` (`21`), `PHerc. 1018` (`14`), `PHerc. 164` (`4`, unseen-scroll OOD). The deterministic manifest with source CSV SHA-256 checksum is locked at [`eval/results/manifests/rag_test_split_500.json`](../eval/results/manifests/rag_test_split_500.json).
 
 ---
 
@@ -70,7 +70,7 @@ The retrieval index ([`models/rag/index/hybrid_meta.json`](../models/rag/index/h
 
 ### 3.2 Isolated IR Ablation Results ($N=500$ Stratified Test Split; Zero LLM Calls)
 
-Executed via `make rag-eval-retrieval` ([`eval/results/rag_test_retrieval_evaluation.md`](../eval/results/rag_test_retrieval_evaluation.md)) on the locked `500`-case group-disjoint test split (`rag_test_split_500.json`):
+Executed via `make rag-eval-retrieval` ([`eval/results/predictions/rag_test_retrieval_evaluation.md`](../eval/results/predictions/rag_test_retrieval_evaluation.md)) on the locked `500`-case group-disjoint test split (`rag_test_split_500.json`):
 - **Corpus Ceiling** (gold attested anywhere in the `20,000`-passage index): **`351 / 500` (`70.20%`)**.
 - **Cases with evaluable `gold_parallels`**: **`340`**.
 
@@ -208,14 +208,14 @@ Frontier UB & Gemini 4 Neon (ICL)$^{\S}$ & excluded & excluded & excluded & excl
 *Notes on Table 1 & Publication Cohort ($N=500$, `eval/results/plots/fig1`–`fig8`)*:
 - **Joint Holm-Bonferroni ($M=6$)**: Applying `compute_holm_bonferroni` across all 6 completed `N=500` models yields $p_{\text{Holm}} \le 5.0 \times 10^{-6}$ (`***`) on `Top-1 Strict`, `Top-5 Strict` ($p_{\text{Holm}} < 10^{-6}$ across all 6), `Plausible Top-1` ($p_{\text{Holm}} \le 1.0 \times 10^{-6}$), and `Plausible Top-5`.
 - $^{\dagger}$ **Open-LLM 2×2 Completion (`3,993 / 4,000`, `99.83%`)**: `Qwen/Qwen2.5-72B-Instruct` completed `500/500` in both ICL `No-RAG` and `With-RAG` (`497/500` in `No-RAG 0-shot`); `meta-llama/Llama-3.3-70B-Instruct` completed `499/500` in ICL `No-RAG` (`n_paired = 499`, paired $\Delta = +15.63$ pp `[+11.42, +20.04]`) and `500/500` in ICL `With-RAG`, with `7` persistent `AdapterParseError` repetition-loop JSON truncations at `max_tokens=1536` across the 2×2 matrix (`+1` in `no_rag_lexicon` for Llama).
-- $^{\ddagger}$ **Frontier Pause (External Billing & Policy Limits)**: `openai/gpt-6.2-astra` reached `299/500` `No-RAG` (`87.63%` Top-1, `94.98%` Top-5) and `10/500` `With-RAG` (`90.00%` Top-1, `100.00%` Top-5) before triggering OpenAI billing quota exhaustion (`LMBillingError`); `anthropic/claude-opus-5-5` reached `15/500` `No-RAG` and `15/500` `With-RAG` (after a `16`-case post-suspension probe) in checkpoint before/during Anthropic `stop_reason="refusal"` (`category="reasoning_extraction"`, `48` cached refusals whose burst also caused a temporary `LMAuthError` org suspension under `reasoning_effort="medium"` + CoT ICL prompts). Partial outputs were archived in [`eval/results/rag_test_frontier_partial_evaluation.md`](../eval/results/rag_test_frontier_partial_evaluation.md) with all checkpoints preserved in `eval/results/rag_test_checkpoints_500/` for lock-exact `--resume`, so publication plots (`fig1`–`fig8`) reflect exclusively the 6 complete `N=500` models.
+- $^{\ddagger}$ **Frontier Pause (External Billing & Policy Limits)**: `openai/gpt-6.2-astra` reached `299/500` `No-RAG` (`87.63%` Top-1, `94.98%` Top-5) and `10/500` `With-RAG` (`90.00%` Top-1, `100.00%` Top-5) before triggering OpenAI billing quota exhaustion (`LMBillingError`); `anthropic/claude-opus-5-5` reached `15/500` `No-RAG` and `15/500` `With-RAG` (after a `16`-case post-suspension probe) in checkpoint before/during Anthropic `stop_reason="refusal"` (`category="reasoning_extraction"`, `48` cached refusals whose burst also caused a temporary `LMAuthError` org suspension under `reasoning_effort="medium"` + CoT ICL prompts). Partial outputs were archived in [`eval/results/archive/rag_test_frontier_partial_evaluation.md`](../eval/results/archive/rag_test_frontier_partial_evaluation.md) with all checkpoints preserved in `eval/results/checkpoints/rag_test_500/` for lock-exact `--resume`, so publication plots (`fig1`–`fig8`) reflect exclusively the 6 complete `N=500` models.
 - $^{\S}$ **Model Exclusion**: `gemini/gemini-4-neon` was excluded from the Frontier evaluation cohort per user directive.
 
 ### 6.5 Reproducible Execution Runbook (`Makefile`)
 
 1. **Zero-Cost Preparation & Retrieval Ablation**:
    ```bash
-   make rag-split-dataset      # Generates eval/results/rag_test_split_500.json + audit report
+   make rag-split-dataset      # Generates eval/results/manifests/rag_test_split_500.json + audit report
    make rag-eval-retrieval     # Evaluates BM25 vs Dense vs Hybrid RRF on N=500 test split
    ```
 2. **Local Models Evaluation (Zero API Cost, Local GPU)**:

@@ -109,7 +109,7 @@ endif
         sweep sweep-agent sweep-best \
         dataset-herc dataset-eval dataset-train dataset-tlg dataset-all dataset-dry-run \
         ithaca ithaca-setup ithaca-data ithaca-train ithaca-hpo-nsga2 ithaca-pareto ithaca-pareto-train ithaca-compare ithaca-publish \
-        rag rag-import-selection rag-index rag-compile rag-compile-dataset rag-eval rag-eval-abs rag-audit-dataset rag-eval-retrieval rag-eval-dataset rag-recompute-dataset rag-eval-dataset-llm rag-eval-dataset-frontier rag-recompute-dataset-frontier rag-eval-dataset-frontier-astra rag-eval-dataset-frontier-claude rag-eval-dataset-frontier-all rag-remote-update rag-frontier-pull rag-frontier-expose rag-frontier-remote-run rag-frontier-remote-wait rag-frontier-remote-status rag-eval-split rag-plot-dataset rag-export-latex rag-predict rag-logs \
+        rag rag-import-selection rag-index rag-compile rag-compile-dataset rag-eval rag-eval-abs rag-audit-dataset rag-eval-retrieval rag-eval-dataset rag-recompute-dataset rag-eval-dataset-llm rag-eval-dataset-frontier rag-recompute-dataset-frontier rag-eval-dataset-frontier-astra rag-eval-dataset-frontier-claude rag-eval-dataset-frontier-all rag-remote-update rag-frontier-pull rag-frontier-expose rag-frontier-remote-run rag-frontier-remote-wait rag-frontier-remote-status rag-eval-split rag-plot-dataset rag-export-latex rag-steering-subset rag-steering-smoke rag-steering-compile rag-steering-eval rag-steering-recompute rag-predict rag-logs \
         export-ngrams tlg-wordlist
 
 # ---------------------------------------------------------
@@ -761,14 +761,14 @@ RAG_CATEGORIES ?=
 RAG_COMPILED_PATH ?=
 RAG_COMPARE_COMPILED ?= false
 RAG_CSV_PATH ?= test_abs.csv
-RAG_OUTPUT_MD ?= eval/results/rag_test_abs_evaluation.md
-RAG_OUTPUT_CSV ?= eval/results/rag_test_abs_predictions.csv
-RAG_OUTPUT_JSON ?= eval/results/rag_test_abs_evaluation.json
+RAG_OUTPUT_MD ?= eval/results/predictions/rag_test_abs_evaluation.md
+RAG_OUTPUT_CSV ?= eval/results/predictions/rag_test_abs_predictions.csv
+RAG_OUTPUT_JSON ?= eval/results/predictions/rag_test_abs_evaluation.json
 RAG_TEST_CSV ?= rag-test-dataset.csv
 RAG_TEST_SUBSET_SIZE ?= 500
 RAG_TEST_SEED ?= 42
-RAG_TEST_SUBSET_MANIFEST ?= eval/results/rag_test_subset_500.json
-RAG_SPLIT_MANIFEST ?= eval/results/rag_test_split_500.json
+RAG_TEST_SUBSET_MANIFEST ?= eval/results/manifests/rag_test_subset_500.json
+RAG_SPLIT_MANIFEST ?= eval/results/manifests/rag_test_split_500.json
 RAG_TRAIN_RATIO ?= 0.20
 RAG_TEST_SIZE ?= 500
 RAG_TEST_STRATIFICATION ?= proportional
@@ -781,10 +781,10 @@ RAG_ICL_LABELED_DEMOS ?= 2
 RAG_COMPILED_ICL_PATH ?= models/rag/checkpoints/compiled_rag_icl_qwen2_5_72b_instruct.json
 RAG_EVAL_SPLIT ?= test
 RAG_SKIP_NO_RAG ?= true
-RAG_SPLIT_OUTPUT_MD ?= eval/results/rag_test_split_evaluation.md
-RAG_SPLIT_OUTPUT_JSON ?= eval/results/rag_test_split_evaluation.json
-RAG_SPLIT_OUTPUT_CSV ?= eval/results/rag_test_split_predictions.csv
-RAG_TEST_AUDIT_MD ?= eval/results/rag_test_dataset_audit.md
+RAG_SPLIT_OUTPUT_MD ?= eval/results/predictions/rag_test_split_evaluation.md
+RAG_SPLIT_OUTPUT_JSON ?= eval/results/predictions/rag_test_split_evaluation.json
+RAG_SPLIT_OUTPUT_CSV ?= eval/results/predictions/rag_test_split_predictions.csv
+RAG_TEST_AUDIT_MD ?= eval/results/manifests/rag_test_dataset_audit.md
 RAG_TEST_GAP_LEN_MODE ?= dots_adaptive
 RAG_TEST_MODELS ?= CNR-ILC/gs-GreBerta,CNR-ILC/gs-aristoBERTo,CNR-ILC/gs-Logion,CNR-ILC/gs-ithaca-tlg
 RAG_TEST_LLM_MODELS ?= Qwen/Qwen2.5-72B-Instruct,meta-llama/Llama-3.3-70B-Instruct
@@ -793,15 +793,15 @@ RAG_TEST_COMPILED_MAP ?=
 RAG_DEMOS_JSON ?=
 RAG_TEST_LLM_WORKERS ?= 4
 RAG_TEST_SKIP_COMPILED ?= true
-RAG_TEST_OUTPUT_MD ?= eval/results/rag_test_evaluation.md
-RAG_TEST_OUTPUT_JSON ?= eval/results/rag_test_evaluation.json
-RAG_TEST_OUTPUT_CSV ?= eval/results/rag_test_predictions.csv
-RAG_TEST_ORACLE_OUTPUT_MD ?= eval/results/rag_test_oracle_evaluation.md
-RAG_TEST_ORACLE_OUTPUT_JSON ?= eval/results/rag_test_oracle_evaluation.json
-RAG_TEST_ORACLE_OUTPUT_CSV ?= eval/results/rag_test_oracle_predictions.csv
-RAG_TEST_LLM_OUTPUT_MD ?= eval/results/rag_test_llm_evaluation.md
-RAG_TEST_LLM_OUTPUT_JSON ?= eval/results/rag_test_llm_evaluation.json
-RAG_TEST_LLM_OUTPUT_CSV ?= eval/results/rag_test_llm_predictions.csv
+RAG_TEST_OUTPUT_MD ?= eval/results/predictions/rag_test_evaluation.md
+RAG_TEST_OUTPUT_JSON ?= eval/results/predictions/rag_test_evaluation.json
+RAG_TEST_OUTPUT_CSV ?= eval/results/predictions/rag_test_predictions.csv
+RAG_TEST_ORACLE_OUTPUT_MD ?= eval/results/predictions/rag_test_oracle_evaluation.md
+RAG_TEST_ORACLE_OUTPUT_JSON ?= eval/results/predictions/rag_test_oracle_evaluation.json
+RAG_TEST_ORACLE_OUTPUT_CSV ?= eval/results/predictions/rag_test_oracle_predictions.csv
+RAG_TEST_LLM_OUTPUT_MD ?= eval/results/predictions/rag_test_llm_evaluation.md
+RAG_TEST_LLM_OUTPUT_JSON ?= eval/results/predictions/rag_test_llm_evaluation.json
+RAG_TEST_LLM_OUTPUT_CSV ?= eval/results/predictions/rag_test_llm_predictions.csv
 RAG_TEST_FRONTIER_MODELS ?= anthropic/claude-opus-5-5,openai/gpt-6.2-astra
 RAG_TEST_FRONTIER_WORKERS ?= 3
 RAG_TEST_FRONTIER_REASONING_EFFORT ?= medium
@@ -819,16 +819,16 @@ RAG_TEST_FRONTIER_MAX_REFUSALS ?= 2
 RAG_TEST_FRONTIER_MAX_TOTAL_REFUSALS ?= 3
 RAG_TEST_FRONTIER_MAX_COST_USD ?=
 RAG_TEST_FRONTIER_LIMIT ?=
-RAG_TEST_FRONTIER_OUTPUT_MD ?= eval/results/rag_test_frontier_evaluation.md
-RAG_TEST_FRONTIER_OUTPUT_JSON ?= eval/results/rag_test_frontier_evaluation.json
-RAG_TEST_FRONTIER_OUTPUT_CSV ?= eval/results/rag_test_frontier_evaluation.csv
+RAG_TEST_FRONTIER_OUTPUT_MD ?= eval/results/predictions/rag_test_frontier_evaluation.md
+RAG_TEST_FRONTIER_OUTPUT_JSON ?= eval/results/predictions/rag_test_frontier_evaluation.json
+RAG_TEST_FRONTIER_OUTPUT_CSV ?= eval/results/predictions/rag_test_frontier_evaluation.csv
 # Output dedicati per singolo modello Frontier (evitano conflitti di prompt_profile in checkpoint/report)
-RAG_TEST_FRONTIER_ASTRA_OUTPUT_MD ?= eval/results/rag_test_frontier_astra.md
-RAG_TEST_FRONTIER_ASTRA_OUTPUT_JSON ?= eval/results/rag_test_frontier_astra.json
-RAG_TEST_FRONTIER_ASTRA_OUTPUT_CSV ?= eval/results/rag_test_frontier_astra.csv
-RAG_TEST_FRONTIER_CLAUDE_OUTPUT_MD ?= eval/results/rag_test_frontier_claude.md
-RAG_TEST_FRONTIER_CLAUDE_OUTPUT_JSON ?= eval/results/rag_test_frontier_claude.json
-RAG_TEST_FRONTIER_CLAUDE_OUTPUT_CSV ?= eval/results/rag_test_frontier_claude.csv
+RAG_TEST_FRONTIER_ASTRA_OUTPUT_MD ?= eval/results/predictions/rag_test_frontier_astra.md
+RAG_TEST_FRONTIER_ASTRA_OUTPUT_JSON ?= eval/results/predictions/rag_test_frontier_astra.json
+RAG_TEST_FRONTIER_ASTRA_OUTPUT_CSV ?= eval/results/predictions/rag_test_frontier_astra.csv
+RAG_TEST_FRONTIER_CLAUDE_OUTPUT_MD ?= eval/results/predictions/rag_test_frontier_claude.md
+RAG_TEST_FRONTIER_CLAUDE_OUTPUT_JSON ?= eval/results/predictions/rag_test_frontier_claude.json
+RAG_TEST_FRONTIER_CLAUDE_OUTPUT_CSV ?= eval/results/predictions/rag_test_frontier_claude.csv
 RAG_TEST_FRONTIER_SAFE_WORKERS ?= 1
 RAG_TEST_FRONTIER_SAFE_DELAY ?= 1.0
 FRONTIER_CONTINUE_ON_ERROR ?= true
@@ -843,20 +843,40 @@ REMOTE_SYNC_ON_POLL ?= true
 REMOTE_SYNC_LOGS ?= false
 REMOTE_EXPOSE_ON_DONE ?= true
 REMOTE_DRY_RUN ?= false
-RAG_TEST_CHECKPOINT_DIR ?= eval/results/rag_test_checkpoints_500
+RAG_TEST_CHECKPOINT_DIR ?= eval/results/checkpoints/rag_test_500
 # 2 slot nella shared_bert_cache per tenere in memoria sia l'embedder denso (gs-GreBerta) sia il modello MLM valutato
 RAG_EVAL_MAX_BERT_MODELS ?= 2
-RAG_TEST_RETRIEVAL_OUTPUT_MD ?= eval/results/rag_test_retrieval_evaluation.md
-RAG_TEST_RETRIEVAL_OUTPUT_JSON ?= eval/results/rag_test_retrieval_evaluation.json
-RAG_PLOT_INPUTS ?= eval/results/rag_test_evaluation.json,eval/results/rag_test_llm_evaluation.json,$(RAG_TEST_FRONTIER_ASTRA_OUTPUT_JSON),$(RAG_TEST_FRONTIER_CLAUDE_OUTPUT_JSON)
+RAG_TEST_RETRIEVAL_OUTPUT_MD ?= eval/results/predictions/rag_test_retrieval_evaluation.md
+RAG_TEST_RETRIEVAL_OUTPUT_JSON ?= eval/results/predictions/rag_test_retrieval_evaluation.json
+RAG_PLOT_INPUTS ?= eval/results/predictions/rag_test_evaluation.json,eval/results/predictions/rag_test_llm_evaluation.json,$(RAG_TEST_FRONTIER_ASTRA_OUTPUT_JSON),$(RAG_TEST_FRONTIER_CLAUDE_OUTPUT_JSON)
 RAG_PLOT_DIR ?= eval/results/plots
-RAG_LATEX_OUTPUT ?= eval/results/latex_tables.tex
+RAG_LATEX_OUTPUT ?= eval/results/tables/latex_tables.tex
 RAG_LATEX_FRONTIER_JSONS ?= $(RAG_TEST_FRONTIER_ASTRA_OUTPUT_JSON),$(RAG_TEST_FRONTIER_CLAUDE_OUTPUT_JSON)
 RAG_TEXT ?= Ἆρες Ἆρες βροτολοιγὲ μιαιφόνε τειχεσιβ[....]
 RAG_LOG_FILE ?= logs/dspy_conversations.jsonl
 RAG_LOG_LAST ?= 5
 RAG_LOG_SESSION ?=
 RAG_LOG_MODEL ?=
+
+# Parametri studio controllato Claude-5.5-Opus (ICL CoT + DSPy GEPA + Dynamic k-NN)
+RAG_STEERING_MODEL ?= anthropic/claude-opus-5-5
+RAG_STEERING_SUBSET_MANIFEST ?= eval/results/manifests/claude_steering_subset_150.json
+RAG_STEERING_SUBSET_SIZE ?= 150
+RAG_STEERING_ARMS ?= unsteered_zeroshot,knn_icl_cot,dspy_opt_knn_icl
+RAG_STEERING_OPTIMIZER ?= gepa
+RAG_STEERING_GEPA_CALLS ?= 100
+RAG_STEERING_VAL_CASES ?= 24
+RAG_STEERING_COMPILED_PATH ?= models/rag/checkpoints/compiled_steering_claude_opus_5_5.json
+RAG_STEERING_CHECKPOINT_DIR ?= eval/results/checkpoints/steering_study
+RAG_STEERING_REASONING_EFFORT ?= none
+RAG_STEERING_MAX_CONSECUTIVE_REFUSALS ?= 5
+RAG_STEERING_MAX_TOTAL_REFUSALS ?= 15
+RAG_STEERING_MAX_REFUSAL_RETRIES ?= 1
+RAG_STEERING_MAX_COST_USD ?= 65.0
+RAG_STEERING_SMOKE_COST_USD ?= 2.0
+RAG_STEERING_OUTPUT_MD ?= eval/results/predictions/steering_study/claude_steering_study.md
+RAG_STEERING_OUTPUT_JSON ?= eval/results/predictions/steering_study/claude_steering_study.json
+RAG_STEERING_OUTPUT_CSV ?= eval/results/predictions/steering_study/claude_steering_study_cases.csv
 
 rag:
 	@echo "=========================================================================="
@@ -891,6 +911,7 @@ rag:
 	@echo "   make rag-eval-split [RAG_LM=$(RAG_LM) RAG_SPLIT_MANIFEST=$(RAG_SPLIT_MANIFEST) RAG_COMPILED_ICL_PATH=$(RAG_COMPILED_ICL_PATH)]"
 	@echo "   make rag-plot-dataset [RAG_PLOT_DIR=$(RAG_PLOT_DIR)]"
 	@echo "   make rag-export-latex [RAG_LATEX_OUTPUT=$(RAG_LATEX_OUTPUT)]"
+	@echo "   make rag-steering-subset | rag-steering-smoke | rag-steering-compile | rag-steering-eval | rag-steering-recompute"
 	@echo ""
 	@echo "4. Test di inferenza interattiva da terminale:"
 	@echo "   make rag-predict RAG_TEXT=\"$(RAG_TEXT)\" [RAG_LM=$(RAG_LM)]"
@@ -1298,3 +1319,94 @@ rag-logs:
 		--last $(RAG_LOG_LAST) \
 		$(if $(strip $(RAG_LOG_SESSION)),--session-id "$(RAG_LOG_SESSION)",) \
 		$(if $(strip $(RAG_LOG_MODEL)),--model "$(RAG_LOG_MODEL)",)
+
+rag-steering-subset:
+	@echo "=== Generazione Manifest Subset Stratificato (N=$(RAG_STEERING_SUBSET_SIZE)) ==="
+	uv run --no-sync python -m models.rag.steering_study \
+		--mode subset \
+		--csv-path "$(RAG_TEST_CSV)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--subset-manifest "$(RAG_STEERING_SUBSET_MANIFEST)" \
+		--subset-size $(RAG_STEERING_SUBSET_SIZE) \
+		--seed $(RAG_TEST_SEED)
+
+rag-steering-smoke:
+	@echo "=== Smoke-Test Pre-Flight Anti-Refusal (N=5) su [$(RAG_STEERING_MODEL)] ==="
+	uv run --no-sync python -m models.rag.steering_study \
+		--mode eval \
+		--csv-path "$(RAG_TEST_CSV)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--subset-manifest "$(RAG_STEERING_SUBSET_MANIFEST)" \
+		--subset-size $(RAG_STEERING_SUBSET_SIZE) \
+		--model "$(RAG_STEERING_MODEL)" \
+		--arms unsteered_zeroshot,knn_icl_cot \
+		--icl-demos $(RAG_ICL_DEMOS) \
+		--reasoning-effort "$(RAG_STEERING_REASONING_EFFORT)" \
+		--request-delay $(RAG_TEST_FRONTIER_SAFE_DELAY) \
+		--max-consecutive-refusals $(RAG_STEERING_MAX_CONSECUTIVE_REFUSALS) \
+		--max-total-refusals $(RAG_STEERING_MAX_TOTAL_REFUSALS) \
+		--max-refusal-retries $(RAG_STEERING_MAX_REFUSAL_RETRIES) \
+		--max-cost-usd $(RAG_STEERING_SMOKE_COST_USD) \
+		--limit 5 \
+		--checkpoint-dir "$(RAG_STEERING_CHECKPOINT_DIR)" \
+		--output-md "$(RAG_STEERING_OUTPUT_MD)" \
+		--output-json "$(RAG_STEERING_OUTPUT_JSON)" \
+		--output-csv "$(RAG_STEERING_OUTPUT_CSV)"
+
+rag-steering-compile:
+	@echo "=== Compilazione DSPy ($(RAG_STEERING_OPTIMIZER)) + Dynamic k-NN su [$(RAG_STEERING_MODEL)] ==="
+	uv run --no-sync python -m models.rag.steering_study \
+		--mode compile \
+		--csv-path "$(RAG_TEST_CSV)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--subset-manifest "$(RAG_STEERING_SUBSET_MANIFEST)" \
+		--subset-size $(RAG_STEERING_SUBSET_SIZE) \
+		--model "$(RAG_STEERING_MODEL)" \
+		--optimizer "$(RAG_STEERING_OPTIMIZER)" \
+		--gepa-max-metric-calls $(RAG_STEERING_GEPA_CALLS) \
+		--max-val-cases $(RAG_STEERING_VAL_CASES) \
+		--icl-demos $(RAG_ICL_DEMOS) \
+		--reasoning-effort "$(RAG_TEST_FRONTIER_REASONING_EFFORT)" \
+		--compiled-path "$(RAG_STEERING_COMPILED_PATH)" \
+		--seed $(RAG_TEST_SEED)
+
+rag-steering-eval:
+	@echo "=== Valutazione Studio Controllato 3 Bracci (N=$(RAG_STEERING_SUBSET_SIZE)) su [$(RAG_STEERING_MODEL)] ==="
+	uv run --no-sync python -m models.rag.steering_study \
+		--mode eval \
+		--csv-path "$(RAG_TEST_CSV)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--subset-manifest "$(RAG_STEERING_SUBSET_MANIFEST)" \
+		--subset-size $(RAG_STEERING_SUBSET_SIZE) \
+		--model "$(RAG_STEERING_MODEL)" \
+		--arms "$(RAG_STEERING_ARMS)" \
+		--icl-demos $(RAG_ICL_DEMOS) \
+		--reasoning-effort "$(RAG_STEERING_REASONING_EFFORT)" \
+		--compiled-path "$(RAG_STEERING_COMPILED_PATH)" \
+		--request-delay $(RAG_TEST_FRONTIER_SAFE_DELAY) \
+		--max-consecutive-refusals $(RAG_STEERING_MAX_CONSECUTIVE_REFUSALS) \
+		--max-total-refusals $(RAG_STEERING_MAX_TOTAL_REFUSALS) \
+		--max-refusal-retries $(RAG_STEERING_MAX_REFUSAL_RETRIES) \
+		--max-cost-usd $(RAG_STEERING_MAX_COST_USD) \
+		--checkpoint-dir "$(RAG_STEERING_CHECKPOINT_DIR)" \
+		--output-md "$(RAG_STEERING_OUTPUT_MD)" \
+		--output-json "$(RAG_STEERING_OUTPUT_JSON)" \
+		--output-csv "$(RAG_STEERING_OUTPUT_CSV)"
+
+rag-steering-recompute:
+	@echo "=== Ricalcolo Offline Report Studio Controllato dai Checkpoint ==="
+	uv run --no-sync python -m models.rag.steering_study \
+		--mode recompute \
+		--csv-path "$(RAG_TEST_CSV)" \
+		--split-manifest "$(RAG_SPLIT_MANIFEST)" \
+		--subset-manifest "$(RAG_STEERING_SUBSET_MANIFEST)" \
+		--subset-size $(RAG_STEERING_SUBSET_SIZE) \
+		--model "$(RAG_STEERING_MODEL)" \
+		--arms "$(RAG_STEERING_ARMS)" \
+		--icl-demos $(RAG_ICL_DEMOS) \
+		--reasoning-effort "$(RAG_STEERING_REASONING_EFFORT)" \
+		--compiled-path "$(RAG_STEERING_COMPILED_PATH)" \
+		--checkpoint-dir "$(RAG_STEERING_CHECKPOINT_DIR)" \
+		--output-md "$(RAG_STEERING_OUTPUT_MD)" \
+		--output-json "$(RAG_STEERING_OUTPUT_JSON)" \
+		--output-csv "$(RAG_STEERING_OUTPUT_CSV)"

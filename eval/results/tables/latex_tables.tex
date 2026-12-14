@@ -26,13 +26,13 @@ Stratified Held-Out Test (\texttt{test}) & 79 (pool) & 500 & 173 & 186 & 141 & 1
 \centering
 \small
 \resizebox{\textwidth}{!}{%
-\begin{tabular}{lrrrrrrrrrr}
+\begin{tabular}{lrrrrrrrrrrr}
 \toprule
-\textbf{Retriever Configuration} & \textbf{Hit@1} & \textbf{Hit@3} & \textbf{Hit@5} & \textbf{Hit@10} & \textbf{Hit@20} & \textbf{MRR@20} & \textbf{nDCG@5} & \textbf{Cond. Rec.@5} & \textbf{Par. Hit@5} & \textbf{Lat. (ms)} \\
+\textbf{Retriever Configuration} & \textbf{Hit@1} & \textbf{Hit@3} & \textbf{Hit@5} & \textbf{Hit@10} & \textbf{Hit@15} & \textbf{Hit@20} & \textbf{MRR@20} & \textbf{nDCG@5} & \textbf{Cond. Rec.@5} & \textbf{Par. Hit@5} & \textbf{Lat. (ms)} \\
 \midrule
-BM25-only (1.0 / 0.0) & 28.40\% & 42.00\% & \textbf{46.00\%} & 53.20\% & 58.60\% & 36.92\% & 27.34\% & 65.53\% & 28.82\% & 41.0 \\
-Dense-only (0.0 / 1.0) & 13.00\% & 19.20\% & \textbf{22.40\%} & 27.00\% & 32.00\% & 17.52\% & 11.38\% & 31.91\% & 15.59\% & 58.6 \\
-\textbf{Hybrid RRF (0.55 / 0.45)} & 19.60\% & 34.00\% & \textbf{42.20\%} & 51.80\% & 57.20\% & 29.21\% & 20.14\% & 60.11\% & 25.88\% & \textbf{64.0} \\
+BM25-only (1.0 / 0.0) & 28.40\% & 42.00\% & \textbf{46.00\%} & 53.20\% & 55.80\% & 58.60\% & 36.92\% & 27.34\% & 65.53\% & 28.82\% & 58.5 \\
+Dense-only (0.0 / 1.0) & 13.00\% & 19.20\% & \textbf{22.40\%} & 27.00\% & 30.20\% & 32.00\% & 17.52\% & 11.38\% & 31.91\% & 15.59\% & 73.8 \\
+\textbf{Hybrid RRF (0.55 / 0.45)} & 19.60\% & 34.00\% & \textbf{42.20\%} & 51.80\% & 55.80\% & 57.20\% & 29.21\% & 20.14\% & 60.11\% & 25.88\% & \textbf{80.8} \\
 \bottomrule
 \end{tabular}
 }
@@ -78,27 +78,27 @@ Papyrus & \texttt{PHerc. 164} (OOD) & 4 & 25.00\% & \textbf{25.00\%} & 25.00\% &
 \centering
 \small
 \resizebox{\textwidth}{!}{%
-\begin{tabular}{llrrrrrrr}
+\begin{tabular}{llrrrrrrrr}
 \toprule
-\textbf{Family} & \textbf{Model} & \textbf{No-RAG Top-1} & \textbf{With-RAG Top-1} & \textbf{$\Delta$ Top-1 [95\% CI]} & \textbf{With-RAG Top-5} & \textbf{MRR} & \textbf{Char Acc} & \textbf{$p_{\text{Holm}}$} \\
+\textbf{Family} & \textbf{Model} & \textbf{No-RAG Top-1} & \textbf{With-RAG Top-1} & \textbf{$\Delta$ Top-1 [95\% CI]} & \textbf{With-RAG Top-5} & \textbf{With-RAG Top-15} & \textbf{MRR} & \textbf{Char Acc} & \textbf{$p_{\text{Holm}}$} \\
 \midrule
-Local BERT & gs-GreBerta & 17.40\% & \textbf{44.40\%} & +27.00\% [+22.80, +31.00] & 65.40\% & 53.08\% & 49.27\% & $<10^{-6}$ (***) \\
-Local BERT & gs-aristoBERTo & 7.00\% & \textbf{40.40\%} & +33.40\% [+29.20, +37.60] & 60.60\% & 48.50\% & 45.64\% & $<10^{-6}$ (***) \\
-Local BERT & gs-Logion & 8.40\% & \textbf{43.60\%} & +35.20\% [+31.00, +39.40] & 60.00\% & 50.72\% & 49.57\% & $<10^{-6}$ (***) \\
+Local BERT & gs-GreBerta & 17.40\% & \textbf{44.40\%} & +27.00\% [+22.80, +31.00] & 65.40\% & 70.20\% & 53.08\% & 49.27\% & $<10^{-6}$ (***) \\
+Local BERT & gs-aristoBERTo & 7.00\% & \textbf{40.40\%} & +33.40\% [+29.20, +37.60] & 60.60\% & 66.40\% & 48.50\% & 45.64\% & $<10^{-6}$ (***) \\
+Local BERT & gs-Logion & 8.40\% & \textbf{43.60\%} & +35.20\% [+31.00, +39.40] & 60.00\% & 66.20\% & 50.72\% & 49.57\% & $<10^{-6}$ (***) \\
 \midrule
-Local Char & gs-ithaca-tlg & 49.80\% & \textbf{56.60\%} & +6.80\% [+3.80, +9.60] & 69.20\% & 62.58\% & 65.12\% & $5.0\times 10^{-6}$ (***) \\
+Local Char & gs-ithaca-tlg & 49.80\% & \textbf{56.60\%} & +6.80\% [+3.80, +9.60] & 69.20\% & 75.00\% & 62.58\% & 65.12\% & $1.5\times 10^{-5}$ (***) \\
 \midrule
-Open LLM & Qwen2.5-72B (ICL) & 22.60\% & \textbf{39.20\%} & +16.60\% [+13.00, +20.40] & 59.40\% & 47.45\% & 47.52\% & $<10^{-6}$ (***) \\
-Open LLM & Llama-3.3-70B (ICL) & 22.24\% & \textbf{38.00\%} & +15.63\% [+11.42, +20.04] & 58.00\% & 46.80\% & 46.20\% & $<10^{-6}$ (***) \\
+Open LLM & Qwen2.5-72B (ICL) & 22.60\% & \textbf{39.20\%} & +16.60\% [+13.00, +20.40] & 59.40\% & 63.40\% & 47.45\% & 47.52\% & $<10^{-6}$ (***) \\
+Open LLM & Llama-3.3-70B (ICL) & 22.24\% & \textbf{38.00\%} & +15.63\% [+11.42, +20.04] & 58.00\% & 61.60\% & 46.80\% & 46.20\% & $<10^{-6}$ (***) \\
 \midrule
-Frontier UB & Claude Opus 5.5 (pending) & -- & -- & -- & -- & -- & -- & -- \\
-Frontier UB & GPT Astra 6.2 (pending) & -- & -- & -- & -- & -- & -- & -- \\
+Frontier UB & Claude Opus 5.5 & 78.40\% & \textbf{73.00\%} & -5.40\% [-8.40, -2.40] & 84.00\% & 88.20\% & 77.94\% & 79.56\% & $0.0022$ (**) \\
+Frontier UB & GPT Astra 6.2$^{\dagger}$ & 80.35\% & \textbf{86.86\%} & -0.36\% [-3.28, +2.55] & 93.07\% & 95.99\% & 89.49\% & 88.93\% & $1.0000$ (ns) \\
 \bottomrule
 \end{tabular}
 }
 \caption{Main cross-family benchmark: pure parametric \texttt{No-RAG} ($k=0$) vs. \texttt{With-RAG} ($k=5$ hybrid retrieval + TLG/corpus calibration) on the $N=500$ Herculaneum test split.}
 \label{tab:main_results}
-\par\vspace{2pt}\raggedright\footnotesize\textit{Note:} Joint Holm--Bonferroni correction computed across $M=6$ evaluated models. $^{\dagger}$ denotes models with fewer than $500$ completed paired cases (e.g., JSON parsing truncation on 1/500 Llama-3.3-70B No-RAG cases).
+\par\vspace{2pt}\raggedright\footnotesize\textit{Note:} Joint Holm--Bonferroni correction computed across $M=8$ evaluated models. $^{\dagger}$ denotes models with fewer than $500$ completed paired cases (e.g., JSON parsing truncation on 1/500 Llama-3.3-70B No-RAG cases).
 \end{table*}
 
 % --- Table 5: Static Lexicon vs. Contextual RAG Decomposition ---
@@ -116,6 +116,8 @@ gs-Logion & 8.40\% & 14.20\% & \textbf{43.60\%} & +5.80\% & +29.40\% & 21.40\% &
 gs-ithaca-tlg & 49.80\% & 52.20\% & \textbf{56.60\%} & +2.40\% & +4.40\% & 61.60\% & 62.20\% & \textbf{69.20\%} \\
 Qwen2.5-72B (ICL) & 22.60\% & 24.20\% & \textbf{39.20\%} & +1.60\% & +15.00\% & 30.40\% & 31.60\% & \textbf{59.40\%} \\
 Llama-3.3-70B (ICL) & 22.24\% & 22.65\% & \textbf{38.00\%} & +0.41\% & +15.35\% & 27.05\% & 27.05\% & \textbf{58.00\%} \\
+Claude Opus 5.5 & 78.40\% & 78.40\% & \textbf{73.00\%} & +0.00\% & -5.40\% & 85.80\% & 86.20\% & \textbf{84.00\%} \\
+GPT Astra 6.2 & 80.35\% & 80.35\% & \textbf{86.86\%} & +0.00\% & +6.51\% & 86.03\% & 86.03\% & \textbf{93.07\%} \\
 \bottomrule
 \end{tabular}
 }
@@ -155,6 +157,14 @@ Qwen2.5-72B (ICL) & Unattested in Corpus & 206 (41.2\%) & 5.34\% & \textbf{15.05
 Llama-3.3-70B (ICL) & Gold in Top-5 Passages & 210 (42.0\%) & 38.76\% & \textbf{71.90\%} & +33.14\% & 46.89\% & \textbf{94.29\%} & +47.40\% \\
 Llama-3.3-70B (ICL) & Corpus Index Only (Missed in Top-5) & 84 (16.8\%) & 19.05\% & \textbf{16.67\%} & -2.38\% & 25.00\% & \textbf{64.29\%} & +39.29\% \\
 Llama-3.3-70B (ICL) & Unattested in Corpus & 206 (41.2\%) & 6.80\% & \textbf{12.14\%} & +5.34\% & 7.77\% & \textbf{18.45\%} & +10.68\% \\
+\midrule
+Claude Opus 5.5 & Gold in Top-5 Passages & 210 (42.0\%) & 90.95\% & \textbf{95.24\%} & +4.29\% & 96.19\% & \textbf{98.10\%} & +1.91\% \\
+Claude Opus 5.5 & Corpus Index Only (Missed in Top-5) & 84 (16.8\%) & 78.57\% & \textbf{67.86\%} & -10.71\% & 86.90\% & \textbf{86.90\%} & +0.00\% \\
+Claude Opus 5.5 & Unattested in Corpus & 206 (41.2\%) & 65.53\% & \textbf{52.43\%} & -13.10\% & 74.76\% & \textbf{68.45\%} & -6.31\% \\
+\midrule
+GPT Astra 6.2 & Gold in Top-5 Passages & 162 (32.4\%) & 95.68\% & \textbf{98.15\%} & +2.47\% & 97.53\% & \textbf{100.00\%} & +2.47\% \\
+GPT Astra 6.2 & Corpus Index Only (Missed in Top-5) & 59 (11.8\%) & 72.88\% & \textbf{69.49\%} & -3.39\% & 91.53\% & \textbf{84.75\%} & -6.78\% \\
+GPT Astra 6.2 & Unattested in Corpus & 279 (55.8\%) & 71.73\% & \textbf{71.70\%} & -0.03\% & 76.79\% & \textbf{81.13\%} & +4.34\% \\
 \bottomrule
 \end{tabular}
 }
@@ -206,6 +216,18 @@ Llama-3.3-70B (ICL) & Diff. 2 & 186 & 20.00\% & \textbf{35.48\%} & +15.48\% & \t
 Llama-3.3-70B (ICL) & Diff. 3 & 141 & 0.00\% & \textbf{9.22\%} & +9.22\% & \textbf{15.60\%} & 16.31\% & 23.66\% \\
 Llama-3.3-70B (ICL) & \texttt{single\_word} & 361 & 30.83\% & \textbf{49.03\%} & +18.20\% & \textbf{74.24\%} & 75.07\% & 54.74\% \\
 Llama-3.3-70B (ICL) & \texttt{multi\_word} & 139 & 0.00\% & \textbf{9.35\%} & +9.35\% & \textbf{15.83\%} & 16.55\% & 24.00\% \\
+\midrule
+Claude Opus 5.5 & Diff. 1 & 173 & 94.80\% & \textbf{94.22\%} & -0.58\% & \textbf{98.27\%} & 98.27\% & 94.45\% \\
+Claude Opus 5.5 & Diff. 2 & 186 & 81.18\% & \textbf{74.73\%} & -6.45\% & \textbf{89.25\%} & 91.40\% & 80.02\% \\
+Claude Opus 5.5 & Diff. 3 & 141 & 54.61\% & \textbf{44.68\%} & -9.93\% & \textbf{59.57\%} & 61.70\% & 60.68\% \\
+Claude Opus 5.5 & \texttt{single\_word} & 361 & 87.53\% & \textbf{83.66\%} & -3.87\% & \textbf{93.07\%} & 94.46\% & 86.68\% \\
+Claude Opus 5.5 & \texttt{multi\_word} & 139 & 54.68\% & \textbf{45.32\%} & -9.36\% & \textbf{60.43\%} & 61.87\% & 61.07\% \\
+\midrule
+GPT Astra 6.2 & Diff. 1 & 173 & 94.80\% & \textbf{96.53\%} & +1.73\% & \textbf{98.84\%} & 98.84\% & 96.82\% \\
+GPT Astra 6.2 & Diff. 2 & 186 & 83.33\% & \textbf{70.30\%} & -13.03\% & \textbf{83.17\%} & 86.14\% & 75.40\% \\
+GPT Astra 6.2 & Diff. 3 & 141 & 49.49\% & \textbf{0.00\%} & -49.49\% & \textbf{0.00\%} & 0.00\% & 0.00\% \\
+GPT Astra 6.2 & \texttt{single\_word} & 361 & 88.37\% & \textbf{86.86\%} & -1.51\% & \textbf{93.07\%} & 94.16\% & 88.93\% \\
+GPT Astra 6.2 & \texttt{multi\_word} & 139 & 50.52\% & \textbf{0.00\%} & -50.52\% & \textbf{0.00\%} & 0.00\% & 0.00\% \\
 \bottomrule
 \end{tabular}
 }
@@ -218,19 +240,19 @@ Llama-3.3-70B (ICL) & \texttt{multi\_word} & 139 & 0.00\% & \textbf{9.35\%} & +9
 \centering
 \small
 \resizebox{\textwidth}{!}{%
-\begin{tabular}{lrrrrrrr}
+\begin{tabular}{lrrrrrrrrr}
 \toprule
-\textbf{Papyrus} & \textbf{Cases} & \textbf{gs-GreBerta} & \textbf{gs-aristoBERTo} & \textbf{gs-Logion} & \textbf{gs-ithaca-tlg} & \textbf{Qwen2.5-72B (ICL)} & \textbf{Llama-3.3-70B (ICL)} \\
+\textbf{Papyrus} & \textbf{Cases} & \textbf{gs-GreBerta} & \textbf{gs-aristoBERTo} & \textbf{gs-Logion} & \textbf{gs-ithaca-tlg} & \textbf{Qwen2.5-72B (ICL)} & \textbf{Llama-3.3-70B (ICL)} & \textbf{Claude Opus 5.5} & \textbf{GPT Astra 6.2} \\
 \midrule
-\texttt{PHerc. 1004} & 105 & 20.00\% $\to$ \textbf{51.43\%} & 9.52\% $\to$ \textbf{45.71\%} & 7.62\% $\to$ \textbf{48.57\%} & 58.10\% $\to$ \textbf{62.86\%} & 25.71\% $\to$ \textbf{46.67\%} & 22.12\% $\to$ \textbf{42.86\%} \\
-\texttt{PHerc. 1014} & 21 & 9.52\% $\to$ \textbf{23.81\%} & 0.00\% $\to$ \textbf{23.81\%} & 4.76\% $\to$ \textbf{19.05\%} & 19.05\% $\to$ \textbf{28.57\%} & 4.76\% $\to$ \textbf{19.05\%} & 9.52\% $\to$ \textbf{23.81\%} \\
-\texttt{PHerc. 1018} & 14 & 7.14\% $\to$ \textbf{21.43\%} & 0.00\% $\to$ \textbf{14.29\%} & 0.00\% $\to$ \textbf{14.29\%} & 14.29\% $\to$ \textbf{28.57\%} & 0.00\% $\to$ \textbf{7.14\%} & 7.14\% $\to$ \textbf{35.71\%} \\
-\texttt{PHerc. 1020} & 59 & 30.51\% $\to$ \textbf{71.19\%} & 13.56\% $\to$ \textbf{64.41\%} & 16.95\% $\to$ \textbf{61.02\%} & 61.02\% $\to$ \textbf{76.27\%} & 33.90\% $\to$ \textbf{59.32\%} & 35.59\% $\to$ \textbf{59.32\%} \\
-\texttt{PHerc. 1021} & 115 & 21.74\% $\to$ \textbf{47.83\%} & 2.61\% $\to$ \textbf{42.61\%} & 6.96\% $\to$ \textbf{52.17\%} & 63.48\% $\to$ \textbf{67.83\%} & 26.96\% $\to$ \textbf{39.13\%} & 26.09\% $\to$ \textbf{37.39\%} \\
-\texttt{PHerc. 1032} & 116 & 12.93\% $\to$ \textbf{41.38\%} & 10.34\% $\to$ \textbf{40.52\%} & 8.62\% $\to$ \textbf{43.97\%} & 51.72\% $\to$ \textbf{58.62\%} & 25.00\% $\to$ \textbf{41.38\%} & 24.14\% $\to$ \textbf{38.79\%} \\
-\texttt{PHerc. 1390} & 23 & 17.39\% $\to$ \textbf{34.78\%} & 8.70\% $\to$ \textbf{39.13\%} & 21.74\% $\to$ \textbf{39.13\%} & 52.17\% $\to$ \textbf{47.83\%} & 17.39\% $\to$ \textbf{34.78\%} & 26.09\% $\to$ \textbf{34.78\%} \\
-\texttt{PHerc. 1506} & 43 & 2.33\% $\to$ \textbf{13.95\%} & 0.00\% $\to$ \textbf{6.98\%} & 0.00\% $\to$ \textbf{9.30\%} & 0.00\% $\to$ \textbf{9.30\%} & 0.00\% $\to$ \textbf{11.63\%} & 0.00\% $\to$ \textbf{6.98\%} \\
-\texttt{PHerc. 164} (OOD) & 4 & 0.00\% $\to$ \textbf{25.00\%} & 0.00\% $\to$ \textbf{25.00\%} & 0.00\% $\to$ \textbf{25.00\%} & 25.00\% $\to$ \textbf{25.00\%} & 25.00\% $\to$ \textbf{25.00\%} & 0.00\% $\to$ \textbf{25.00\%} \\
+\texttt{PHerc. 1004} & 105 & 20.00\% $\to$ \textbf{51.43\%} & 9.52\% $\to$ \textbf{45.71\%} & 7.62\% $\to$ \textbf{48.57\%} & 58.10\% $\to$ \textbf{62.86\%} & 25.71\% $\to$ \textbf{46.67\%} & 22.12\% $\to$ \textbf{42.86\%} & 79.05\% $\to$ \textbf{79.05\%} & 81.19\% $\to$ \textbf{85.71\%} \\
+\texttt{PHerc. 1014} & 21 & 9.52\% $\to$ \textbf{23.81\%} & 0.00\% $\to$ \textbf{23.81\%} & 4.76\% $\to$ \textbf{19.05\%} & 19.05\% $\to$ \textbf{28.57\%} & 4.76\% $\to$ \textbf{19.05\%} & 9.52\% $\to$ \textbf{23.81\%} & 71.43\% $\to$ \textbf{61.90\%} & 64.71\% $\to$ \textbf{100.00\%} \\
+\texttt{PHerc. 1018} & 14 & 7.14\% $\to$ \textbf{21.43\%} & 0.00\% $\to$ \textbf{14.29\%} & 0.00\% $\to$ \textbf{14.29\%} & 14.29\% $\to$ \textbf{28.57\%} & 0.00\% $\to$ \textbf{7.14\%} & 7.14\% $\to$ \textbf{35.71\%} & 64.29\% $\to$ \textbf{42.86\%} & 57.14\% $\to$ \textbf{45.45\%} \\
+\texttt{PHerc. 1020} & 59 & 30.51\% $\to$ \textbf{71.19\%} & 13.56\% $\to$ \textbf{64.41\%} & 16.95\% $\to$ \textbf{61.02\%} & 61.02\% $\to$ \textbf{76.27\%} & 33.90\% $\to$ \textbf{59.32\%} & 35.59\% $\to$ \textbf{59.32\%} & 94.92\% $\to$ \textbf{89.83\%} & 94.74\% $\to$ \textbf{96.23\%} \\
+\texttt{PHerc. 1021} & 115 & 21.74\% $\to$ \textbf{47.83\%} & 2.61\% $\to$ \textbf{42.61\%} & 6.96\% $\to$ \textbf{52.17\%} & 63.48\% $\to$ \textbf{67.83\%} & 26.96\% $\to$ \textbf{39.13\%} & 26.09\% $\to$ \textbf{37.39\%} & 90.43\% $\to$ \textbf{87.83\%} & 93.46\% $\to$ \textbf{100.00\%} \\
+\texttt{PHerc. 1032} & 116 & 12.93\% $\to$ \textbf{41.38\%} & 10.34\% $\to$ \textbf{40.52\%} & 8.62\% $\to$ \textbf{43.97\%} & 51.72\% $\to$ \textbf{58.62\%} & 25.00\% $\to$ \textbf{41.38\%} & 24.14\% $\to$ \textbf{38.79\%} & 72.41\% $\to$ \textbf{61.21\%} & 74.04\% $\to$ \textbf{82.42\%} \\
+\texttt{PHerc. 1390} & 23 & 17.39\% $\to$ \textbf{34.78\%} & 8.70\% $\to$ \textbf{39.13\%} & 21.74\% $\to$ \textbf{39.13\%} & 52.17\% $\to$ \textbf{47.83\%} & 17.39\% $\to$ \textbf{34.78\%} & 26.09\% $\to$ \textbf{34.78\%} & 82.61\% $\to$ \textbf{69.57\%} & 81.82\% $\to$ \textbf{90.00\%} \\
+\texttt{PHerc. 1506} & 43 & 2.33\% $\to$ \textbf{13.95\%} & 0.00\% $\to$ \textbf{6.98\%} & 0.00\% $\to$ \textbf{9.30\%} & 0.00\% $\to$ \textbf{9.30\%} & 0.00\% $\to$ \textbf{11.63\%} & 0.00\% $\to$ \textbf{6.98\%} & 48.84\% $\to$ \textbf{48.84\%} & 53.12\% $\to$ \textbf{0.00\%} \\
+\texttt{PHerc. 164} (OOD) & 4 & 0.00\% $\to$ \textbf{25.00\%} & 0.00\% $\to$ \textbf{25.00\%} & 0.00\% $\to$ \textbf{25.00\%} & 25.00\% $\to$ \textbf{25.00\%} & 25.00\% $\to$ \textbf{25.00\%} & 0.00\% $\to$ \textbf{25.00\%} & 25.00\% $\to$ \textbf{25.00\%} & 25.00\% $\to$ \textbf{100.00\%} \\
 \bottomrule
 \end{tabular}
 }
@@ -277,7 +299,7 @@ gs-Logion & Top-1 Strict & 500 & 41 & 177 & 1 & 281 & +35.20\% [+31.00, +39.40] 
 gs-Logion & Top-5 Strict & 500 & 107 & 193 & 0 & 200 & +38.60\% [+34.40, +43.00] & $<10^{-6}$ & $<10^{-6}$ (***) \\
 gs-Logion & Top-5 Plausible & 500 & 114 & 197 & 0 & 189 & +39.40\% [+35.20, +43.60] & $<10^{-6}$ & $<10^{-6}$ (***) \\
 \midrule
-gs-ithaca-tlg & Top-1 Strict & 500 & 238 & 45 & 11 & 206 & +6.80\% [+3.80, +9.60] & $5.0\times 10^{-6}$ & $5.0\times 10^{-6}$ (***) \\
+gs-ithaca-tlg & Top-1 Strict & 500 & 238 & 45 & 11 & 206 & +6.80\% [+3.80, +9.60] & $5.0\times 10^{-6}$ & $1.5\times 10^{-5}$ (***) \\
 gs-ithaca-tlg & Top-5 Strict & 500 & 306 & 40 & 2 & 152 & +7.60\% [+5.20, +10.00] & $<10^{-6}$ & $<10^{-6}$ (***) \\
 gs-ithaca-tlg & Top-5 Plausible & 500 & 308 & 41 & 2 & 149 & +7.80\% [+5.40, +10.20] & $<10^{-6}$ & $<10^{-6}$ (***) \\
 \midrule
@@ -288,6 +310,14 @@ Qwen2.5-72B (ICL) & Top-5 Plausible & 500 & 149 & 152 & 7 & 192 & +29.00\% [+24.
 Llama-3.3-70B (ICL) & Top-1 Strict & 499 & 83 & 106 & 28 & 282 & +15.63\% [+11.42, +20.04] & $<10^{-6}$ & $<10^{-6}$ (***) \\
 Llama-3.3-70B (ICL) & Top-5 Strict & 499 & 122 & 167 & 13 & 197 & +30.86\% [+26.25, +35.27] & $<10^{-6}$ & $<10^{-6}$ (***) \\
 Llama-3.3-70B (ICL) & Top-5 Plausible & 499 & 126 & 167 & 13 & 193 & +30.86\% [+26.45, +35.47] & $<10^{-6}$ & $<10^{-6}$ (***) \\
+\midrule
+Claude Opus 5.5 & Top-1 Strict & 500 & 346 & 19 & 46 & 89 & -5.40\% [-8.40, -2.40] & $0.0011$ & $0.0022$ (**) \\
+Claude Opus 5.5 & Top-5 Strict & 500 & 404 & 16 & 25 & 55 & -1.80\% [-4.20, +0.80] & $0.2110$ & $0.4220$ (ns) \\
+Claude Opus 5.5 & Top-5 Plausible & 500 & 410 & 17 & 24 & 49 & -1.40\% [-4.00, +1.20] & $0.3489$ & $0.6978$ (ns) \\
+\midrule
+GPT Astra 6.2 & Top-1 Strict & 274 & 231 & 7 & 8 & 28 & -0.36\% [-3.28, +2.55] & $1.0000$ & $1.0000$ (ns) \\
+GPT Astra 6.2 & Top-5 Strict & 274 & 251 & 4 & 8 & 11 & -1.46\% [-4.01, +0.73] & $0.3877$ & $0.4220$ (ns) \\
+GPT Astra 6.2 & Top-5 Plausible & 274 & 255 & 3 & 6 & 10 & -1.09\% [-3.28, +1.09] & $0.5078$ & $0.6978$ (ns) \\
 \bottomrule
 \end{tabular}
 }
@@ -300,30 +330,37 @@ Llama-3.3-70B (ICL) & Top-5 Plausible & 499 & 126 & 167 & 13 & 193 & +30.86\% [+
 \centering
 \small
 \resizebox{\textwidth}{!}{%
-\begin{tabular}{llrrrrrrr}
+\begin{tabular}{llrrrrrrrr}
 \toprule
-\textbf{Model} & \textbf{Regime} & \textbf{Done} & \textbf{Lat. (ms)} & \textbf{Len@1} & \textbf{Ground@1} & \textbf{In Tokens} & \textbf{Out Tokens} & \textbf{Cost (USD)} \\
+\textbf{Model} & \textbf{Regime} & \textbf{Done} & \textbf{Lat. (ms)} & \textbf{Len@1} & \textbf{Ground@1} & \textbf{In Tokens} & \textbf{Out Tokens} & \textbf{Total Cost (USD)} & \textbf{Cost/100 (USD)} \\
 \midrule
-gs-GreBerta & No-RAG ($k=0$) & 500 & 2098.2 & 94.0\% & 0.0\% & 0 & 0 & \$0.0000 \\
-gs-GreBerta & \textbf{With-RAG ($k=5$)} & 500 & 2476.5 & 97.2\% & 68.0\% & 0 & 0 & \$0.0000 \\
+gs-GreBerta & No-RAG ($k=0$) & 500 & 2098.2 & 94.0\% & 0.0\% & 0 & 0 & \$0.0000 & \$0.0000 \\
+gs-GreBerta & \textbf{With-RAG ($k=5$)} & 500 & 2476.5 & 97.2\% & 68.0\% & 0 & 0 & \$0.0000 & \$0.0000 \\
 \midrule
-gs-aristoBERTo & No-RAG ($k=0$) & 500 & 1455.6 & 97.6\% & 0.0\% & 0 & 0 & \$0.0000 \\
-gs-aristoBERTo & \textbf{With-RAG ($k=5$)} & 500 & 1749.9 & 98.6\% & 69.6\% & 0 & 0 & \$0.0000 \\
+gs-aristoBERTo & No-RAG ($k=0$) & 500 & 1455.6 & 97.6\% & 0.0\% & 0 & 0 & \$0.0000 & \$0.0000 \\
+gs-aristoBERTo & \textbf{With-RAG ($k=5$)} & 500 & 1749.9 & 98.6\% & 69.6\% & 0 & 0 & \$0.0000 & \$0.0000 \\
 \midrule
-gs-Logion & No-RAG ($k=0$) & 500 & 1256.2 & 94.6\% & 0.0\% & 0 & 0 & \$0.0000 \\
-gs-Logion & \textbf{With-RAG ($k=5$)} & 500 & 1531.6 & 98.2\% & 70.0\% & 0 & 0 & \$0.0000 \\
+gs-Logion & No-RAG ($k=0$) & 500 & 1256.2 & 94.6\% & 0.0\% & 0 & 0 & \$0.0000 & \$0.0000 \\
+gs-Logion & \textbf{With-RAG ($k=5$)} & 500 & 1531.6 & 98.2\% & 70.0\% & 0 & 0 & \$0.0000 & \$0.0000 \\
 \midrule
-gs-ithaca-tlg & No-RAG ($k=0$) & 500 & 1222.5 & 99.2\% & 0.0\% & 0 & 0 & \$0.0000 \\
-gs-ithaca-tlg & \textbf{With-RAG ($k=5$)} & 500 & 1472.6 & 99.2\% & 71.0\% & 0 & 0 & \$0.0000 \\
+gs-ithaca-tlg & No-RAG ($k=0$) & 500 & 1222.5 & 99.2\% & 0.0\% & 0 & 0 & \$0.0000 & \$0.0000 \\
+gs-ithaca-tlg & \textbf{With-RAG ($k=5$)} & 500 & 1472.6 & 99.2\% & 71.0\% & 0 & 0 & \$0.0000 & \$0.0000 \\
 \midrule
-Qwen2.5-72B (ICL) & No-RAG ($k=0$) & 500 & 73383.8 & 93.8\% & 0.0\% & 3{,}350{,}594 & 866{,}170 & \$0.0000 \\
-Qwen2.5-72B (ICL) & \textbf{With-RAG ($k=5$)} & 500 & 88151.2 & 96.4\% & 63.8\% & 8{,}327{,}728 & 687{,}798 & \$0.0000 \\
+Qwen2.5-72B (ICL) & No-RAG ($k=0$) & 500 & 73383.8 & 93.8\% & 0.0\% & 3{,}350{,}594 & 866{,}170 & \$1.5527 & \$0.3105 \\
+Qwen2.5-72B (ICL) & \textbf{With-RAG ($k=5$)} & 500 & 88151.2 & 96.4\% & 63.8\% & 8{,}327{,}728 & 687{,}798 & \$3.2731 & \$0.6546 \\
 \midrule
-Llama-3.3-70B (ICL) & No-RAG ($k=0$) & 499 & 13206.0 & 88.6\% & 0.0\% & 3{,}220{,}446 & 533{,}042 & \$0.0000 \\
-Llama-3.3-70B (ICL) & \textbf{With-RAG ($k=5$)} & 500 & 16656.8 & 94.0\% & 65.8\% & 6{,}615{,}330 & 545{,}883 & \$0.0000 \\
+Llama-3.3-70B (ICL) & No-RAG ($k=0$) & 499 & 13206.0 & 88.6\% & 0.0\% & 3{,}220{,}446 & 533{,}042 & \$2.3212 & \$0.4652 \\
+Llama-3.3-70B (ICL) & \textbf{With-RAG ($k=5$)} & 500 & 16656.8 & 94.0\% & 65.8\% & 6{,}615{,}330 & 545{,}883 & \$4.3343 & \$0.8669 \\
+\midrule
+Claude Opus 5.5 & No-RAG ($k=0$) & 500 & 7117.8 & 100.0\% & 0.0\% & 2{,}247{,}016 & 313{,}225 & \$15.2526 & \$3.0505 \\
+Claude Opus 5.5 & \textbf{With-RAG ($k=5$)} & 500 & 7104.5 & 99.8\% & 68.0\% & 7{,}099{,}904 & 296{,}928 & \$34.3382 & \$6.8676 \\
+\midrule
+GPT Astra 6.2 & No-RAG ($k=0$) & 458 & 29850.6 & 100.0\% & 0.0\% & 2{,}462{,}376 & 354{,}057 & \$30.1708 & \$6.5875 \\
+GPT Astra 6.2 & \textbf{With-RAG ($k=5$)} & 274 & 22538.7 & 100.0\% & 78.1\% & 3{,}321{,}932 & 213{,}629 & \$36.6398 & \$13.3722 \\
 \bottomrule
 \end{tabular}
 }
-\caption{Inference latency, spatial constraint compliance (\texttt{Len@1}), passage grounding (\texttt{Ground@1}), token usage, and API cost across evaluated models.}
+\caption{Inference latency, spatial constraint compliance (\texttt{Len@1}), passage grounding (\texttt{Ground@1}), token usage, total API expenditure, and normalized cost per 100 completed cases.}
 \label{tab:efficiency_cost}
+\par\vspace{2pt}\raggedright\footnotesize\textit{Note:} Local BERT and Ithaca models run on local GPU with \$0.00 API cost. Open LLMs (\texttt{Qwen2.5-72B}, \texttt{Llama-3.3-70B}) executed via Hugging Face Inference Router (\texttt{x-inference-provider: openrouter}, 0\% markup) are priced at OpenRouter API rates (\$0.36/\$0.40 and \$0.59/\$0.79 per 1M input/output tokens, respectively). \texttt{Cost/100 (USD)} normalizes expenditure per 100 completed cases (comparable across partial Frontier runs such as GPT Astra 6.2 274/500) and matches Figure~\ref{fig:accuracy_vs_cost} (\texttt{fig8b\_accuracy\_vs\_cost}).
 \end{table*}
